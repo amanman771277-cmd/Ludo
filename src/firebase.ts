@@ -15,17 +15,42 @@ interface ResolvedFirebaseConfig {
   firestoreDatabaseId?: string;
 }
 
-const resolvedConfig: ResolvedFirebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || appletConfig.apiKey || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || appletConfig.authDomain || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || appletConfig.projectId || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || appletConfig.storageBucket || '',
-  messagingSenderId:
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || appletConfig.messagingSenderId || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || appletConfig.appId || '',
-  firestoreDatabaseId:
-    import.meta.env.VITE_FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '',
-};
+const hasProvisionedAppletConfig = Boolean(
+  appletConfig.apiKey &&
+    appletConfig.projectId &&
+    appletConfig.appId &&
+    appletConfig.projectId !== 'remixed-project-id'
+);
+
+function sanitizeFirestoreDatabaseId(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === '(default)') return '';
+  // Reject Realtime Database URLs or markdown-formatted links passed into VITE_FIREBASE_DATABASE_ID
+  if (trimmed.includes('://') || trimmed.includes('[') || !/^[a-z0-9-]+$/i.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+const resolvedConfig: ResolvedFirebaseConfig = hasProvisionedAppletConfig
+  ? {
+      apiKey: appletConfig.apiKey,
+      authDomain: appletConfig.authDomain,
+      projectId: appletConfig.projectId,
+      storageBucket: appletConfig.storageBucket,
+      messagingSenderId: appletConfig.messagingSenderId,
+      appId: appletConfig.appId,
+      firestoreDatabaseId: sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId),
+    }
+  : {
+      apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
+      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
+      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+      appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+      firestoreDatabaseId: sanitizeFirestoreDatabaseId(import.meta.env.VITE_FIREBASE_DATABASE_ID),
+    };
 
 export const isFirebaseConfigured = Boolean(
   resolvedConfig.apiKey &&
