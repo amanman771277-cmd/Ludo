@@ -1,0 +1,753 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Star } from 'lucide-react';
+import {
+  getTokenCoord,
+  OUTER_TRACK,
+  STAR_OUTER_INDICES,
+} from '../shared/ludoEngine';
+import type { MatchState, PlayerSeatColor } from '../shared/types';
+import { soundFX } from '../utils/sound';
+
+interface LudoBoardProps {
+  match: MatchState;
+  myColor: PlayerSeatColor | null;
+  interactionLocked?: boolean;
+  onAnimatingChange?: (animating: boolean) => void;
+  onSelectToken: (tokenIndex: number) => void;
+}
+
+type FullBoardColor = 'red' | 'green' | 'yellow' | 'blue';
+
+const OUTER_CELL_LOOKUP = new Map<string, number>();
+OUTER_TRACK.forEach((coord, idx) => {
+  OUTER_CELL_LOOKUP.set(`${coord.row},${coord.col}`, idx);
+});
+
+const PIN_PALETTES: Record<
+  FullBoardColor,
+  { main: string; dark: string; light: string; stroke: string }
+> = {
+  red: {
+    main: '#EF233C',
+    dark: '#991B1B',
+    light: '#FB7185',
+    stroke: '#7F1D1D',
+  },
+  yellow: {
+    main: '#F5B700',
+    dark: '#B45309',
+    light: '#FDE047',
+    stroke: '#78350F',
+  },
+  green: {
+    main: '#00A651',
+    dark: '#166534',
+    light: '#4ADE80',
+    stroke: '#14532D',
+  },
+  blue: {
+    main: '#0077E6',
+    dark: '#1E40AF',
+    light: '#60A5FA',
+    stroke: '#1E3A8A',
+  },
+};
+
+function LudoMapPin({
+  color,
+  isLegal,
+  isFinished,
+}: {
+  color: FullBoardColor;
+  isLegal: boolean;
+  isFinished: boolean;
+}) {
+  const uid = useId();
+  const palette = PIN_PALETTES[color];
+  const gradId = `pin-grad-${color}-${uid}`;
+  const highlightId = `pin-shine-${color}-${uid}`;
+
+  return (
+    <svg
+      viewBox="0 0 44 44"
+      className={`h-full w-full drop-shadow-[0_2px_3px_rgba(0,0,0,0.45)] ${
+        isLegal ? 'drop-shadow-[0_0_6px_rgba(250,204,21,0.95)]' : ''
+      } ${isFinished ? 'opacity-90 scale-90' : ''}`}
+      aria-hidden="true"
+    >
+      <defs>
+        <radialGradient id={gradId} cx="35%" cy="28%" r="72%">
+          <stop offset="0%" stopColor={palette.light} />
+          <stop offset="48%" stopColor={palette.main} />
+          <stop offset="100%" stopColor={palette.dark} />
+        </radialGradient>
+        <linearGradient id={highlightId} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.65" />
+          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+
+      {/* Ground contact shadow */}
+      <ellipse cx="22" cy="40.5" rx="8" ry="2.2" fill="rgba(15, 23, 42, 0.35)" />
+
+      {/* Legal move outer halo */}
+      {isLegal && (
+        <path
+          d="M22 40.5 C22 40.5 7.5 27.5 7.5 16.8 C7.5 8.8 14 2.5 22 2.5 C30 2.5 36.5 8.8 36.5 16.8 C36.5 27.5 22 40.5 22 40.5 Z"
+          fill="none"
+          stroke="#FACC15"
+          strokeWidth="3"
+        />
+      )}
+
+      {/* Outer white rim for crisp contrast */}
+      <path
+        d="M22 39.4 C22 39.4 9.2 27.2 9.2 16.8 C9.2 9.7 14.9 4 22 4 C29.1 4 34.8 9.7 34.8 16.8 C34.8 27.2 22 39.4 22 39.4 Z"
+        fill="#FFFFFF"
+        stroke={palette.stroke}
+        strokeWidth="1.2"
+      />
+
+      {/* 3D colored map-pin body */}
+      <path
+        d="M22 37.2 C22 37.2 11 26.2 11 16.8 C11 10.7 15.9 5.8 22 5.8 C28.1 5.8 33 10.7 33 16.8 C33 26.2 22 37.2 22 37.2 Z"
+        fill={`url(#${gradId})`}
+      />
+
+      {/* Specular gloss arc */}
+      <path
+        d="M14.5 15 C14.5 10.8 17.8 7.6 21.8 7.6 C19.2 9.5 17.5 12.2 17 15.8 Z"
+        fill={`url(#${highlightId})`}
+      />
+
+      {/* Classic Ludo King inner white ring + colored center dot */}
+      <circle
+        cx="22"
+        cy="16.5"
+        r="5.6"
+        fill="#FFFFFF"
+        stroke={palette.dark}
+        strokeWidth="1"
+      />
+      <circle cx="22" cy="16.5" r="2.9" fill={palette.main} />
+    </svg>
+  );
+}
+
+interface CellStyle {
+  bg: string;
+  isStar?: boolean;
+  starColor?: string;
+  entryArrow?: { dir: 'up' | 'down' | 'left' | 'right'; color: string };
+  startArrow?: { dir: 'up' | 'down' | 'left' | 'right' };
+}
+
+function getCellStyling(row: number, col: number): CellStyle {
+  const outerIdx = OUTER_CELL_LOOKUP.get(`${row},${col}`);
+  if (outerIdx !== undefined) {
+    // 4 Colored Start Squares (Safe Zones)
+    if (outerIdx === 0) {
+      return {
+        bg: 'bg-[#EF233C]',
+        isStar: true,
+        starColor: 'text-white fill-white',
+        startArrow: { dir: 'up' },
+      };
+    }
+    if (outerIdx === 13) {
+      return {
+        bg: 'bg-[#00A651]',
+        isStar: true,
+        starColor: 'text-white fill-white',
+        startArrow: { dir: 'right' },
+      };
+    }
+    if (outerIdx === 26) {
+      return {
+        bg: 'bg-[#F5B700]',
+        isStar: true,
+        starColor: 'text-white fill-white',
+        startArrow: { dir: 'down' },
+      };
+    }
+    if (outerIdx === 39) {
+      return {
+        bg: 'bg-[#0077E6]',
+        isStar: true,
+        starColor: 'text-white fill-white',
+        startArrow: { dir: 'left' },
+      };
+    }
+
+    // 4 Star Safe Zones on crisp white tiles
+    if (outerIdx === 8) {
+      return { bg: 'bg-[#FFFFFF]', isStar: true, starColor: 'text-[#EF233C] fill-[#EF233C]/20' };
+    }
+    if (outerIdx === 21) {
+      return { bg: 'bg-[#FFFFFF]', isStar: true, starColor: 'text-[#00A651] fill-[#00A651]/20' };
+    }
+    if (outerIdx === 34) {
+      return { bg: 'bg-[#FFFFFF]', isStar: true, starColor: 'text-[#D97706] fill-[#F5B700]/25' };
+    }
+    if (outerIdx === 47) {
+      return { bg: 'bg-[#FFFFFF]', isStar: true, starColor: 'text-[#0077E6] fill-[#0077E6]/20' };
+    }
+    if (STAR_OUTER_INDICES.has(outerIdx)) {
+      return { bg: 'bg-[#FFFFFF]', isStar: true, starColor: 'text-[#64748B]' };
+    }
+
+    // 4 Home-Stretch Entry Arrow Tiles (leading into colored home paths)
+    if (outerIdx === 50) {
+      return { bg: 'bg-[#FFFFFF]', entryArrow: { dir: 'up', color: 'text-[#EF233C]' } };
+    }
+    if (outerIdx === 11) {
+      return { bg: 'bg-[#FFFFFF]', entryArrow: { dir: 'right', color: 'text-[#00A651]' } };
+    }
+    if (outerIdx === 24) {
+      return { bg: 'bg-[#FFFFFF]', entryArrow: { dir: 'down', color: 'text-[#D97706]' } };
+    }
+    if (outerIdx === 37) {
+      return { bg: 'bg-[#FFFFFF]', entryArrow: { dir: 'left', color: 'text-[#0077E6]' } };
+    }
+
+    return { bg: 'bg-[#FFFFFF]' };
+  }
+
+  // Colored Home Stretch Columns
+  if (col === 7 && row >= 9 && row <= 13) return { bg: 'bg-[#EF233C]' }; // Red
+  if (row === 7 && col >= 1 && col <= 5) return { bg: 'bg-[#00A651]' };  // Green
+  if (col === 7 && row >= 1 && row <= 5) return { bg: 'bg-[#F5B700]' };  // Yellow
+  if (row === 7 && col >= 9 && col <= 13) return { bg: 'bg-[#0077E6]' }; // Blue
+
+  return { bg: 'bg-[#FFFFFF]' };
+}
+
+function DirectionalArrow({
+  dir,
+  className,
+}: {
+  dir: 'up' | 'down' | 'left' | 'right';
+  className: string;
+}) {
+  if (dir === 'up') return <ArrowUp className={className} strokeWidth={2.75} />;
+  if (dir === 'down') return <ArrowDown className={className} strokeWidth={2.75} />;
+  if (dir === 'left') return <ArrowLeft className={className} strokeWidth={2.75} />;
+  return <ArrowRight className={className} strokeWidth={2.75} />;
+}
+
+const IDLE_YARD_PINS: Array<{ color: 'green' | 'blue'; row: number; col: number }> = [
+  // Green (Top-Left)
+  { color: 'green', row: 1.75, col: 1.75 },
+  { color: 'green', row: 1.75, col: 3.25 },
+  { color: 'green', row: 3.25, col: 1.75 },
+  { color: 'green', row: 3.25, col: 3.25 },
+  // Blue (Bottom-Right)
+  { color: 'blue', row: 10.75, col: 10.75 },
+  { color: 'blue', row: 10.75, col: 12.25 },
+  { color: 'blue', row: 12.25, col: 10.75 },
+  { color: 'blue', row: 12.25, col: 12.25 },
+];
+
+const STEP_INTERVAL_MS = 105;
+const LANDING_SETTLE_MS = 115;
+
+export function LudoBoard({
+  match,
+  myColor,
+  interactionLocked = false,
+  onAnimatingChange,
+  onSelectToken,
+}: LudoBoardProps) {
+  const [displayTokens, setDisplayTokens] = useState<
+    Record<PlayerSeatColor, [number, number, number, number]>
+  >(() => ({
+    red: [...match.tokens.red] as [number, number, number, number],
+    yellow: [...match.tokens.yellow] as [number, number, number, number],
+  }));
+  const [hopCounts, setHopCounts] = useState<
+    Record<PlayerSeatColor, [number, number, number, number]>
+  >({
+    red: [0, 0, 0, 0],
+    yellow: [0, 0, 0, 0],
+  });
+  const [isSteppingAnim, setIsSteppingAnim] = useState(false);
+
+  const matchIdRef = useRef(match.id);
+  const displayTokensRef = useRef(displayTokens);
+  displayTokensRef.current = displayTokens;
+  const onAnimatingChangeRef = useRef(onAnimatingChange);
+  onAnimatingChangeRef.current = onAnimatingChange;
+
+  // Sequential tile-by-tile stepping animation with per-step hop pop & deferred capture snap
+  useEffect(() => {
+    if (matchIdRef.current !== match.id) {
+      matchIdRef.current = match.id;
+      const resetTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
+        red: [...match.tokens.red] as [number, number, number, number],
+        yellow: [...match.tokens.yellow] as [number, number, number, number],
+      };
+      displayTokensRef.current = resetTokens;
+      setDisplayTokens(resetTokens);
+      setHopCounts({ red: [0, 0, 0, 0], yellow: [0, 0, 0, 0] });
+      setIsSteppingAnim(false);
+      onAnimatingChangeRef.current?.(false);
+      return;
+    }
+
+    const tokensDiffer = (
+      a: Record<PlayerSeatColor, [number, number, number, number]>,
+      b: Record<PlayerSeatColor, [number, number, number, number]>
+    ) =>
+      (['red', 'yellow'] as const).some((color) =>
+        [0, 1, 2, 3].some((idx) => a[color][idx] !== b[color][idx])
+      );
+
+    if (!tokensDiffer(displayTokensRef.current, match.tokens)) {
+      setIsSteppingAnim(false);
+      onAnimatingChangeRef.current?.(false);
+      return;
+    }
+
+    setIsSteppingAnim(true);
+    onAnimatingChangeRef.current?.(true);
+
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let settleTimerId: ReturnType<typeof setTimeout> | null = null;
+    let rafId: number | null = null;
+    let disposed = false;
+
+    const executeOneTick = (): boolean => {
+      const prev = displayTokensRef.current;
+      const next: Record<PlayerSeatColor, [number, number, number, number]> = {
+        red: [...prev.red] as [number, number, number, number],
+        yellow: [...prev.yellow] as [number, number, number, number],
+      };
+      const stepped: Array<{ color: PlayerSeatColor; idx: number }> = [];
+      let anyForwardStep = false;
+
+      // Phase 1: Advance forward-moving tokens 1 square at a time
+      (['red', 'yellow'] as const).forEach((color) => {
+        for (let i = 0; i < 4; i++) {
+          const cur = prev[color][i];
+          const target = match.tokens[color][i];
+          if (cur === target) continue;
+
+          if (cur === -1 && target >= 0 && target <= 6) {
+            next[color][i] = 0;
+            stepped.push({ color, idx: i });
+            anyForwardStep = true;
+          } else if (cur >= 0 && target > cur && target - cur <= 6) {
+            next[color][i] = cur + 1;
+            stepped.push({ color, idx: i });
+            anyForwardStep = true;
+          }
+        }
+      });
+
+      // Phase 2: Once forward hops finish, resolve captures (-1) or large resync jumps
+      let triggeredCapture = false;
+      if (!anyForwardStep) {
+        (['red', 'yellow'] as const).forEach((color) => {
+          for (let i = 0; i < 4; i++) {
+            const cur = prev[color][i];
+            const target = match.tokens[color][i];
+            if (cur === target) continue;
+            if (cur >= 0 && target === -1) {
+              triggeredCapture = true;
+            }
+            next[color][i] = target;
+            stepped.push({ color, idx: i });
+          }
+        });
+      }
+
+      if (stepped.length > 0) {
+        displayTokensRef.current = next;
+        setDisplayTokens(next);
+        setHopCounts((prevHops) => {
+          const nextHops: Record<PlayerSeatColor, [number, number, number, number]> = {
+            red: [...prevHops.red] as [number, number, number, number],
+            yellow: [...prevHops.yellow] as [number, number, number, number],
+          };
+          for (const s of stepped) {
+            nextHops[s.color][s.idx] += 1;
+          }
+          return nextHops;
+        });
+
+        if (triggeredCapture) {
+          soundFX.playCapture();
+        } else {
+          soundFX.playTokenStep();
+        }
+      }
+
+      return tokensDiffer(next, match.tokens);
+    };
+
+    const finishStepping = () => {
+      if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+      settleTimerId = setTimeout(() => {
+        if (disposed) return;
+        setIsSteppingAnim(false);
+        onAnimatingChangeRef.current?.(false);
+      }, LANDING_SETTLE_MS);
+    };
+
+    rafId = requestAnimationFrame(() => {
+      if (disposed) return;
+      const moreSteps = executeOneTick();
+      if (!moreSteps) {
+        finishStepping();
+        return;
+      }
+      intervalId = setInterval(() => {
+        if (disposed) return;
+        const stillMore = executeOneTick();
+        if (!stillMore) {
+          finishStepping();
+        }
+      }, STEP_INTERVAL_MS);
+    });
+
+    return () => {
+      disposed = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (intervalId) clearInterval(intervalId);
+      if (settleTimerId) clearTimeout(settleTimerId);
+    };
+  }, [match.id, match.tokens]);
+
+  const canInteract =
+    !interactionLocked &&
+    !isSteppingAnim &&
+    match.phase === 'MOVE' &&
+    myColor !== null &&
+    match.currentTurn === myColor;
+
+  // Build active Red & Yellow token render list with GPU cell offsets
+  const tokenItems: Array<{
+    color: PlayerSeatColor;
+    index: number;
+    progress: number;
+    row: number;
+    col: number;
+    offsetXCells: number;
+    offsetYCells: number;
+    isStacked: boolean;
+    isLegal: boolean;
+    isStepping: boolean;
+    hopCount: number;
+  }> = [];
+
+  const cellBuckets = new Map<string, Array<{ color: PlayerSeatColor; index: number }>>();
+  (['red', 'yellow'] as const).forEach((color) => {
+    displayTokens[color].forEach((prog, idx) => {
+      const coord = getTokenCoord(color, idx, prog);
+      const key = `${coord.row.toFixed(2)},${coord.col.toFixed(2)}`;
+      if (!cellBuckets.has(key)) cellBuckets.set(key, []);
+      cellBuckets.get(key)!.push({ color, index: idx });
+    });
+  });
+
+  (['red', 'yellow'] as const).forEach((color) => {
+    displayTokens[color].forEach((prog, idx) => {
+      const coord = getTokenCoord(color, idx, prog);
+      const key = `${coord.row.toFixed(2)},${coord.col.toFixed(2)}`;
+      const bucket = cellBuckets.get(key) ?? [];
+      const slot = bucket.findIndex((b) => b.color === color && b.index === idx);
+      const count = bucket.length;
+
+      let offsetXCells = 0;
+      let offsetYCells = 0;
+      const isStacked = count > 1 && prog >= 0;
+      if (isStacked) {
+        const angle = (slot / count) * Math.PI * 2;
+        // Keep stacked pawns distinct and clickable inside their 1x1 cell
+        offsetXCells = Math.cos(angle) * 0.22;
+        offsetYCells = Math.sin(angle) * 0.22;
+      }
+
+      const isLegal =
+        canInteract &&
+        color === myColor &&
+        match.legalTokenIndices.includes(idx);
+      const isStepping = prog !== match.tokens[color][idx];
+
+      tokenItems.push({
+        color,
+        index: idx,
+        progress: prog,
+        row: coord.row,
+        col: coord.col,
+        offsetXCells,
+        offsetYCells,
+        isStacked,
+        isLegal,
+        isStepping,
+        hopCount: hopCounts[color][idx],
+      });
+    });
+  });
+
+  // Render non-legal pawns first, legal pawns above them, and actively hopping pawns on top
+  tokenItems.sort(
+    (a, b) =>
+      Number(a.isStepping) * 2 +
+      Number(a.isLegal) -
+      (Number(b.isStepping) * 2 + Number(b.isLegal))
+  );
+
+  const trackCells: Array<{ row: number; col: number }> = [];
+  for (let r = 0; r < 15; r++) {
+    for (let c = 0; c < 15; c++) {
+      const inTopLeft = r < 6 && c < 6;
+      const inTopRight = r < 6 && c >= 9;
+      const inBottomLeft = r >= 9 && c < 6;
+      const inBottomRight = r >= 9 && c >= 9;
+      const inCenter = r >= 6 && r <= 8 && c >= 6 && c <= 8;
+      if (!inTopLeft && !inTopRight && !inBottomLeft && !inBottomRight && !inCenter) {
+        trackCells.push({ row: r, col: c });
+      }
+    }
+  }
+
+  return (
+    <div className="relative mx-auto w-full max-w-[min(100%,max(280px,calc(100dvh-290px)))] lg:max-w-[580px] aspect-square rounded-2xl border-[3px] sm:border-4 border-[#D4AF37]/75 bg-[#1B140C] p-1.5 sm:p-2.5 shadow-[0_24px_60px_rgba(0,0,0,0.75)]">
+      {/* Outer border sits outside the shared 15x15 coordinate space so grid and overlay align 1:1 */}
+      <div className="relative h-full w-full rounded-lg ring-2 ring-[#334155]">
+        {/* Classic 15x15 Bright Ludo Grid (zero layout borders on grid root so tracks = exact 100%/15) */}
+        <div
+          style={{
+            gridTemplateColumns: 'repeat(15, minmax(0, 1fr))',
+            gridTemplateRows: 'repeat(15, minmax(0, 1fr))',
+          }}
+          className="grid h-full w-full overflow-hidden rounded-lg bg-[#FFFFFF]"
+        >
+          {/* Top-Left Quadrant: GREEN */}
+          <div
+            style={{ gridColumn: '1 / span 6', gridRow: '1 / span 6' }}
+            className="relative bg-[#00A651] p-[16.6667%] shadow-[inset_0_0_0_1px_#166534]"
+          >
+            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(20,83,45,0.28)]">
+              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+            </div>
+            <span className="pointer-events-none absolute bottom-1 left-2 text-[10px] font-bold text-white/85">
+              Green
+            </span>
+          </div>
+
+          {/* Top-Right Quadrant: YELLOW (Player 2 Active) */}
+          <div
+            style={{ gridColumn: '10 / span 6', gridRow: '1 / span 6' }}
+            className={`relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309] transition-shadow ${
+              match.currentTurn === 'yellow' && match.phase !== 'FINISHED'
+                ? 'ring-4 ring-inset ring-white'
+                : ''
+            }`}
+          >
+            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(146,64,14,0.28)]">
+              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+            </div>
+            <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-[#451A03]">
+              {match.players.yellow.displayName}
+            </span>
+          </div>
+
+          {/* Bottom-Left Quadrant: RED (Player 1 Active) */}
+          <div
+            style={{ gridColumn: '1 / span 6', gridRow: '10 / span 6' }}
+            className={`relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B] transition-shadow ${
+              match.currentTurn === 'red' && match.phase !== 'FINISHED'
+                ? 'ring-4 ring-inset ring-white'
+                : ''
+            }`}
+          >
+            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(127,29,29,0.28)]">
+              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+            </div>
+            <span className="pointer-events-none absolute bottom-1 left-2 right-2 truncate text-[10px] font-bold text-white">
+              {match.players.red.displayName}
+            </span>
+          </div>
+
+          {/* Bottom-Right Quadrant: BLUE */}
+          <div
+            style={{ gridColumn: '10 / span 6', gridRow: '10 / span 6' }}
+            className="relative bg-[#0077E6] p-[16.6667%] shadow-[inset_0_0_0_1px_#1E40AF]"
+          >
+            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(30,58,138,0.28)]">
+              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+            </div>
+            <span className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-bold text-white/85">
+              Blue
+            </span>
+          </div>
+
+          {/* Center 3x3 Home Goal Triangles */}
+          <div
+            style={{ gridColumn: '7 / span 3', gridRow: '7 / span 3' }}
+            className="relative bg-white shadow-[inset_0_0_0_0.5px_#94A3B8]"
+          >
+            <svg viewBox="0 0 100 100" className="h-full w-full">
+              {/* Green Left Triangle */}
+              <polygon points="0,0 50,50 0,100" fill="#00A651" stroke="#FFFFFF" strokeWidth="1.5" />
+              {/* Yellow Top Triangle */}
+              <polygon points="0,0 100,0 50,50" fill="#F5B700" stroke="#FFFFFF" strokeWidth="1.5" />
+              {/* Blue Right Triangle */}
+              <polygon points="100,0 100,100 50,50" fill="#0077E6" stroke="#FFFFFF" strokeWidth="1.5" />
+              {/* Red Bottom Triangle */}
+              <polygon points="0,100 100,100 50,50" fill="#EF233C" stroke="#FFFFFF" strokeWidth="1.5" />
+              {/* Center Crown Crest */}
+              <circle cx="50" cy="50" r="14.5" fill="#FFFFFF" stroke="#334155" strokeWidth="2" />
+              <text
+                x="50"
+                y="53.5"
+                textAnchor="middle"
+                fill="#0F172A"
+                fontSize="8.5"
+                fontWeight="800"
+                fontFamily="Outfit, sans-serif"
+              >
+                HOME
+              </text>
+            </svg>
+          </div>
+
+          {/* 72 Crisp White & Colored Track Cells (inset shadow lines keep cell dimensions exact) */}
+          {trackCells.map(({ row, col }) => {
+            const styling = getCellStyling(row, col);
+            return (
+              <div
+                key={`${row}-${col}`}
+                style={{ gridColumn: col + 1, gridRow: row + 1 }}
+                className={`relative flex items-center justify-center shadow-[inset_0_0_0_0.5px_#94A3B8] ${styling.bg}`}
+              >
+                {styling.isStar && (
+                  <Star
+                    className={`h-4 w-4 ${styling.starColor ?? 'text-[#64748B]'}`}
+                    strokeWidth={2.2}
+                  />
+                )}
+                {styling.entryArrow && (
+                  <DirectionalArrow
+                    dir={styling.entryArrow.dir}
+                    className={`h-4 w-4 ${styling.entryArrow.color}`}
+                  />
+                )}
+                {styling.startArrow && (
+                  <span className="pointer-events-none absolute bottom-0.5 right-0.5 opacity-65">
+                    <DirectionalArrow
+                      dir={styling.startArrow.dir}
+                      className="h-2.5 w-2.5 text-white"
+                    />
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Map-Pin Pawns Layer (1:1 GPU translate3d overlay over the 15x15 grid) */}
+        <div className="pointer-events-none absolute inset-0 overflow-visible">
+          {/* Classic Decorative Idle Green & Blue Pawns Centered in Their Slots */}
+          {IDLE_YARD_PINS.map((idle, idx) => (
+            <div
+              key={`idle-${idle.color}-${idx}`}
+              style={{
+                width: '6.666667%',
+                height: '6.666667%',
+                transform: `translate3d(${idle.col * 100}%, ${idle.row * 100}%, 0)`,
+              }}
+              className="pointer-events-none absolute left-0 top-0 z-10 p-[0.45%] opacity-90"
+            >
+              <div className="h-full w-full p-[6.5%]">
+                <LudoMapPin color={idle.color} isLegal={false} isFinished={false} />
+              </div>
+            </div>
+          ))}
+
+          {/* Active Interactive Red & Yellow Map-Pin Pawns Animated Step-by-Step via GPU translate3d */}
+          {tokenItems.map((tok) => {
+            const hopClass =
+              tok.hopCount > 0
+                ? tok.hopCount % 2 === 1
+                  ? 'animate-pawn-hop-a'
+                  : 'animate-pawn-hop-b'
+                : '';
+
+            return (
+              <div
+                key={`${tok.color}-${tok.index}`}
+                style={{
+                  width: '6.666667%',
+                  height: '6.666667%',
+                  transform: `translate3d(${(tok.col + tok.offsetXCells) * 100}%, ${(tok.row + tok.offsetYCells) * 100}%, 0)`,
+                  transition: 'transform 105ms cubic-bezier(0.22, 1, 0.36, 1)',
+                  willChange: 'transform',
+                }}
+                className={`pointer-events-none absolute left-0 top-0 ${
+                  tok.isStepping ? 'z-50' : tok.isLegal ? 'z-40' : 'z-20'
+                }`}
+              >
+                <button
+                  type="button"
+                  disabled={!tok.isLegal}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (tok.isLegal) {
+                      onSelectToken(tok.index);
+                    }
+                  }}
+                  aria-label={`${tok.color} pawn ${tok.index + 1}${tok.isLegal ? ' (movable)' : ''}`}
+                  className={`absolute flex items-center justify-center rounded-full touch-manipulation select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
+                    tok.isLegal
+                      ? 'pointer-events-auto -inset-[20%] p-[18%] cursor-pointer'
+                      : 'pointer-events-none inset-[6.5%]'
+                  }`}
+                >
+                  <span
+                    style={{
+                      transform:
+                        tok.isStacked && !tok.isStepping ? 'scale(0.82)' : undefined,
+                    }}
+                    className="pointer-events-none block h-full w-full transition-transform duration-150"
+                  >
+                    <span className={`pointer-events-none block h-full w-full ${hopClass}`}>
+                      <span
+                        className={`pointer-events-none block h-full w-full ${
+                          tok.isLegal ? 'animate-token-ready' : ''
+                        }`}
+                      >
+                        <LudoMapPin
+                          color={tok.color}
+                          isLegal={tok.isLegal}
+                          isFinished={tok.progress === 56}
+                        />
+                      </span>
+                    </span>
+                  </span>
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

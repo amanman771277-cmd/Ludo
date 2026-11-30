@@ -1,0 +1,329 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized platform administrator registry entry",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Registered Addis Ludo Club player account with wallet balances, payout settings, and match statistics",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "phoneNumber": { "type": "string", "minLength": 9, "maxLength": 20, "pattern": "^[0-9]{9,15}$" },
+        "isAdmin": { "type": "boolean" },
+        "balanceETB": { "type": "number" },
+        "lockedStakeETB": { "type": "number" },
+        "lockedWithdrawalETB": { "type": "number" },
+        "lastDepositAtMs": { "type": "number" },
+        "online": { "type": "boolean" },
+        "currentTier": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "wins": { "type": "number" },
+        "losses": { "type": "number" },
+        "matchesPlayed": { "type": "number" },
+        "matchStats": { "type": "object" },
+        "matchHistory": { "type": "array" },
+        "payoutSettings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "email",
+        "displayName",
+        "handle",
+        "phoneNumber",
+        "isAdmin",
+        "balanceETB",
+        "lockedStakeETB",
+        "lockedWithdrawalETB",
+        "online",
+        "currentTier",
+        "status",
+        "wins",
+        "losses",
+        "matchesPlayed",
+        "matchStats",
+        "matchHistory",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PhoneIndex": {
+      "title": "PhoneIndex",
+      "description": "Enforces unique one-account-per-phone-number registration constraint",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phoneNumber": { "type": "string", "minLength": 9, "maxLength": 20, "pattern": "^[0-9]{9,15}$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "phoneNumber", "createdAt", "updatedAt"]
+    },
+    "TxCodeIndex": {
+      "title": "TxCodeIndex",
+      "description": "Uniqueness lock index preventing reuse of CBE FT or Telebirr Transaction Reference IDs",
+      "type": "object",
+      "properties": {
+        "depositId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referenceId": { "type": "string", "minLength": 5, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["depositId", "userId", "referenceId", "createdAt", "updatedAt"]
+    },
+    "Deposit": {
+      "title": "Deposit",
+      "description": "Player ETB deposit submission with receipt URL, OCR extraction metadata, and verification status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "userPhone": { "type": "string", "minLength": 5, "maxLength": 24 },
+        "requestedAmountETB": { "type": "number" },
+        "extractedAmountETB": { "type": "number" },
+        "transactionCode": { "type": "string", "minLength": 5, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentMethod": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "paymentDetails": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "confidence": { "type": "string", "enum": ["High", "Medium", "Low"] },
+        "duplicateDetected": { "type": "boolean" },
+        "mismatchFlag": { "type": "boolean" },
+        "screenshotDataUrl": { "type": "string", "maxLength": 2000 },
+        "screenshotProvider": { "type": "string", "enum": ["cloudinary", "inline", "none"] },
+        "status": { "type": "string", "enum": ["Pending Review", "Verified", "Rejected"] },
+        "createdAtMs": { "type": "number" },
+        "reviewedAtMs": { "type": "number" },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "userName",
+        "userPhone",
+        "requestedAmountETB",
+        "transactionCode",
+        "paymentMethod",
+        "paymentDetails",
+        "confidence",
+        "duplicateDetected",
+        "mismatchFlag",
+        "screenshotDataUrl",
+        "status",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Withdrawal": {
+      "title": "Withdrawal",
+      "description": "ETB withdrawal request held in escrow with 24-hour auto-refund protection",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "amountETB": { "type": "number" },
+        "payoutMethod": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "payoutAccount": { "type": "string", "minLength": 5, "maxLength": 40 },
+        "accountHolder": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Expired / Refunded"] },
+        "createdAtMs": { "type": "number" },
+        "refundDeadlineMs": { "type": "number" },
+        "processedAtMs": { "type": "number" },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "userName",
+        "amountETB",
+        "payoutMethod",
+        "payoutAccount",
+        "accountHolder",
+        "status",
+        "createdAtMs",
+        "refundDeadlineMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable financial transaction audit entry per user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal", "stake_lock", "match_win", "refund"] },
+        "amountETB": { "type": "number" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "status": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "amountETB", "description", "status", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "SmsLog": {
+      "title": "SmsLog",
+      "description": "Incoming Telebirr or CBE bank SMS notification payload used for automated deposit matching",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "referenceId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "rawText": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "matched": { "type": "boolean" },
+        "matchedDepositId": { "type": "string", "maxLength": 128 },
+        "receivedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "channel", "referenceId", "amount", "rawText", "matched", "receivedAtMs", "createdAt", "updatedAt"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Platform stake tiers, deposit limits, commission rate, and cooldown timers",
+      "type": "object",
+      "properties": {
+        "stakeTiers": { "type": "array" },
+        "minDepositETB": { "type": "number" },
+        "maxDepositETB": { "type": "number" },
+        "commissionRate": { "type": "number" },
+        "withdrawalCooldownMs": { "type": "number" },
+        "withdrawalRefundWindowMs": { "type": "number" },
+        "totalCommissionEarnedETB": { "type": "number" },
+        "completedMatchesCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "stakeTiers",
+        "minDepositETB",
+        "maxDepositETB",
+        "commissionRate",
+        "withdrawalCooldownMs",
+        "withdrawalRefundWindowMs",
+        "totalCommissionEarnedETB",
+        "completedMatchesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RecentMatch": {
+      "title": "RecentMatch",
+      "description": "Settled Ludo match commission record for admin revenue auditing",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "stakeETB": { "type": "number" },
+        "poolETB": { "type": "number" },
+        "commissionETB": { "type": "number" },
+        "winnerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "winnerColor": { "type": "string", "enum": ["red", "yellow"] },
+        "endedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "stakeETB", "poolETB", "commissionETB", "winnerName", "winnerColor", "endedAtMs", "createdAt", "updatedAt"]
+    },
+    "LobbyPresence": {
+      "title": "LobbyPresence",
+      "description": "Public non-PII live lobby presence record synced from authoritative user profile for real-time opponent discovery",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "currentTier": { "type": "number" },
+        "balanceETB": { "type": "number" },
+        "wins": { "type": "number" },
+        "isOnline": { "type": "boolean" },
+        "isAdmin": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "lastActiveAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "handle",
+        "currentTier",
+        "balanceETB",
+        "wins",
+        "isOnline",
+        "isAdmin",
+        "status",
+        "lastActiveAtMs",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role membership documents"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Owner/admin isolated player profiles, balances, payout details, and match stats"
+    },
+    "/phoneIndex/{phoneNumber}": {
+      "schema": { "$ref": "#/entities/PhoneIndex" },
+      "description": "Unique phone number reservation per user"
+    },
+    "/txCodes/{referenceId}": {
+      "schema": { "$ref": "#/entities/TxCodeIndex" },
+      "description": "Unique CBE/Telebirr transaction reference ID lock table"
+    },
+    "/deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/Deposit" },
+      "description": "Player deposit requests pending OCR/SMS or manual admin verification"
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/Withdrawal" },
+      "description": "Escrowed withdrawal requests with 24-hour auto-refund deadlines"
+    },
+    "/ledger/{ledgerId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Per-user wallet transaction ledger"
+    },
+    "/smsLogs/{smsId}": {
+      "schema": { "$ref": "#/entities/SmsLog" },
+      "description": "Received Telebirr/CBE bank SMS webhook logs (receivedBankSMS)"
+    },
+    "/systemSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Global Addis Ludo Club parameters and commission totals"
+    },
+    "/recentMatches/{matchId}": {
+      "schema": { "$ref": "#/entities/RecentMatch" },
+      "description": "Settled match commission audit logs"
+    },
+    "/lobbyPresence/{userId}": {
+      "schema": { "$ref": "#/entities/LobbyPresence" },
+      "description": "Non-PII live online presence records for real active players in each stake tier"
+    }
+  }
+}

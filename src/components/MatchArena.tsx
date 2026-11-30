@@ -1,0 +1,495 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Volume2, VolumeX, Flag, Trophy, ArrowLeft, WifiOff } from 'lucide-react';
+import { enCopy } from '../i18n/en';
+import type { MatchState, PlayerSeatColor } from '../shared/types';
+import { LudoBoard } from './LudoBoard';
+import { soundFX } from '../utils/sound';
+
+interface MatchArenaProps {
+  match: MatchState | null;
+  currentUserId: string;
+  onRoll: (matchId: string) => void;
+  onMoveToken: (matchId: string, tokenIndex: number) => void;
+  onForfeit: (matchId: string) => void;
+  onSyncMatch: (matchId: string) => void;
+  onBackToLobby: () => void;
+}
+
+const PIP_MAP: Record<number, number[]> = {
+  1: [4],
+  2: [0, 8],
+  3: [0, 4, 8],
+  4: [0, 2, 6, 8],
+  5: [0, 2, 4, 6, 8],
+  6: [0, 2, 3, 5, 6, 8],
+};
+
+function DieFace({ value, rolling }: { value: number | null; rolling: boolean }) {
+  const pips = value ? PIP_MAP[value] ?? [] : [];
+  return (
+    <div
+      className={`grid h-13 w-13 sm:h-16 sm:w-16 shrink-0 grid-cols-3 grid-rows-3 gap-1 sm:gap-1.5 rounded-xl border border-[#D4AF37]/60 bg-[#F8FAFC] p-2 sm:p-2.5 shadow-inner ${
+        rolling ? 'animate-dice-tumble' : ''
+      }`}
+    >
+      {Array.from({ length: 9 }).map((_, idx) => (
+        <div key={idx} className="flex items-center justify-center">
+          {pips.includes(idx) ? (
+            <span className="h-2 w-2 sm:h-2.5 sm:w-2.5 rounded-full bg-[#0A110E]" />
+          ) : value === null && idx === 4 ? (
+            <span className="font-mono text-xs font-bold text-[#64748B]">?</span>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function MatchArena({
+  match: propMatch,
+  currentUserId,
+  onRoll,
+  onMoveToken,
+  onForfeit,
+  onSyncMatch,
+  onBackToLobby,
+}: MatchArenaProps) {
+  const [presentedMatch, setPresentedMatch] = useState<MatchState | null>(propMatch);
+  const [now, setNow] = useState(() => Date.now());
+  const [rollingAnim, setRollingAnim] = useState(false);
+  const [muted, setMuted] = useState(soundFX.muted);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [isPawnAnimating, setIsPawnAnimating] = useState(false);
+
+  const isPawnAnimatingRef = useRef(false);
+  const queuedMatchRef = useRef<MatchState | null>(null);
+  const presentedMatchRef = useRef<MatchState | null>(presentedMatch);
+  presentedMatchRef.current = presentedMatch;
+
+  const match = propMatch ? presentedMatch ?? propMatch : null;
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, []);
+
+  // Buffer newer turn states if a pawn is mid-step so animations finish smoothly before turn handoff
+  useEffect(() => {
+    if (!propMatch) {
+      queuedMatchRef.current = null;
+      isPawnAnimatingRef.current = false;
+      setIsPawnAnimating(false);
+      setPresentedMatch(null);
+      return;
+    }
+
+    const currentPresented = presentedMatchRef.current;
+    if (
+      !currentPresented ||
+      propMatch.id !== currentPresented.id ||
+      propMatch.phase === 'FINISHED'
+    ) {
+      queuedMatchRef.current = null;
+      setPresentedMatch(propMatch);
+      return;
+    }
+
+    if (isPawnAnimatingRef.current && propMatch.updatedAt > currentPresented.updatedAt) {
+      queuedMatchRef.current = propMatch;
+      return;
+    }
+
+    setPresentedMatch(propMatch);
+  }, [propMatch]);
+
+  const handleAnimatingChange = useCallback((animating: boolean) => {
+    isPawnAnimatingRef.current = animating;
+    setIsPawnAnimating(animating);
+    if (!animating && queuedMatchRef.current) {
+      const nextQueued = queuedMatchRef.current;
+      queuedMatchRef.current = null;
+      setPresentedMatch(nextQueued);
+    }
+  }, []);
+
+  // Safety watchdog so animation lock can never stall past 1.4s
+  useEffect(() => {
+    if (!isPawnAnimating) return;
+    const t = setTimeout(() => {
+      handleAnimatingChange(false);
+    }, 1400);
+    return () => clearTimeout(t);
+  }, [isPawnAnimating, handleAnimatingChange]);
+
+  // Reset transient click guard whenever server state advances
+  useEffect(() => {
+    setActionBusy(false);
+  }, [match?.id, match?.updatedAt, match?.phase, match?.currentTurn]);
+
+  // Safety clear if a transient network glitch took longer than 1.5s
+  useEffect(() => {
+    if (!actionBusy) return;
+    const t = setTimeout(() => setActionBusy(false), 1500);
+    return () => clearTimeout(t);
+  }, [actionBusy]);
+
+  // Sync latest match state immediately when returning to the Arena tab
+  useEffect(() => {
+    if (propMatch?.id && propMatch.phase !== 'FINISHED') {
+      onSyncMatch(propMatch.id);
+    }
+  }, [propMatch?.id, onSyncMatch]);
+
+  // Safety-net resync if a no-valid-move 1.2s auto-pass or turn deadline passes without a WS push
+  useEffect(() => {
+    if (!match || match.phase === 'FINISHED' || isPawnAnimating) return;
+    const isAutoPassing = match.phase === 'MOVE' && match.legalTokenIndices.length === 0;
+    const delayMs = isAutoPassing
+      ? 1350
+      : Math.max(400, match.turnDeadline - Date.now() + 500);
+
+    const t = setTimeout(() => {
+      onSyncMatch(match.id);
+    }, delayMs);
+    return () => clearTimeout(t);
+  }, [
+    match?.id,
+    match?.phase,
+    match?.currentTurn,
+    match?.updatedAt,
+    match?.turnDeadline,
+    match?.legalTokenIndices.length,
+    isPawnAnimating,
+    onSyncMatch,
+  ]);
+
+  useEffect(() => {
+    if (!match?.diceValue) return;
+    setRollingAnim(true);
+    soundFX.playDiceRoll();
+    const t = setTimeout(() => setRollingAnim(false), 300);
+    return () => clearTimeout(t);
+  }, [match?.diceValue, match?.updatedAt]);
+
+  useEffect(() => {
+    if (match?.phase === 'FINISHED') {
+      soundFX.playVictory();
+    }
+  }, [match?.phase]);
+
+  if (!match) {
+    return (
+      <section className="mx-auto max-w-[900px] px-6 py-16 text-center">
+        <div className="rounded-2xl border border-white/10 bg-[#13201A] p-10">
+          <h2 className="font-display text-2xl font-bold text-[#F3F6F4]">
+            {enCopy.arena.noActiveMatch}
+          </h2>
+          <p className="mx-auto mt-2 max-w-md text-sm text-[#A3B3AA]">
+            Challenge an online player in the Stake Lobby or start a match against the club bot to enter the live board.
+          </p>
+          <button
+            type="button"
+            onClick={onBackToLobby}
+            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-5 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            {enCopy.arena.returnLobby}
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const myColor: PlayerSeatColor | null =
+    match.players.red.userId === currentUserId
+      ? 'red'
+      : match.players.yellow.userId === currentUserId
+        ? 'yellow'
+        : null;
+
+  const isMyTurn = myColor !== null && match.currentTurn === myColor;
+  const canRoll = isMyTurn && match.phase === 'ROLL' && !actionBusy && !isPawnAnimating;
+  const secondsLeft = Math.max(0, Math.ceil((match.turnDeadline - now) / 1000));
+  const timerPct = Math.min(100, (secondsLeft / 25) * 100);
+
+  const redHomeCount = match.tokens.red.filter((p) => p === 56).length;
+  const yellowHomeCount = match.tokens.yellow.filter((p) => p === 56).length;
+
+  const opponentColor: PlayerSeatColor | null =
+    myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
+  const opponentSeat = opponentColor ? match.players[opponentColor] : null;
+  const disconnectSecondsLeft =
+    opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
+      ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - now) / 1000))
+      : null;
+
+  const handleToggleMute = () => {
+    soundFX.muted = !muted;
+    setMuted(soundFX.muted);
+  };
+
+  const handleRollClick = () => {
+    if (!canRoll) return;
+    setActionBusy(true);
+    onRoll(match.id);
+  };
+
+  const handleTokenClick = (tokenIndex: number) => {
+    if (actionBusy || isPawnAnimating || !isMyTurn || match.phase !== 'MOVE') return;
+    if (!match.legalTokenIndices.includes(tokenIndex)) return;
+    setActionBusy(true);
+    onMoveToken(match.id, tokenIndex);
+  };
+
+  const noMovesAvailable =
+    match.phase === 'MOVE' && match.legalTokenIndices.length === 0;
+
+  return (
+    <section className="mx-auto max-w-[1380px] px-3 py-3 sm:px-6 sm:py-6">
+      {/* Match Top Metadata Strip */}
+      <div className="mb-3 sm:mb-5 flex flex-wrap items-center justify-between gap-2 sm:gap-4 border-b border-white/10 pb-3 sm:pb-4">
+        <div>
+          <h1 className="font-display text-lg sm:text-2xl font-bold text-[#F3F6F4]">
+            Live 2-Player Ludo Match
+          </h1>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums">
+            <span>Stake {match.stakeETB} ETB</span>
+            <span aria-hidden="true">·</span>
+            <span>Pool {match.poolETB} ETB</span>
+            <span aria-hidden="true" className="hidden sm:inline">·</span>
+            <span className="hidden sm:inline">10% Fee {match.commissionETB} ETB</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-[#D4AF37]">Win {match.winnerPayoutETB} ETB</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 sm:gap-3">
+          <button
+            type="button"
+            onClick={handleToggleMute}
+            aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#13201A] px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs font-medium text-[#E5ECE8] hover:border-[#D4AF37]/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            <span className="hidden sm:inline">{muted ? 'Muted' : 'Sound On'}</span>
+          </button>
+
+          {match.phase !== 'FINISHED' ? (
+            <button
+              type="button"
+              onClick={() => onForfeit(match.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/15 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs font-medium text-[#FCA5A5] hover:bg-[#DC2626]/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Flag className="h-3.5 w-3.5" />
+              {enCopy.arena.forfeit}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onBackToLobby}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-1.5 sm:px-4 sm:py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {enCopy.arena.playAgain}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Disconnect / Reconnect Grace Notice */}
+      {disconnectSecondsLeft !== null && match.phase !== 'FINISHED' && (
+        <div className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs sm:text-sm text-[#FDE68A]">
+          <div className="flex items-center gap-2.5">
+            <WifiOff className="h-4 w-4 shrink-0" />
+            <span>
+              {opponentSeat?.displayName} disconnected. Auto-forfeit win triggers in{' '}
+              <strong className="font-mono tabular-nums">{disconnectSecondsLeft}s</strong> if they do not reconnect.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Main Split Arena */}
+      <div className="grid grid-cols-1 gap-3 sm:gap-6 lg:grid-cols-12 items-start">
+        {/* Left/Center: 15x15 Ludo Board */}
+        <div className="lg:col-span-7">
+          <LudoBoard
+            match={match}
+            myColor={myColor}
+            interactionLocked={actionBusy || isPawnAnimating}
+            onAnimatingChange={handleAnimatingChange}
+            onSelectToken={handleTokenClick}
+          />
+        </div>
+
+        {/* Right (Directly below board on mobile): Compact Turn Timer + Dice Controls, then Player Cards & Feed */}
+        <div className="space-y-3 sm:space-y-4 lg:col-span-5">
+          {/* Unified Turn Timer & Dice Roll Box (Compact, right below board on mobile & above player cards) */}
+          <div className="rounded-xl border border-[#D4AF37]/30 bg-[#13201A] p-3.5 sm:p-4">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="font-medium text-[#E5ECE8] truncate">
+                {match.phase === 'FINISHED'
+                  ? 'Game Complete'
+                  : isPawnAnimating
+                    ? 'Moving pawn...'
+                    : noMovesAvailable
+                      ? `Rolled ${match.diceValue ?? ''} · No valid moves — passing turn`
+                      : isMyTurn
+                        ? match.phase === 'MOVE'
+                          ? enCopy.arena.selectToken
+                          : enCopy.arena.yourTurn
+                        : `${match.players[match.currentTurn].displayName}'s Turn`}
+              </span>
+              {match.phase !== 'FINISHED' && !noMovesAvailable && (
+                <span
+                  className={`font-mono font-semibold tabular-nums shrink-0 ${
+                    secondsLeft <= 5 ? 'text-[#FCA5A5]' : 'text-[#D4AF37]'
+                  }`}
+                >
+                  {secondsLeft}s
+                </span>
+              )}
+            </div>
+
+            {match.phase !== 'FINISHED' && (
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    secondsLeft <= 5 && !noMovesAvailable ? 'bg-[#EF233C]' : 'bg-[#D4AF37]'
+                  }`}
+                  style={{ width: `${noMovesAvailable ? 0 : timerPct}%` }}
+                />
+              </div>
+            )}
+
+            <div className="mt-3 flex items-center justify-between gap-4">
+              <DieFace value={match.diceValue} rolling={rollingAnim} />
+
+              <div className="flex-1 min-w-0">
+                {match.phase === 'FINISHED' && match.winner ? (
+                  <div className="rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3">
+                    <div className="flex items-center gap-2 text-[#D4AF37] font-display font-bold text-sm">
+                      <Trophy className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{match.players[match.winner].displayName} Won!</span>
+                    </div>
+                    <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
+                      Credited +{match.winnerPayoutETB} ETB (10% fee: {match.commissionETB} ETB)
+                    </p>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canRoll}
+                    onClick={handleRollClick}
+                    className={`w-full rounded-lg px-4 py-3 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      canRoll
+                        ? 'bg-[#D4AF37] text-[#0A110E] hover:bg-[#E5C158] cursor-pointer'
+                        : 'bg-white/5 text-[#8E9F96] cursor-not-allowed'
+                    }`}
+                  >
+                    {isPawnAnimating
+                      ? 'Moving Pawn...'
+                      : canRoll
+                        ? enCopy.arena.rollDie
+                        : noMovesAvailable
+                          ? 'No valid moves — passing turn'
+                          : isMyTurn && match.phase === 'MOVE'
+                            ? 'Click Highlighted Pawn'
+                            : enCopy.arena.opponentTurn}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Player Cards */}
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-1 lg:gap-3">
+            {(['red', 'yellow'] as const).map((seatColor) => {
+              const seat = match.players[seatColor];
+              const isTurn = match.currentTurn === seatColor && match.phase !== 'FINISHED';
+              const homeCount = seatColor === 'red' ? redHomeCount : yellowHomeCount;
+              const isMe = seat.userId === currentUserId;
+              const crestSrc =
+                seatColor === 'red'
+                  ? '/src/assets/images/crest_player_red_1795462616628.jpg'
+                  : '/src/assets/images/crest_player_yellow_1795462616272.jpg';
+
+              return (
+                <div
+                  key={seatColor}
+                  className={`flex items-center justify-between gap-2.5 sm:gap-4 rounded-xl border p-3 sm:p-3.5 transition-colors ${
+                    isTurn
+                      ? 'border-[#D4AF37] bg-[#182922]'
+                      : 'border-white/10 bg-[#13201A]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+                    <div className="h-9 w-9 sm:h-11 sm:w-11 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0A110E]">
+                      <img
+                        src={crestSrc}
+                        alt={`${seatColor} player crest`}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="truncate font-display text-xs sm:text-base font-semibold text-[#F3F6F4]">
+                        {seat.displayName} {isMe ? '(You)' : ''}
+                      </p>
+                      <p className="text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums truncate">
+                        {seatColor === 'red' ? 'Red' : 'Yellow'} · Home {homeCount}/4
+                        {!seat.connected ? ' · Offline' : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="hidden sm:block text-right shrink-0">
+                    <span
+                      className={`text-xs font-semibold ${
+                        isTurn ? 'text-[#D4AF37]' : 'text-[#73857C]'
+                      }`}
+                    >
+                      {isTurn ? 'Active Turn' : 'Waiting'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Synchronized Move History */}
+          <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
+            <h2 className="font-display text-sm font-semibold text-[#F3F6F4]">
+              Synchronized Match Feed
+            </h2>
+            <div className="mt-3 max-h-52 space-y-2 overflow-y-auto pr-1">
+              {match.moveLog.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex items-start justify-between gap-3 border-b border-white/5 pb-2 text-xs last:border-0"
+                >
+                  <div className="min-w-0">
+                    <span
+                      className={`font-semibold ${
+                        entry.color === 'red' ? 'text-[#FCA5A5]' : 'text-[#FDE047]'
+                      }`}
+                    >
+                      {entry.playerName}:
+                    </span>{' '}
+                    <span className="text-[#CBD5CF]">{entry.text}</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#73857C] tabular-nums shrink-0">
+                    {new Date(entry.timestamp).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

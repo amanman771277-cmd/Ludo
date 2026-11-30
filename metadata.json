@@ -1,0 +1,6 @@
+{
+  "name": "Addis Ludo Club",
+  "description": "2-player real-time multiplayer Ludo platform with ETB stake lobbies, Gemini Vision OCR deposit verification, 2-hour withdrawal cooldown, and Admin console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

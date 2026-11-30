@@ -1,0 +1,600 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'amanuelyohannes929@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity Validation Blueprints (Create + Update safe: no existing() or diff() inside)
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.role is string && data.role == 'admin'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayoutSettings(ps) {
+      return ps is map
+        && ps.keys().hasAll(['preferredMethod'])
+        && ps.keys().hasOnly(['preferredMethod', 'telebirr', 'cbe'])
+        && ps.preferredMethod is string && ps.preferredMethod in ['Telebirr', 'CBE']
+        && (
+          !('telebirr' in ps) || (
+            ps.telebirr is map
+            && ps.telebirr.keys().hasAll(['phoneNumber', 'accountHolderName'])
+            && ps.telebirr.keys().hasOnly(['phoneNumber', 'accountHolderName'])
+            && ps.telebirr.phoneNumber is string && ps.telebirr.phoneNumber.size() >= 9 && ps.telebirr.phoneNumber.size() <= 20
+            && ps.telebirr.accountHolderName is string && ps.telebirr.accountHolderName.size() >= 2 && ps.telebirr.accountHolderName.size() <= 60
+          )
+        )
+        && (
+          !('cbe' in ps) || (
+            ps.cbe is map
+            && ps.cbe.keys().hasAll(['accountNumber', 'accountHolderName'])
+            && ps.cbe.keys().hasOnly(['accountNumber', 'accountHolderName'])
+            && ps.cbe.accountNumber is string && ps.cbe.accountNumber.size() >= 8 && ps.cbe.accountNumber.size() <= 24
+            && ps.cbe.accountHolderName is string && ps.cbe.accountHolderName.size() >= 2 && ps.cbe.accountHolderName.size() <= 60
+          )
+        );
+    }
+
+    function isValidMatchStats(ms) {
+      return ms is map
+        && ms.keys().hasAll(['totalGames', 'wins', 'losses', 'winPercentage'])
+        && ms.keys().hasOnly(['totalGames', 'wins', 'losses', 'winPercentage'])
+        && ms.totalGames is number && ms.totalGames >= 0
+        && ms.wins is number && ms.wins >= 0
+        && ms.losses is number && ms.losses >= 0
+        && ms.winPercentage is number && ms.winPercentage >= 0 && ms.winPercentage <= 100;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'id', 'email', 'displayName', 'handle', 'phoneNumber', 'isAdmin',
+          'balanceETB', 'lockedStakeETB', 'lockedWithdrawalETB', 'online',
+          'currentTier', 'status', 'wins', 'losses', 'matchesPlayed',
+          'matchStats', 'matchHistory', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'email', 'displayName', 'handle', 'phoneNumber', 'isAdmin',
+          'balanceETB', 'lockedStakeETB', 'lockedWithdrawalETB', 'lastDepositAtMs',
+          'online', 'currentTier', 'status', 'wins', 'losses', 'matchesPlayed',
+          'matchStats', 'matchHistory', 'payoutSettings', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40
+        && data.phoneNumber is string && data.phoneNumber.size() >= 9 && data.phoneNumber.size() <= 20 && data.phoneNumber.matches('^[0-9]{9,15}$')
+        && data.isAdmin is bool
+        && data.balanceETB is number && data.balanceETB >= 0 && data.balanceETB <= 10000000
+        && data.lockedStakeETB is number && data.lockedStakeETB >= 0 && data.lockedStakeETB <= 10000000
+        && data.lockedWithdrawalETB is number && data.lockedWithdrawalETB >= 0 && data.lockedWithdrawalETB <= 10000000
+        && (!('lastDepositAtMs' in data) || data.lastDepositAtMs == null || (data.lastDepositAtMs is number && data.lastDepositAtMs >= 0))
+        && data.online is bool
+        && data.currentTier is number && data.currentTier >= 10 && data.currentTier <= 100000
+        && data.status is string && data.status in ['active', 'suspended']
+        && data.wins is number && data.wins >= 0
+        && data.losses is number && data.losses >= 0
+        && data.matchesPlayed is number && data.matchesPlayed >= 0
+        && isValidMatchStats(data.matchStats)
+        && data.matchHistory is list && data.matchHistory.size() <= 100
+        && (data.matchHistory.size() == 0 || data.matchHistory[0] is map)
+        && (!('payoutSettings' in data) || data.payoutSettings == null || isValidPayoutSettings(data.payoutSettings))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLobbyPresence(data) {
+      return data.keys().hasAll([
+          'userId', 'displayName', 'handle', 'currentTier',
+          'balanceETB', 'wins', 'isOnline', 'isAdmin',
+          'status', 'lastActiveAtMs', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'handle', 'currentTier',
+          'balanceETB', 'wins', 'isOnline', 'isAdmin',
+          'status', 'lastActiveAtMs', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40
+        && data.currentTier is number && data.currentTier >= 10 && data.currentTier <= 100000
+        && data.balanceETB is number && data.balanceETB >= 0 && data.balanceETB <= 10000000
+        && data.wins is number && data.wins >= 0
+        && data.isOnline is bool
+        && data.isAdmin is bool
+        && data.status is string && data.status in ['active', 'suspended']
+        && data.lastActiveAtMs is number && data.lastActiveAtMs > 0
+        && data.updatedAt is timestamp;
+    }
+
+    function matchesUserProfileAfter(userId, data) {
+      return getAfter(/databases/$(database)/documents/users/$(userId)).data.displayName == data.displayName
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.handle == data.handle
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.balanceETB == data.balanceETB
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.wins == data.wins
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.isAdmin == data.isAdmin
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.status == data.status
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.currentTier == data.currentTier;
+    }
+
+    function isValidPhoneIndex(data) {
+      return data.keys().hasAll(['userId', 'phoneNumber', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'phoneNumber', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.phoneNumber is string && data.phoneNumber.size() >= 9 && data.phoneNumber.size() <= 20 && data.phoneNumber.matches('^[0-9]{9,15}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTxCode(data) {
+      return data.keys().hasAll(['depositId', 'userId', 'referenceId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['depositId', 'userId', 'referenceId', 'createdAt', 'updatedAt'])
+        && isValidId(data.depositId)
+        && isValidId(data.userId)
+        && data.referenceId is string && data.referenceId.size() >= 5 && data.referenceId.size() <= 64 && data.referenceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeposit(data) {
+      return data.keys().hasAll([
+          'id', 'userId', 'userName', 'userPhone', 'requestedAmountETB',
+          'transactionCode', 'paymentMethod', 'paymentDetails', 'confidence',
+          'duplicateDetected', 'mismatchFlag', 'screenshotDataUrl',
+          'status', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'userName', 'userPhone', 'requestedAmountETB',
+          'extractedAmountETB', 'transactionCode', 'paymentMethod', 'paymentDetails',
+          'confidence', 'duplicateDetected', 'mismatchFlag', 'screenshotDataUrl',
+          'screenshotProvider', 'status', 'createdAtMs', 'reviewedAtMs',
+          'adminNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 60
+        && data.userPhone is string && data.userPhone.size() >= 5 && data.userPhone.size() <= 24
+        && data.requestedAmountETB is number && data.requestedAmountETB >= 10 && data.requestedAmountETB <= 1000000
+        && (!('extractedAmountETB' in data) || data.extractedAmountETB == null || (data.extractedAmountETB is number && data.extractedAmountETB >= 0))
+        && data.transactionCode is string && data.transactionCode.size() >= 5 && data.transactionCode.size() <= 64 && data.transactionCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.paymentMethod is string && data.paymentMethod.size() >= 2 && data.paymentMethod.size() <= 40
+        && data.paymentDetails is string && data.paymentDetails.size() >= 1 && data.paymentDetails.size() <= 240
+        && data.confidence is string && data.confidence in ['High', 'Medium', 'Low']
+        && data.duplicateDetected is bool
+        && data.mismatchFlag is bool
+        && data.screenshotDataUrl is string && data.screenshotDataUrl.size() <= 2000
+        && (!('screenshotProvider' in data) || data.screenshotProvider == null || (data.screenshotProvider is string && data.screenshotProvider in ['cloudinary', 'inline', 'none']))
+        && data.status is string && data.status in ['Pending Review', 'Verified', 'Rejected']
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && (!('reviewedAtMs' in data) || data.reviewedAtMs == null || (data.reviewedAtMs is number && data.reviewedAtMs >= 0))
+        && (!('adminNote' in data) || data.adminNote == null || (data.adminNote is string && data.adminNote.size() <= 240))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWithdrawal(data) {
+      return data.keys().hasAll([
+          'id', 'userId', 'userName', 'amountETB', 'payoutMethod',
+          'payoutAccount', 'accountHolder', 'status', 'createdAtMs',
+          'refundDeadlineMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'userName', 'amountETB', 'payoutMethod',
+          'payoutAccount', 'accountHolder', 'status', 'createdAtMs',
+          'refundDeadlineMs', 'processedAtMs', 'adminNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 60
+        && data.amountETB is number && data.amountETB >= 10 && data.amountETB <= 1000000
+        && data.payoutMethod is string && data.payoutMethod.size() >= 2 && data.payoutMethod.size() <= 40
+        && data.payoutAccount is string && data.payoutAccount.size() >= 5 && data.payoutAccount.size() <= 40
+        && data.accountHolder is string && data.accountHolder.size() >= 2 && data.accountHolder.size() <= 60
+        && data.status is string && data.status in ['Pending', 'Approved', 'Rejected', 'Expired / Refunded']
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.refundDeadlineMs is number && data.refundDeadlineMs > data.createdAtMs
+        && (!('processedAtMs' in data) || data.processedAtMs == null || (data.processedAtMs is number && data.processedAtMs >= 0))
+        && (!('adminNote' in data) || data.adminNote == null || (data.adminNote is string && data.adminNote.size() <= 240))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLedger(data) {
+      return data.keys().hasAll(['id', 'userId', 'type', 'amountETB', 'description', 'status', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'type', 'amountETB', 'description', 'status', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.type is string && data.type in ['deposit', 'withdrawal', 'stake_lock', 'match_win', 'refund']
+        && data.amountETB is number
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 240
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
+        && data.createdAtMs is number && data.createdAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmsLog(data) {
+      return data.keys().hasAll(['id', 'channel', 'referenceId', 'amount', 'rawText', 'matched', 'receivedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'channel', 'referenceId', 'amount', 'rawText', 'matched', 'matchedDepositId', 'receivedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.channel is string && data.channel.size() >= 2 && data.channel.size() <= 40
+        && data.referenceId is string && data.referenceId.size() >= 4 && data.referenceId.size() <= 64 && data.referenceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.amount is number && data.amount >= 0
+        && data.rawText is string && data.rawText.size() >= 1 && data.rawText.size() <= 1000
+        && data.matched is bool
+        && (!('matchedDepositId' in data) || data.matchedDepositId == null || isValidId(data.matchedDepositId))
+        && data.receivedAtMs is number && data.receivedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemSettings(data) {
+      return data.keys().hasAll([
+          'stakeTiers', 'minDepositETB', 'maxDepositETB', 'commissionRate',
+          'withdrawalCooldownMs', 'withdrawalRefundWindowMs',
+          'totalCommissionEarnedETB', 'completedMatchesCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'stakeTiers', 'minDepositETB', 'maxDepositETB', 'commissionRate',
+          'withdrawalCooldownMs', 'withdrawalRefundWindowMs',
+          'totalCommissionEarnedETB', 'completedMatchesCount', 'createdAt', 'updatedAt'
+        ])
+        && data.stakeTiers is list && data.stakeTiers.size() >= 1 && data.stakeTiers.size() <= 20
+        && data.stakeTiers[0] is number
+        && data.minDepositETB is number && data.minDepositETB >= 10
+        && data.maxDepositETB is number && data.maxDepositETB >= data.minDepositETB
+        && data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 0.3
+        && data.withdrawalCooldownMs is number && data.withdrawalCooldownMs >= 0
+        && data.withdrawalRefundWindowMs is number && data.withdrawalRefundWindowMs >= 60000
+        && data.totalCommissionEarnedETB is number && data.totalCommissionEarnedETB >= 0
+        && data.completedMatchesCount is number && data.completedMatchesCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecentMatch(data) {
+      return data.keys().hasAll(['id', 'stakeETB', 'poolETB', 'commissionETB', 'winnerName', 'winnerColor', 'endedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'stakeETB', 'poolETB', 'commissionETB', 'winnerName', 'winnerColor', 'endedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.stakeETB is number && data.stakeETB >= 10
+        && data.poolETB is number && data.poolETB >= 20
+        && data.commissionETB is number && data.commissionETB >= 0
+        && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 60
+        && data.winnerColor is string && data.winnerColor in ['red', 'yellow']
+        && data.endedAtMs is number && data.endedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isBootstrapAdmin();
+      allow create, update: if isSignedIn() && isEmailVerified() && isValidId(userId) && isValidAdminUser(incoming()) && isBootstrapAdmin();
+      allow delete: if isSignedIn() && isValidId(userId) && isBootstrapAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isBootstrapAdmin();
+
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().id == userId
+        && incoming().isAdmin == false
+        && incoming().balanceETB == 600
+        && incoming().lockedStakeETB == 0
+        && incoming().lockedWithdrawalETB == 0
+        && incoming().status == 'active'
+        && incoming().wins == 0
+        && incoming().losses == 0
+        && incoming().matchesPlayed == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/phoneIndex/$(incoming().phoneNumber));
+
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().isAdmin == existing().isAdmin
+            && incoming().phoneNumber == existing().phoneNumber
+            && incoming().status == existing().status
+            && (
+              // Action 1: Profile / Payout / Tier / Online presence update
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'payoutSettings', 'currentTier', 'online', 'updatedAt'])
+              // Action 2: Withdrawal escrow conservation (balanceETB + lockedWithdrawalETB unchanged)
+              || (
+                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedWithdrawalETB', 'updatedAt'])
+                && (incoming().balanceETB + incoming().lockedWithdrawalETB) == (existing().balanceETB + existing().lockedWithdrawalETB)
+              )
+              // Action 3: Match stake lock conservation (balanceETB + lockedStakeETB unchanged)
+              || (
+                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'updatedAt'])
+                && (incoming().balanceETB + incoming().lockedStakeETB) == (existing().balanceETB + existing().lockedStakeETB)
+              )
+              // Action 4: Match settlement (requires active stake lock and bounded payout)
+              || (
+                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'wins', 'losses', 'matchesPlayed', 'matchStats', 'matchHistory', 'updatedAt'])
+                && existing().lockedStakeETB > 0
+                && incoming().lockedStakeETB < existing().lockedStakeETB
+                && incoming().matchesPlayed == existing().matchesPlayed + 1
+                && incoming().wins >= existing().wins
+                && incoming().losses >= existing().losses
+                && (incoming().wins + incoming().losses) == incoming().matchesPlayed
+                && incoming().balanceETB <= existing().balanceETB + (existing().lockedStakeETB * 2)
+              )
+            )
+          )
+        );
+    }
+
+    match /lobbyPresence/{userId} {
+      allow get: if isValidId(userId) && (existing().isOnline == true || isOwner(userId) || isAdmin());
+      allow list: if resource.data.isOnline == true;
+
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidLobbyPresence(incoming())
+        && incoming().userId == userId
+        && (!incoming().isOnline || (incoming().isAdmin == false && incoming().status == 'active'))
+        && incoming().updatedAt == request.time
+        && matchesUserProfileAfter(userId, incoming());
+
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(userId)
+        && isValidLobbyPresence(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && (!incoming().isOnline || (incoming().isAdmin == false && incoming().status == 'active'))
+            && matchesUserProfileAfter(userId, incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'handle', 'currentTier', 'balanceETB',
+              'wins', 'isOnline', 'isAdmin', 'status', 'lastActiveAtMs', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /phoneIndex/{phoneNumber} {
+      allow get: if isSignedIn() && isValidId(phoneNumber) && (isAdmin() || !exists(/databases/$(database)/documents/phoneIndex/$(phoneNumber)) || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() && isBootstrapAdmin();
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(phoneNumber)
+        && isValidPhoneIndex(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().phoneNumber == phoneNumber
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/phoneIndex/$(phoneNumber));
+      allow update, delete: if isSignedIn() && isValidId(phoneNumber) && isAdmin();
+    }
+
+    match /txCodes/{referenceId} {
+      allow get: if isSignedIn() && isValidId(referenceId) && (isAdmin() || !exists(/databases/$(database)/documents/txCodes/$(referenceId)) || existing().userId == request.auth.uid);
+      allow list: if isSignedIn() && isBootstrapAdmin();
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(referenceId)
+        && isValidTxCode(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().referenceId == referenceId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/txCodes/$(referenceId))
+        && existsAfter(/databases/$(database)/documents/deposits/$(incoming().depositId));
+      allow update, delete: if isSignedIn() && isValidId(referenceId) && isAdmin();
+    }
+
+    match /deposits/{depositId} {
+      allow get: if isSignedIn() && isValidId(depositId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(depositId)
+        && isValidDeposit(incoming())
+        && incoming().id == depositId
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'Pending Review'
+        && incoming().reviewedAtMs == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/txCodes/$(incoming().transactionCode));
+
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(depositId)
+        && isValidDeposit(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().transactionCode == existing().transactionCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'Pending Review'
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAtMs', 'adminNote', 'updatedAt']);
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow get: if isSignedIn() && isValidId(withdrawalId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(withdrawalId)
+        && isValidWithdrawal(incoming())
+        && incoming().id == withdrawalId
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'Pending'
+        && incoming().processedAtMs == null
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lockedWithdrawalETB >= incoming().amountETB;
+
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(withdrawalId)
+        && isValidWithdrawal(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().amountETB == existing().amountETB
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'Pending'
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'processedAtMs', 'adminNote', 'updatedAt'])
+          )
+          || (
+            isOwner(existing().userId)
+            && incoming().status == 'Expired / Refunded'
+            && request.time.toMillis() >= existing().refundDeadlineMs
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'processedAtMs', 'adminNote', 'updatedAt'])
+          )
+        );
+    }
+
+    match /ledger/{ledgerId} {
+      allow get: if isSignedIn() && isValidId(ledgerId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(ledgerId)
+        && isValidLedger(incoming())
+        && incoming().id == ledgerId
+        && (incoming().userId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+    }
+
+    match /smsLogs/{smsId} {
+      allow get: if isSignedIn() && isValidId(smsId) && isAdmin();
+      allow list: if isSignedIn() && isBootstrapAdmin();
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(smsId)
+        && isValidSmsLog(incoming())
+        && incoming().id == smsId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(smsId)
+        && isValidSmsLog(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['matched', 'matchedDepositId', 'updatedAt']);
+    }
+
+    match /systemSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'club';
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(settingId)
+        && settingId == 'club'
+        && isValidSystemSettings(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(settingId)
+        && settingId == 'club'
+        && isValidSystemSettings(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalCommissionEarnedETB', 'completedMatchesCount', 'updatedAt'])
+            && incoming().completedMatchesCount == existing().completedMatchesCount + 1
+            && incoming().totalCommissionEarnedETB >= existing().totalCommissionEarnedETB
+          )
+        );
+    }
+
+    match /recentMatches/{matchId} {
+      allow get: if isSignedIn() && isValidId(matchId) && isAdmin();
+      allow list: if isSignedIn() && isBootstrapAdmin();
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(matchId)
+        && isValidRecentMatch(incoming())
+        && incoming().id == matchId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+    }
+  }
+}

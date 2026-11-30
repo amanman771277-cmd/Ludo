@@ -1,0 +1,1420 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { Header, type AppView } from './components/Header';
+import { LobbyView } from './components/LobbyView';
+import { MatchArena } from './components/MatchArena';
+import { WalletView } from './components/WalletView';
+import { RulesView } from './components/RulesView';
+import { ProfileView } from './components/ProfileView';
+import { AdminView, type AdminLoginPayload } from './components/AdminView';
+import { AuthModal, type AuthModalMode } from './components/AuthModal';
+import { auth, isFirebaseConfigured } from './firebase';
+import {
+  ensureDefaultSystemSettingsIfAdmin,
+  ingestAndMatchSmsLogInFirestore,
+  isBootstrapAdminEmail,
+  LOBBY_PRESENCE_TTL_MS,
+  markLobbyPresenceOffline,
+  reconcileExpiredWithdrawalsInFirestore,
+  signOutFirebase,
+  subscribeAdminDashboardCollections,
+  subscribeLiveLobbyPresence,
+  subscribeSystemSettings,
+  subscribeUserDeposits,
+  subscribeUserLedger,
+  subscribeUserProfile,
+  subscribeUserWithdrawals,
+  syncMatchSettlementInFirestore,
+  syncMatchStakeLockInFirestore,
+  updateUserProfileNameInFirestore,
+  updateUserTierInFirestore,
+  upsertLobbyPresenceByUid,
+  type LiveLobbyPlayer,
+} from './services/firestoreService';
+import type {
+  AdminDashboardPayload,
+  AuthResponse,
+  ChallengeInvite,
+  DepositRecord,
+  LedgerEntry,
+  MatchState,
+  SmsLogRecord,
+  SystemConfig,
+  UserProfile,
+  WithdrawalRequest,
+} from './shared/types';
+
+function hasSessionMatchFlag(prefix: string, matchId: string): boolean {
+  try {
+    return window.sessionStorage.getItem(`${prefix}:${matchId}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSessionMatchFlag(prefix: string, matchId: string): void {
+  try {
+    window.sessionStorage.setItem(`${prefix}:${matchId}`, '1');
+  } catch {
+    // Ignore storage failures
+  }
+}
+
+export default function App() {
+  const [activeView, setActiveView] = useState<AppView>(() =>
+    window.location.pathname.startsWith('/admin') ? 'admin' : 'lobby'
+  );
+
+  // Tokens held strictly in React JS memory (never localStorage or sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminDashboard, setAdminDashboard] = useState<AdminDashboardPayload | null>(null);
+
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [publicTier, setPublicTier] = useState<number>(100);
+  const [bootstrapReady, setBootstrapReady] = useState(false);
+
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [pendingGoogleUser, setPendingGoogleUser] = useState<FirebaseUser | null>(null);
+  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState(false);
+
+  const [adminDeposits, setAdminDeposits] = useState<DepositRecord[]>([]);
+  const [adminWithdrawals, setAdminWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [adminAllUsers, setAdminAllUsers] = useState<UserProfile[]>([]);
+  const [adminSmsLogs, setAdminSmsLogs] = useState<SmsLogRecord[]>([]);
+  const [adminRecentMatches, setAdminRecentMatches] = useState<
+    AdminDashboardPayload['recentMatches']
+  >([]);
+  const [systemCommissionTotal, setSystemCommissionTotal] = useState(0);
+  const [systemMatchesCount, setSystemMatchesCount] = useState(0);
+  const [liveActiveMatchesCount, setLiveActiveMatchesCount] = useState(0);
+
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
+
+  const [config, setConfig] = useState<SystemConfig>({
+    stakeTiers: [100, 200, 500, 1000],
+    minDepositETB: 100,
+    maxDepositETB: 50000,
+    commissionRate: 0.1,
+    withdrawalCooldownMs: 7_200_000,
+    withdrawalRefundWindowMs: 86_400_000,
+  });
+  const [onlineInTier, setOnlineInTier] = useState<UserProfile[]>([]);
+  const [tierCounts, setTierCounts] = useState<Record<number, number>>({});
+  const [livePresencePlayers, setLivePresencePlayers] = useState<LiveLobbyPlayer[]>([]);
+  const [presenceNowMs, setPresenceNowMs] = useState(() => Date.now());
+  const [deposits, setDeposits] = useState<DepositRecord[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [ledger, setLedger] = useState<LedgerEntry[]>([]);
+
+  const [activeMatch, setActiveMatch] = useState<MatchState | null>(null);
+  const [incomingChallenges, setIncomingChallenges] = useState<ChallengeInvite[]>([]);
+  const [sentChallengeIds, setSentChallengeIds] = useState<Set<string>>(() => new Set());
+  const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
+  const adminTokenRef = useRef<string | null>(null);
+  adminTokenRef.current = adminToken;
+  const userRef = useRef<UserProfile | null>(null);
+  userRef.current = user;
+  const activeViewRef = useRef<AppView>(activeView);
+  activeViewRef.current = activeView;
+  const authModalOpenRef = useRef(authModalOpen);
+  authModalOpenRef.current = authModalOpen;
+  const authModalModeRef = useRef(authModalMode);
+  authModalModeRef.current = authModalMode;
+  const isFirebaseAdminRef = useRef(isFirebaseAdmin);
+  isFirebaseAdminRef.current = isFirebaseAdmin;
+  const hasFirestoreConfigRef = useRef(false);
+  const lastSyncedFirebaseKeyRef = useRef<string | null>(null);
+  const lastServerResyncAtRef = useRef<number>(0);
+  const lockPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const lockedMatchIdsRef = useRef<Set<string>>(new Set());
+  const settledMatchIdsRef = useRef<Set<string>>(new Set());
+  const autoOpenedMatchIdRef = useRef<string | null>(null);
+
+  const isAdminSession = Boolean((user?.isAdmin && adminToken) || isFirebaseAdmin);
+
+  const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
+    setToast({ text, tone });
+  }, []);
+
+  const openAuthModal = useCallback((mode: AuthModalMode = 'login') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+  }, []);
+
+  const applyIncomingMatchState = useCallback((incoming: MatchState) => {
+    setActiveMatch((prev) => {
+      if (!prev || prev.id !== incoming.id) {
+        return incoming;
+      }
+      if (prev.phase === 'FINISHED' && incoming.phase !== 'FINISHED') {
+        return prev;
+      }
+      if (incoming.updatedAt < prev.updatedAt) {
+        return prev;
+      }
+      return incoming;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const id = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(id);
+  }, [toast]);
+
+  const navigate = useCallback(
+    (view: AppView) => {
+      if (view === 'admin' && !isAdminSession && user) {
+        setActiveView('lobby');
+        if (window.location.pathname !== '/') {
+          window.history.pushState({}, '', '/');
+        }
+        return;
+      }
+      setActiveView(view);
+      const targetPath = view === 'admin' ? '/admin' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+    },
+    [isAdminSession, user]
+  );
+
+  useEffect(() => {
+    if (activeView === 'admin' && user && !isAdminSession) {
+      setActiveView('lobby');
+      if (window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
+      }
+      return;
+    }
+    if (activeView === 'admin' && adminToken && !isFirebaseAdmin) {
+      void fetch('/api/admin/dashboard', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((dash: AdminDashboardPayload | null) => {
+          if (dash) setAdminDashboard(dash);
+        })
+        .catch(() => {});
+    }
+  }, [activeView, user, isAdminSession, adminToken, isFirebaseAdmin]);
+
+  const syncInFlightRef = useRef<Set<string>>(new Set());
+  const lastSyncAtRef = useRef<Map<string, number>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchBootstrap = useCallback(
+    async (tokenOverride?: string | null, tierOverride?: number) => {
+      const token = tokenOverride !== undefined ? tokenOverride : authTokenRef.current;
+      const params = new URLSearchParams();
+      if (tierOverride) params.set('tier', String(tierOverride));
+      const qs = params.toString();
+      try {
+        const res = await fetch(`/api/bootstrap${qs ? `?${qs}` : ''}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) {
+          if (mountedRef.current) setBootstrapReady(true);
+          return;
+        }
+        const data = (await res.json()) as {
+          user: UserProfile | null;
+          config: SystemConfig;
+          onlineInTier: UserProfile[];
+          tierCounts: Record<number, number>;
+          ledger: LedgerEntry[];
+          deposits: DepositRecord[];
+          withdrawals: WithdrawalRequest[];
+          activeMatch: MatchState | null;
+          notifications?: string[];
+        };
+        if (!mountedRef.current) return;
+        const isGoogleUser = userRef.current?.authProvider === 'google';
+        if (!isGoogleUser) {
+          setUser(data.user);
+          if (!hasFirestoreConfigRef.current) {
+            setConfig(data.config);
+          }
+          setLedger(data.ledger);
+          setDeposits(data.deposits);
+          setWithdrawals(data.withdrawals);
+        }
+        setOnlineInTier(data.onlineInTier);
+        setTierCounts(data.tierCounts);
+        if (data.activeMatch) {
+          applyIncomingMatchState(data.activeMatch);
+        }
+        if (data.notifications && data.notifications.length > 0) {
+          showToast(data.notifications[data.notifications.length - 1]);
+        }
+      } catch {
+        // Transient network/restart interruption; WebSocket reconnect will resync state
+      } finally {
+        if (mountedRef.current) {
+          setBootstrapReady(true);
+        }
+      }
+    },
+    [applyIncomingMatchState, showToast]
+  );
+
+  useEffect(() => {
+    void fetchBootstrap(null, publicTier);
+  }, [fetchBootstrap]);
+
+  useEffect(() => {
+    if (!activeMatch || activeMatch.phase === 'FINISHED') return;
+    if (autoOpenedMatchIdRef.current !== activeMatch.id) {
+      autoOpenedMatchIdRef.current = activeMatch.id;
+      setActiveView('arena');
+    }
+  }, [activeMatch?.id, activeMatch?.phase]);
+
+  // Global Firestore systemSettings/club listener
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    return subscribeSystemSettings(
+      ({ config: fsConfig, totalCommissionEarnedETB, completedMatchesCount }) => {
+        hasFirestoreConfigRef.current = true;
+        setConfig(fsConfig);
+        setSystemCommissionTotal(totalCommissionEarnedETB);
+        setSystemMatchesCount(completedMatchesCount);
+      }
+    );
+  }, []);
+
+  // Global Firestore live lobbyPresence listener & freshness clock
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    const unsub = subscribeLiveLobbyPresence((players) => {
+      setPresenceNowMs(Date.now());
+      setLivePresencePlayers(players);
+    });
+    const timer = setInterval(() => {
+      setPresenceNowMs(Date.now());
+    }, 15_000);
+    return () => {
+      unsub();
+      clearInterval(timer);
+    };
+  }, []);
+
+  // Live online presence heartbeat & tab-close offline cleanup for active Firebase players
+  useEffect(() => {
+    if (!isFirebaseConfigured || !firebaseUser || !user || user.authProvider !== 'google') return;
+    if (user.isAdmin || isFirebaseAdmin || user.status !== 'active') return;
+
+    const uid = firebaseUser.uid;
+    void upsertLobbyPresenceByUid(uid, true);
+
+    const heartbeat = setInterval(() => {
+      void upsertLobbyPresenceByUid(uid, true);
+    }, 25_000);
+
+    const handlePageHide = () => {
+      void markLobbyPresenceOffline(uid);
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      clearInterval(heartbeat);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+    };
+  }, [firebaseUser, user?.id, user?.authProvider, user?.isAdmin, user?.status, isFirebaseAdmin]);
+
+  // Firebase Auth & real-time user/admin Firestore subscriptions
+  useEffect(() => {
+    if (!isFirebaseConfigured || !auth) return;
+
+    let unsubUserListeners: Array<() => void> = [];
+    let unsubAdminListeners: (() => void) | null = null;
+
+    const cleanupDataListeners = () => {
+      for (const unsub of unsubUserListeners) unsub();
+      unsubUserListeners = [];
+      if (unsubAdminListeners) {
+        unsubAdminListeners();
+        unsubAdminListeners = null;
+      }
+    };
+
+    const syncFirebaseProfileToServer = async (profile: UserProfile, adminFlag: boolean) => {
+      const syncKey = [
+        profile.id,
+        profile.displayName,
+        profile.balanceETB,
+        profile.lockedStakeETB,
+        profile.lockedWithdrawalETB ?? 0,
+        profile.currentTier,
+        profile.status,
+        Boolean(profile.isAdmin || adminFlag),
+      ].join('|');
+
+      if (lastSyncedFirebaseKeyRef.current === syncKey && authTokenRef.current) {
+        return;
+      }
+      lastSyncedFirebaseKeyRef.current = syncKey;
+
+      try {
+        const res = await fetch('/api/auth/firebase-sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user: profile,
+            isAdminSession: Boolean(profile.isAdmin || adminFlag),
+          }),
+        });
+        if (!res.ok || !mountedRef.current) return;
+        const syncData = (await res.json()) as {
+          authToken: string;
+          adminToken?: string;
+          activeMatch?: MatchState | null;
+        };
+        if (!mountedRef.current) return;
+
+        setAuthToken(syncData.authToken);
+        authTokenRef.current = syncData.authToken;
+        if (syncData.adminToken) {
+          setAdminToken(syncData.adminToken);
+          adminTokenRef.current = syncData.adminToken;
+        }
+        if (syncData.activeMatch) {
+          applyIncomingMatchState(syncData.activeMatch);
+        }
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({ type: 'session:hello', payload: { token: syncData.authToken } })
+          );
+          if (syncData.adminToken) {
+            wsRef.current.send(
+              JSON.stringify({ type: 'admin:subscribe', payload: { token: syncData.adminToken } })
+            );
+          }
+        }
+      } catch {
+        // Reset key so next snapshot or reconnect retries syncing
+        lastSyncedFirebaseKeyRef.current = null;
+      }
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
+      cleanupDataListeners();
+
+      if (!fbUser) {
+        setFirebaseUser(null);
+        setPendingGoogleUser(null);
+        setIsFirebaseAdmin(false);
+        lastSyncedFirebaseKeyRef.current = null;
+
+        if (userRef.current?.authProvider === 'google') {
+          setAuthToken(null);
+          authTokenRef.current = null;
+          setAdminToken(null);
+          adminTokenRef.current = null;
+          setAdminDashboard(null);
+          setUser(null);
+          setDeposits([]);
+          setWithdrawals([]);
+          setLedger([]);
+          setActiveMatch(null);
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: 'session:logout', payload: {} }));
+          }
+        }
+        return;
+      }
+
+      setFirebaseUser(fbUser);
+      const adminFlag = isBootstrapAdminEmail(fbUser.email);
+      setIsFirebaseAdmin(adminFlag);
+
+      if (adminFlag) {
+        void ensureDefaultSystemSettingsIfAdmin(true);
+        unsubAdminListeners = subscribeAdminDashboardCollections({
+          onDeposits: setAdminDeposits,
+          onWithdrawals: setAdminWithdrawals,
+          onUsers: setAdminAllUsers,
+          onSmsLogs: setAdminSmsLogs,
+          onRecentMatches: setAdminRecentMatches,
+        });
+      }
+
+      const unsubProfile = subscribeUserProfile(fbUser.uid, (fsProfile) => {
+        if (!mountedRef.current) return;
+        if (!fsProfile) {
+          setPendingGoogleUser(fbUser);
+          if (!adminFlag && activeViewRef.current !== 'admin') {
+            setAuthModalMode('complete-google');
+            setAuthModalOpen(true);
+          } else if (authModalOpenRef.current) {
+            setAuthModalMode('complete-google');
+          }
+          return;
+        }
+
+        const effectiveProfile: UserProfile =
+          adminFlag && !fsProfile.isAdmin ? { ...fsProfile, isAdmin: true } : fsProfile;
+
+        setPendingGoogleUser(null);
+        setUser(effectiveProfile);
+        if (authModalOpenRef.current) {
+          setAuthModalOpen(false);
+          if (authModalModeRef.current !== 'complete-google') {
+            showToast(`Welcome, ${effectiveProfile.displayName}!`);
+          }
+        }
+        void syncFirebaseProfileToServer(effectiveProfile, adminFlag);
+      });
+
+      const unsubDeps = subscribeUserDeposits(fbUser.uid, (items) => {
+        if (mountedRef.current) setDeposits(items);
+      });
+      const unsubWds = subscribeUserWithdrawals(fbUser.uid, (items) => {
+        if (mountedRef.current) setWithdrawals(items);
+      });
+      const unsubLed = subscribeUserLedger(fbUser.uid, (items) => {
+        if (mountedRef.current) setLedger(items);
+      });
+
+      unsubUserListeners = [unsubProfile, unsubDeps, unsubWds, unsubLed];
+    });
+
+    return () => {
+      unsubAuth();
+      cleanupDataListeners();
+    };
+  }, [applyIncomingMatchState, showToast]);
+
+  const freshLivePlayers = useMemo(
+    () =>
+      livePresencePlayers.filter(
+        (p) =>
+          !p.profile.isAdmin &&
+          p.profile.status === 'active' &&
+          presenceNowMs - p.lastActiveAtMs <= LOBBY_PRESENCE_TTL_MS
+      ),
+    [livePresencePlayers, presenceNowMs]
+  );
+
+  const effectiveTierCounts = useMemo(() => {
+    if (!isFirebaseConfigured) return tierCounts;
+    const counts: Record<number, number> = {};
+    for (const tier of config.stakeTiers) {
+      counts[tier] = freshLivePlayers.filter(
+        (p) => p.profile.currentTier === tier && p.profile.balanceETB >= tier
+      ).length;
+    }
+    return counts;
+  }, [config.stakeTiers, freshLivePlayers, tierCounts]);
+
+  const effectiveOnlineInTier = useMemo(() => {
+    if (!isFirebaseConfigured) return onlineInTier;
+    const activeTier = user ? user.currentTier : publicTier;
+    return freshLivePlayers
+      .filter(
+        (p) =>
+          p.profile.id !== user?.id &&
+          p.profile.currentTier === activeTier &&
+          p.profile.balanceETB >= activeTier
+      )
+      .map((p) => p.profile);
+  }, [freshLivePlayers, onlineInTier, publicTier, user]);
+
+  // Assemble live AdminDashboardPayload from Firestore when signed in as Firebase Admin
+  useEffect(() => {
+    if (!isFirebaseAdmin) return;
+    const totalApprovedDepositsETB = adminDeposits
+      .filter((d) => d.status === 'Verified')
+      .reduce((sum, d) => sum + d.requestedAmountETB, 0);
+    const pendingDepositsCount = adminDeposits.filter((d) => d.status === 'Pending Review').length;
+    const pendingWithdrawals = adminWithdrawals.filter((w) => w.status === 'Pending');
+    const pendingWithdrawalsETB = pendingWithdrawals.reduce((sum, w) => sum + w.amountETB, 0);
+    const liveIds = new Set(freshLivePlayers.map((p) => p.profile.id));
+
+    setAdminDashboard({
+      metrics: {
+        totalUsers: adminAllUsers.length,
+        onlinePlayers: liveIds.size,
+        totalApprovedDepositsETB,
+        pendingDepositsCount,
+        pendingWithdrawalsCount: pendingWithdrawals.length,
+        pendingWithdrawalsETB,
+        totalCommissionEarnedETB: systemCommissionTotal,
+        activeMatchesCount: liveActiveMatchesCount,
+        completedMatchesCount: systemMatchesCount,
+      },
+      deposits: adminDeposits,
+      withdrawals: adminWithdrawals,
+      users: adminAllUsers.map((u) => ({
+        ...u,
+        online: liveIds.has(u.id),
+      })),
+      config,
+      smsLogs: adminSmsLogs,
+      recentMatches: adminRecentMatches,
+    });
+  }, [
+    isFirebaseAdmin,
+    adminDeposits,
+    adminWithdrawals,
+    adminAllUsers,
+    adminSmsLogs,
+    adminRecentMatches,
+    config,
+    systemCommissionTotal,
+    systemMatchesCount,
+    liveActiveMatchesCount,
+    freshLivePlayers,
+  ]);
+
+  // Client-side 24h withdrawal auto-refund reconciliation in Firestore (on change + every 60s)
+  useEffect(() => {
+    if (!user || user.authProvider !== 'google') return;
+
+    let cancelled = false;
+    const runCheck = async () => {
+      try {
+        const notices = await reconcileExpiredWithdrawalsInFirestore(user.id, withdrawals);
+        if (!cancelled && notices.length > 0) {
+          showToast(notices[notices.length - 1]);
+        }
+      } catch {
+        // Non-fatal; retried on next 60s tick
+      }
+    };
+
+    void runCheck();
+    const timer = setInterval(() => {
+      void runCheck();
+    }, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [user?.id, user?.authProvider, withdrawals, showToast]);
+
+  // Persist match stake locks and match settlements into Firestore for Google-authenticated players
+  useEffect(() => {
+    const u = userRef.current;
+    if (!activeMatch || !u || u.authProvider !== 'google') return;
+
+    const isRed = activeMatch.players.red.userId === u.id;
+    const isYellow = activeMatch.players.yellow.userId === u.id;
+    if (!isRed && !isYellow) return;
+
+    const opponentName = isRed
+      ? activeMatch.players.yellow.displayName
+      : activeMatch.players.red.displayName;
+
+    if (
+      activeMatch.phase !== 'FINISHED' &&
+      !lockedMatchIdsRef.current.has(activeMatch.id) &&
+      !hasSessionMatchFlag('addis_ludo_locked', activeMatch.id)
+    ) {
+      lockedMatchIdsRef.current.add(activeMatch.id);
+      markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
+      if (u.lockedStakeETB < activeMatch.stakeETB) {
+        const lockPromise = syncMatchStakeLockInFirestore(
+          u.id,
+          activeMatch.stakeETB,
+          opponentName
+        ).catch(() => {});
+        lockPromisesRef.current.set(activeMatch.id, lockPromise);
+      }
+    }
+
+    if (
+      activeMatch.phase === 'FINISHED' &&
+      activeMatch.winner &&
+      !settledMatchIdsRef.current.has(activeMatch.id) &&
+      !hasSessionMatchFlag('addis_ludo_settled', activeMatch.id)
+    ) {
+      settledMatchIdsRef.current.add(activeMatch.id);
+      markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
+      const won =
+        (isRed && activeMatch.winner === 'red') ||
+        (isYellow && activeMatch.winner === 'yellow');
+      const winnerSeat = activeMatch.players[activeMatch.winner];
+
+      void (async () => {
+        const pendingLock = lockPromisesRef.current.get(activeMatch.id);
+        if (pendingLock) {
+          await pendingLock;
+          lockPromisesRef.current.delete(activeMatch.id);
+        }
+        await syncMatchSettlementInFirestore({
+          uid: u.id,
+          matchId: activeMatch.id,
+          stakeETB: activeMatch.stakeETB,
+          won,
+          payoutETB: won ? activeMatch.winnerPayoutETB : 0,
+          commissionETB: activeMatch.commissionETB,
+          opponentName,
+          winnerName: winnerSeat.displayName,
+          winnerColor: activeMatch.winner!,
+        }).catch(() => {});
+      })();
+    }
+  }, [activeMatch]);
+
+  const syncMatchState = useCallback(
+    async (matchId: string, isRetry = false) => {
+      const token = authTokenRef.current;
+      if (!token || !matchId) return;
+
+      const now = Date.now();
+      const lastSync = lastSyncAtRef.current.get(matchId) ?? 0;
+      if (!isRetry && (syncInFlightRef.current.has(matchId) || now - lastSync < 250)) {
+        return;
+      }
+
+      syncInFlightRef.current.add(matchId);
+      lastSyncAtRef.current.set(matchId, now);
+
+      try {
+        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || !mountedRef.current) return;
+        const data = (await res.json()) as { match?: MatchState };
+        if (data.match && mountedRef.current) {
+          applyIncomingMatchState(data.match);
+          if (data.match.phase === 'FINISHED') {
+            void fetchBootstrap(token);
+          }
+        }
+      } catch {
+        // Retry once quietly if a transient fetch interruption occurred (e.g. brief dev server reload)
+        if (!isRetry && mountedRef.current && authTokenRef.current === token) {
+          setTimeout(() => {
+            if (mountedRef.current && authTokenRef.current === token) {
+              void syncMatchState(matchId, true);
+            }
+          }, 800);
+        }
+      } finally {
+        syncInFlightRef.current.delete(matchId);
+      }
+    },
+    [applyIncomingMatchState, fetchBootstrap]
+  );
+
+  useEffect(() => {
+    if (activeView !== 'arena' || !authTokenRef.current) return;
+    if (activeMatch?.id) {
+      void syncMatchState(activeMatch.id);
+      return;
+    }
+    const token = authTokenRef.current;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch('/api/matches/active', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!res.ok || !mountedRef.current) return;
+        const data = (await res.json()) as { match?: MatchState | null };
+        if (data.match && mountedRef.current) {
+          applyIncomingMatchState(data.match);
+        }
+      } catch {
+        // Ignore transient network errors or aborted checks when leaving Arena
+      }
+    })();
+    return () => controller.abort();
+  }, [activeView, activeMatch?.id, syncMatchState, applyIncomingMatchState]);
+
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'session:hello',
+            payload: authTokenRef.current ? { token: authTokenRef.current } : {},
+          })
+        );
+        if (adminTokenRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'admin:subscribe',
+              payload: { token: adminTokenRef.current },
+            })
+          );
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as { type: string; payload: unknown };
+          if (msg.type === 'lobby:state') {
+            const p = msg.payload as {
+              user: UserProfile;
+              config: SystemConfig;
+              onlineInTier: UserProfile[];
+              tierCounts: Record<number, number>;
+            };
+            if (userRef.current?.authProvider !== 'google') {
+              setUser(p.user);
+              if (!hasFirestoreConfigRef.current) {
+                setConfig(p.config);
+              }
+            }
+            setOnlineInTier(p.onlineInTier);
+            setTierCounts(p.tierCounts);
+          } else if (msg.type === 'lobby:public') {
+            const p = msg.payload as {
+              config: SystemConfig;
+              onlineInTier: UserProfile[];
+              tierCounts: Record<number, number>;
+            };
+            if (!hasFirestoreConfigRef.current) {
+              setConfig(p.config);
+            }
+            setOnlineInTier(p.onlineInTier);
+            setTierCounts(p.tierCounts);
+
+            // If Node restarted while Google user is active, re-register WS session seamlessly
+            const activeFbProfile = userRef.current;
+            if (activeFbProfile?.authProvider === 'google') {
+              const now = Date.now();
+              if (now - lastServerResyncAtRef.current > 2000) {
+                lastServerResyncAtRef.current = now;
+                void fetch('/api/auth/firebase-sync', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    user: activeFbProfile,
+                    isAdminSession: Boolean(activeFbProfile.isAdmin || isFirebaseAdminRef.current),
+                  }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((syncData: { authToken?: string; adminToken?: string } | null) => {
+                    if (!syncData?.authToken || !mountedRef.current) return;
+                    setAuthToken(syncData.authToken);
+                    authTokenRef.current = syncData.authToken;
+                    if (syncData.adminToken) {
+                      setAdminToken(syncData.adminToken);
+                      adminTokenRef.current = syncData.adminToken;
+                    }
+                    if (wsRef.current?.readyState === WebSocket.OPEN) {
+                      wsRef.current.send(
+                        JSON.stringify({
+                          type: 'session:hello',
+                          payload: { token: syncData.authToken },
+                        })
+                      );
+                      if (syncData.adminToken) {
+                        wsRef.current.send(
+                          JSON.stringify({
+                            type: 'admin:subscribe',
+                            payload: { token: syncData.adminToken },
+                          })
+                        );
+                      }
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
+          } else if (msg.type === 'challenge:incoming') {
+            const invite = msg.payload as ChallengeInvite;
+            setIncomingChallenges((prev) =>
+              prev.some((c) => c.id === invite.id) ? prev : [invite, ...prev]
+            );
+            showToast(`${invite.fromUserName} challenged you for ${invite.stakeETB} ETB!`);
+          } else if (msg.type === 'challenge:sent') {
+            const invite = msg.payload as ChallengeInvite;
+            setSentChallengeIds((prev) => new Set(prev).add(invite.toUserId));
+          } else if (msg.type === 'challenge:declined') {
+            const invite = msg.payload as ChallengeInvite;
+            setSentChallengeIds((prev) => {
+              const next = new Set(prev);
+              next.delete(invite.toUserId);
+              return next;
+            });
+            showToast(`${invite.toUserName} declined your Play Request.`, 'error');
+          } else if (msg.type === 'challenge:accepted') {
+            const invite = msg.payload as ChallengeInvite;
+            setSentChallengeIds((prev) => {
+              const next = new Set(prev);
+              next.delete(invite.toUserId);
+              return next;
+            });
+          } else if (msg.type === 'match:state') {
+            const match = msg.payload as MatchState;
+            applyIncomingMatchState(match);
+            if (match.phase === 'FINISHED' && authTokenRef.current) {
+              void fetchBootstrap(authTokenRef.current);
+            }
+          } else if (msg.type === 'wallet:updated') {
+            const p = msg.payload as {
+              user?: UserProfile;
+              deposits?: DepositRecord[];
+              withdrawals?: WithdrawalRequest[];
+              ledger?: LedgerEntry[];
+              notice?: string;
+            };
+            if (userRef.current?.authProvider !== 'google') {
+              if (p.user) setUser(p.user);
+              if (p.deposits) setDeposits(p.deposits);
+              if (p.withdrawals) setWithdrawals(p.withdrawals);
+              if (p.ledger) setLedger(p.ledger);
+            }
+            if (p.notice) showToast(p.notice);
+          } else if (msg.type === 'admin:dashboard') {
+            const dash = msg.payload as AdminDashboardPayload;
+            setLiveActiveMatchesCount(dash.metrics.activeMatchesCount ?? 0);
+            if (!isFirebaseAdminRef.current) {
+              setAdminDashboard(dash);
+            }
+          } else if (msg.type === 'sms:received') {
+            const sms = msg.payload as SmsLogRecord;
+            if (isFirebaseAdminRef.current) {
+              void ingestAndMatchSmsLogInFirestore({
+                id: sms.id,
+                channel: sms.channel,
+                referenceId: sms.referenceId,
+                amount: sms.amount,
+                rawText: sms.rawText,
+                receivedAt: sms.receivedAt,
+              }).catch(() => {});
+            }
+          } else if (msg.type === 'toast:error') {
+            const p = msg.payload as { message: string };
+            showToast(p.message, 'error');
+          }
+        } catch (err) {
+          console.error('WS parse error:', err);
+        }
+      };
+
+      ws.onclose = () => {
+        if (!closed) {
+          reconnectTimer = setTimeout(connect, 1500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [fetchBootstrap, showToast, applyIncomingMatchState]);
+
+  const sendWs = useCallback((type: string, payload: Record<string, unknown>) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type, payload }));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const handleAuthenticated = useCallback(
+    (auth: AuthResponse) => {
+      setAuthToken(auth.authToken);
+      authTokenRef.current = auth.authToken;
+      setUser(auth.user);
+      setLedger(auth.ledger);
+      setDeposits(auth.deposits);
+      setWithdrawals(auth.withdrawals);
+      setActiveMatch(auth.activeMatch ?? null);
+      autoOpenedMatchIdRef.current = null;
+      setIncomingChallenges([]);
+      setSentChallengeIds(new Set());
+      setAuthModalOpen(false);
+
+      sendWs('session:hello', { token: auth.authToken });
+
+      if (auth.isAdmin && auth.adminToken && auth.adminDashboard) {
+        setAdminToken(auth.adminToken);
+        adminTokenRef.current = auth.adminToken;
+        setAdminDashboard(auth.adminDashboard);
+        sendWs('admin:subscribe', { token: auth.adminToken });
+        setActiveView('admin');
+        if (window.location.pathname !== '/admin') {
+          window.history.pushState({}, '', '/admin');
+        }
+        showToast('Signed in to Admin Panel.');
+      } else {
+        setAdminToken(null);
+        adminTokenRef.current = null;
+        setAdminDashboard(null);
+        if (activeView === 'admin') {
+          setActiveView('lobby');
+          if (window.location.pathname !== '/') {
+            window.history.pushState({}, '', '/');
+          }
+        }
+        if (auth.notifications && auth.notifications.length > 0) {
+          showToast(auth.notifications[auth.notifications.length - 1]);
+        } else {
+          showToast(`Welcome, ${auth.user.displayName}!`);
+        }
+      }
+
+      void fetchBootstrap(auth.authToken);
+    },
+    [activeView, fetchBootstrap, sendWs, showToast]
+  );
+
+  const handleAdminAuthenticated = useCallback(
+    (payload: AdminLoginPayload) => {
+      setAuthToken(payload.authToken);
+      authTokenRef.current = payload.authToken;
+      setAdminToken(payload.adminToken);
+      adminTokenRef.current = payload.adminToken;
+      setUser(payload.user);
+      setAdminDashboard(payload.dashboard);
+      setLedger(payload.ledger);
+      setDeposits(payload.deposits);
+      setWithdrawals(payload.withdrawals);
+      setActiveMatch(payload.activeMatch ?? null);
+      sendWs('session:hello', { token: payload.authToken });
+      sendWs('admin:subscribe', { token: payload.adminToken });
+      showToast('Admin access verified.');
+    },
+    [sendWs, showToast]
+  );
+
+  const handleLogout = useCallback(async () => {
+    const token = authTokenRef.current;
+    const admToken = adminTokenRef.current;
+    const fbUid =
+      firebaseUser?.uid ??
+      (userRef.current?.authProvider === 'google' ? userRef.current.id : null);
+    if (fbUid) {
+      await markLobbyPresenceOffline(fbUid);
+    }
+    if (firebaseUser) {
+      try {
+        await signOutFirebase();
+      } catch {
+        // Ignore sign-out errors
+      }
+    }
+    if (token) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ adminToken: admToken }),
+        });
+      } catch {
+        // Ignore network errors during logout cleanup
+      }
+    }
+    sendWs('session:logout', {});
+    setAuthToken(null);
+    authTokenRef.current = null;
+    setAdminToken(null);
+    adminTokenRef.current = null;
+    setAdminDashboard(null);
+    setPendingGoogleUser(null);
+    setIsFirebaseAdmin(false);
+    lastSyncedFirebaseKeyRef.current = null;
+    setUser(null);
+    setActiveMatch(null);
+    autoOpenedMatchIdRef.current = null;
+    setLedger([]);
+    setDeposits([]);
+    setWithdrawals([]);
+    setIncomingChallenges([]);
+    setSentChallengeIds(new Set());
+    if (activeView === 'admin' || activeView === 'arena') {
+      setActiveView('lobby');
+      if (window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
+      }
+    }
+    showToast('Signed out.');
+    void fetchBootstrap(null, publicTier);
+  }, [activeView, fetchBootstrap, firebaseUser, publicTier, sendWs, showToast]);
+
+  const handleRollDie = useCallback(
+    async (matchId: string) => {
+      const token = authTokenRef.current;
+      if (!token) {
+        openAuthModal('login');
+        return;
+      }
+      try {
+        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { match?: MatchState };
+          if (data.match) {
+            applyIncomingMatchState(data.match);
+          }
+          return;
+        }
+      } catch {
+        // Fall back to WebSocket transport seamlessly
+      }
+      sendWs('match:roll', { matchId });
+    },
+    [applyIncomingMatchState, openAuthModal, sendWs]
+  );
+
+  const handleMoveToken = useCallback(
+    async (matchId: string, tokenIndex: number) => {
+      const token = authTokenRef.current;
+      if (!token) {
+        openAuthModal('login');
+        return;
+      }
+      try {
+        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ tokenIndex }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { match?: MatchState };
+          if (data.match) {
+            applyIncomingMatchState(data.match);
+            if (data.match.phase === 'FINISHED') {
+              void fetchBootstrap(token);
+            }
+          }
+          return;
+        }
+      } catch {
+        // Fall back to WebSocket transport seamlessly
+      }
+      sendWs('match:move', { matchId, tokenIndex });
+    },
+    [applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs]
+  );
+
+  const handleForfeitMatch = useCallback(
+    async (matchId: string) => {
+      const token = authTokenRef.current;
+      if (!token) return;
+      try {
+        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { match?: MatchState };
+          if (data.match) {
+            applyIncomingMatchState(data.match);
+            void fetchBootstrap(token);
+          }
+          return;
+        }
+      } catch {
+        // Fall back to WebSocket transport seamlessly
+      }
+      sendWs('match:forfeit', { matchId });
+    },
+    [applyIncomingMatchState, fetchBootstrap, sendWs]
+  );
+
+  const handleUpdateProfileName = async (name: string) => {
+    const token = authTokenRef.current;
+    const currentUser = userRef.current;
+    if (!currentUser) {
+      openAuthModal('login');
+      return;
+    }
+
+    const cleanName = name.trim().slice(0, 60);
+    if (cleanName.length < 2) {
+      showToast('Username must be at least 2 characters.', 'error');
+      return;
+    }
+
+    if (currentUser.authProvider === 'google') {
+      try {
+        await updateUserProfileNameInFirestore(currentUser.id, cleanName);
+        if (token) {
+          void fetch('/api/users/profile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ username: cleanName }),
+          }).catch(() => {});
+        }
+        showToast(`Username updated to ${cleanName}.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update username.', 'error');
+      }
+      return;
+    }
+
+    if (!token) {
+      openAuthModal('login');
+      return;
+    }
+    const res = await fetch('/api/users/profile', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ username: cleanName }),
+    });
+    const data = (await res.json()) as { user?: UserProfile; error?: string };
+    if (res.ok && data.user) {
+      setUser(data.user);
+      showToast(`Username updated to ${data.user.displayName}.`);
+    } else if (data.error) {
+      showToast(data.error, 'error');
+    }
+  };
+
+  if (!bootstrapReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
+        Loading Addis Ludo Club...
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0A110E] text-[#F3F6F4]">
+      <Header
+        activeView={activeView}
+        onNavigate={navigate}
+        user={user}
+        isAdmin={isAdminSession}
+        hasActiveMatch={Boolean(activeMatch && activeMatch.phase !== 'FINISHED')}
+        onQuickDeposit={() => {
+          if (!user) {
+            openAuthModal('login');
+            return;
+          }
+          navigate('wallet');
+        }}
+        onOpenLogin={() => openAuthModal('login')}
+        onLogout={() => {
+          void handleLogout();
+        }}
+      />
+
+      {toast && (
+        <div className="mx-auto mt-4 max-w-[1380px] px-6">
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-xs font-medium ${
+              toast.tone === 'error'
+                ? 'border-[#DC2626]/40 bg-[#DC2626]/15 text-[#FCA5A5]'
+                : 'border-[#D4AF37]/40 bg-[#182922] text-[#F8E7A6]'
+            }`}
+          >
+            <span>{toast.text}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="text-current opacity-75 hover:opacity-100 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main>
+        {activeView === 'lobby' && (
+          <LobbyView
+            user={user}
+            publicTier={publicTier}
+            config={config}
+            onlineInTier={effectiveOnlineInTier}
+            tierCounts={effectiveTierCounts}
+            sentChallengeIds={sentChallengeIds}
+            incomingChallenges={incomingChallenges}
+            onSelectTier={(tier) => {
+              setPublicTier(tier);
+              sendWs('lobby:set_tier', { tier });
+              if (user?.authProvider === 'google') {
+                void updateUserTierInFirestore(user.id, tier);
+              }
+            }}
+            onOpenAuth={openAuthModal}
+            onSendChallenge={(toUserId, stakeETB) => {
+              if (!user) {
+                openAuthModal('login');
+                return;
+              }
+              sendWs('challenge:send', { toUserId, stakeETB });
+            }}
+            onPlayBot={(stakeETB) => {
+              if (!user) {
+                openAuthModal('login');
+                return;
+              }
+              sendWs('match:start_bot', { stakeETB });
+            }}
+            onRespondChallenge={(challengeId, accept) => {
+              setIncomingChallenges((prev) => prev.filter((c) => c.id !== challengeId));
+              sendWs('challenge:respond', { challengeId, accept });
+            }}
+            onOpenWalletDeposit={() => {
+              if (!user) {
+                openAuthModal('login');
+                return;
+              }
+              navigate('wallet');
+            }}
+          />
+        )}
+
+        {activeView === 'arena' && (
+          <MatchArena
+            match={activeMatch}
+            currentUserId={user?.id ?? ''}
+            onRoll={(matchId) => {
+              void handleRollDie(matchId);
+            }}
+            onMoveToken={(matchId, tokenIndex) => {
+              void handleMoveToken(matchId, tokenIndex);
+            }}
+            onForfeit={(matchId) => {
+              void handleForfeitMatch(matchId);
+            }}
+            onSyncMatch={(matchId) => {
+              void syncMatchState(matchId);
+            }}
+            onBackToLobby={() => {
+              if (activeMatch?.phase === 'FINISHED') {
+                autoOpenedMatchIdRef.current = null;
+                setActiveMatch(null);
+              }
+              navigate('lobby');
+            }}
+          />
+        )}
+
+        {activeView === 'wallet' && (
+          <WalletView
+            user={user}
+            authToken={authToken}
+            config={config}
+            deposits={deposits}
+            withdrawals={withdrawals}
+            ledger={ledger}
+            onRequireAuth={() => openAuthModal('login')}
+            onUserUpdated={(nextUser) => {
+              setUser(nextUser);
+              showToast('Saved payout account details updated.');
+            }}
+            onDepositQueued={({ deposits: nextDeps, ledger: nextLedger }) => {
+              setDeposits(nextDeps);
+              setLedger(nextLedger);
+            }}
+            onWithdrawalCreated={({
+              user: nextUser,
+              withdrawals: nextWds,
+              ledger: nextLedger,
+            }) => {
+              setUser(nextUser);
+              setWithdrawals(nextWds);
+              setLedger(nextLedger);
+            }}
+          />
+        )}
+
+        {activeView === 'rules' && <RulesView config={config} />}
+
+        {activeView === 'profile' && (
+          <ProfileView
+            user={user}
+            authToken={authToken}
+            onUpdateProfileName={(name) => {
+              void handleUpdateProfileName(name);
+            }}
+            onUserUpdated={(nextUser) => {
+              setUser(nextUser);
+              showToast('Saved payout account details updated.');
+            }}
+            onLogout={() => {
+              void handleLogout();
+            }}
+            onBackToLobby={() => navigate('lobby')}
+            onRequireAuth={() => openAuthModal('login')}
+          />
+        )}
+
+        {activeView === 'admin' && (
+          <AdminView
+            adminToken={adminToken}
+            isFirebaseAdmin={isFirebaseAdmin}
+            dashboard={adminDashboard}
+            onAdminAuthenticated={handleAdminAuthenticated}
+            onAdminDashboardUpdate={setAdminDashboard}
+            onAdminLogout={() => {
+              if (isFirebaseAdmin) {
+                void signOutFirebase();
+              }
+              setAdminToken(null);
+              adminTokenRef.current = null;
+              setIsFirebaseAdmin(false);
+              setAdminDashboard(null);
+              navigate('lobby');
+            }}
+          />
+        )}
+      </main>
+
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        pendingGoogleUser={pendingGoogleUser}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleAuthenticated}
+        onGoogleProfileCompleted={(profile) => {
+          setPendingGoogleUser(null);
+          setUser(profile);
+          showToast(`Welcome, ${profile.displayName}! 600 ETB starter balance credited.`);
+        }}
+      />
+    </div>
+  );
+}

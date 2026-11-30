@@ -1,0 +1,701 @@
+import crypto from 'node:crypto';
+import type {
+  AdminDashboardPayload,
+  ChallengeInvite,
+  DepositRecord,
+  LedgerEntry,
+  MatchState,
+  PlayerSeatColor,
+  SmsLogRecord,
+  SystemConfig,
+  UserMatchRecord,
+  UserMatchStats,
+  UserProfile,
+  WithdrawalRequest,
+} from '../src/shared/types.ts';
+
+/**
+ * Server-authoritative store for Addis Ludo Club.
+ *
+ * FIREBASE / PRODUCTION INTEGRATION HOOKS:
+ * - Replace the `users`, `deposits`, `withdrawals`, and `usedTransactionCodes` Maps
+ *   with Cloud Firestore collections (`users/{uid}`, `deposits/{id}`, `withdrawals/{id}`,
+ *   `txCodes/{normalizedCode}`).
+ * - Wrap deposit approvals, stake locking, and match payouts inside
+ *   `firestore.runTransaction(...)` to guarantee atomic balance updates.
+ * - Replace `matches` Map + WebSocket broadcasts with Firebase Realtime Database
+ *   (`matches/{matchId}`) or Firestore snapshot listeners (`onSnapshot`).
+ */
+export const WITHDRAWAL_REFUND_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+export class ClubStore {
+  config: SystemConfig = {
+    stakeTiers: [100, 200, 500, 1000],
+    minDepositETB: 100,
+    maxDepositETB: 50000,
+    commissionRate: 0.1,
+    withdrawalCooldownMs: 2 * 60 * 60 * 1000, // 2 hours (7,200,000 ms)
+    withdrawalRefundWindowMs: WITHDRAWAL_REFUND_WINDOW_MS,
+  };
+
+  users = new Map<string, UserProfile>();
+  private phoneToUserId = new Map<string, string>();
+  private userCredentials = new Map<string, { salt: string; hash: string }>();
+  private sessionTokens = new Map<string, string>();
+  private pendingUserNotices = new Map<string, string[]>();
+  usedTransactionCodes = new Set<string>();
+  deposits: DepositRecord[] = [];
+  withdrawals: WithdrawalRequest[] = [];
+  ledger: LedgerEntry[] = [];
+  smsLogs: SmsLogRecord[] = [];
+  challenges = new Map<string, ChallengeInvite>();
+  matches = new Map<string, MatchState>();
+  recentMatches: AdminDashboardPayload['recentMatches'] = [];
+
+  totalCommissionEarnedETB = 0;
+  completedMatchesCount = 0;
+
+  // Admin auth state
+  readonly adminPhone: string;
+  private adminTokens = new Set<string>();
+
+  constructor() {
+    this.adminPhone = this.normalizePhone(process.env.ADMIN_PHONE || '0977127799') ?? '0977127799';
+    this.seedInitialState();
+  }
+
+  normalizePhone(raw: string): string | null {
+    const stripped = raw.replace(/[\s\-().]/g, '');
+    if (!stripped) return null;
+
+    let digits = stripped;
+    if (digits.startsWith('+251')) {
+      digits = `0${digits.slice(4)}`;
+    } else if (digits.startsWith('251') && digits.length === 12) {
+      digits = `0${digits.slice(3)}`;
+    } else if (digits.startsWith('+')) {
+      digits = digits.slice(1);
+    }
+
+    if (/^[79]\d{8}$/.test(digits)) {
+      digits = `0${digits}`;
+    }
+
+    if (!/^\d{9,15}$/.test(digits)) {
+      return null;
+    }
+    return digits;
+  }
+
+  private hashPassword(password: string): { salt: string; hash: string } {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    return { salt, hash };
+  }
+
+  private verifyPassword(password: string, cred: { salt: string; hash: string }): boolean {
+    const derived = crypto.scryptSync(password, cred.salt, 64);
+    const stored = Buffer.from(cred.hash, 'hex');
+    return derived.length === stored.length && crypto.timingSafeEqual(derived, stored);
+  }
+
+  private computeMatchStats(totalGames: number, wins: number, losses: number): UserMatchStats {
+    const winPercentage =
+      totalGames > 0 ? Math.round((wins / totalGames) * 1000) / 10 : 0;
+    return {
+      totalGames,
+      wins,
+      losses,
+      winPercentage,
+    };
+  }
+
+  private seedInitialState() {
+    const seedUsers: UserProfile[] = [
+      {
+        id: 'bot_club',
+        displayName: 'Addis Club Bot',
+        handle: '@club_sparring',
+        balanceETB: 999999,
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: true,
+        isBot: true,
+        currentTier: 100,
+        status: 'active',
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: this.computeMatchStats(0, 0, 0),
+      },
+      {
+        id: 'usr_admin',
+        displayName: 'Club Admin',
+        handle: '@admin',
+        phoneNumber: this.adminPhone,
+        isAdmin: true,
+        balanceETB: 0,
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: false,
+        currentTier: 100,
+        status: 'active',
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: this.computeMatchStats(0, 0, 0),
+        matchHistory: [],
+      },
+    ];
+
+    for (const u of seedUsers) {
+      this.users.set(u.id, u);
+      if (u.phoneNumber) {
+        this.phoneToUserId.set(u.phoneNumber, u.id);
+      }
+    }
+
+    const adminPassword = process.env.ADMIN_PASSCODE?.trim() || '123admin';
+    this.userCredentials.set('usr_admin', this.hashPassword(adminPassword));
+  }
+
+  registerAccount(input: {
+    phoneNumber: string;
+    username: string;
+    password: string;
+  }): { user: UserProfile; authToken: string } {
+    const normalizedPhone = this.normalizePhone(input.phoneNumber);
+    if (!normalizedPhone) {
+      throw Object.assign(new Error('Please enter a valid phone number (e.g. 0911223344).'), {
+        statusCode: 400,
+      });
+    }
+
+    const cleanUsername = input.username.trim().slice(0, 28);
+    if (cleanUsername.length < 2) {
+      throw Object.assign(new Error('Username must be at least 2 characters.'), {
+        statusCode: 400,
+      });
+    }
+
+    const password = input.password;
+    if (!password || password.length < 6) {
+      throw Object.assign(new Error('Password must be at least 6 characters.'), {
+        statusCode: 400,
+      });
+    }
+
+    if (this.phoneToUserId.has(normalizedPhone)) {
+      throw Object.assign(
+        new Error('This phone number is already registered. Only one account per phone number is allowed — please log in.'),
+        { statusCode: 409 }
+      );
+    }
+
+    const id = `usr_${crypto.randomBytes(5).toString('hex')}`;
+    const handle = `@${cleanUsername.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
+
+    const profile: UserProfile = {
+      id,
+      displayName: cleanUsername,
+      handle,
+      phoneNumber: normalizedPhone,
+      isAdmin: false,
+      balanceETB: 600,
+      lockedStakeETB: 0,
+      lockedWithdrawalETB: 0,
+      lastDepositAt: null,
+      online: true,
+      currentTier: 100,
+      status: 'active',
+      wins: 0,
+      losses: 0,
+      matchesPlayed: 0,
+      matchStats: this.computeMatchStats(0, 0, 0),
+      matchHistory: [],
+      payoutSettings: {
+        preferredMethod: 'Telebirr',
+        telebirr: {
+          phoneNumber: normalizedPhone,
+          accountHolderName: cleanUsername,
+        },
+      },
+    };
+
+    this.users.set(id, profile);
+    this.phoneToUserId.set(normalizedPhone, id);
+    this.userCredentials.set(id, this.hashPassword(password));
+    this.ledger.unshift({
+      id: `led_${crypto.randomBytes(4).toString('hex')}`,
+      userId: id,
+      type: 'deposit',
+      amountETB: 600,
+      description: 'Welcome lounge starter balance',
+      status: 'Credited',
+      createdAt: Date.now(),
+    });
+
+    const authToken = this.issueSessionToken(id);
+    return { user: profile, authToken };
+  }
+
+  loginAccount(input: {
+    phoneNumber: string;
+    password: string;
+  }): { user: UserProfile; authToken: string; adminToken?: string } {
+    const normalizedPhone = this.normalizePhone(input.phoneNumber);
+    if (!normalizedPhone) {
+      throw Object.assign(new Error('Please enter a valid phone number.'), { statusCode: 400 });
+    }
+
+    const userId = this.phoneToUserId.get(normalizedPhone);
+    const user = userId ? this.users.get(userId) : undefined;
+    const cred = userId ? this.userCredentials.get(userId) : undefined;
+
+    if (!user || !cred || !this.verifyPassword(input.password, cred)) {
+      throw Object.assign(new Error('Invalid phone number or password.'), { statusCode: 401 });
+    }
+
+    if (user.status === 'suspended') {
+      throw Object.assign(new Error('This account has been suspended.'), { statusCode: 403 });
+    }
+
+    user.online = true;
+    const authToken = this.issueSessionToken(user.id);
+    const isAdmin = Boolean(user.isAdmin && normalizedPhone === this.adminPhone);
+    const adminToken = isAdmin ? this.issueAdminToken() : undefined;
+
+    return { user, authToken, adminToken };
+  }
+
+  private issueSessionToken(userId: string): string {
+    const token = crypto.randomBytes(32).toString('hex');
+    this.sessionTokens.set(token, userId);
+    return token;
+  }
+
+  getUserForSessionToken(token: string | undefined): UserProfile | null {
+    if (!token) return null;
+    const userId = this.sessionTokens.get(token);
+    if (!userId) return null;
+    return this.users.get(userId) ?? null;
+  }
+
+  revokeSessionToken(token: string | undefined, adminToken?: string) {
+    if (token) {
+      this.sessionTokens.delete(token);
+    }
+    if (adminToken) {
+      this.adminTokens.delete(adminToken);
+    }
+  }
+
+  getOnlinePlayersForTier(tier: number, excludeUserId?: string): UserProfile[] {
+    return Array.from(this.users.values()).filter(
+      (u) =>
+        !u.isBot &&
+        u.online &&
+        u.status === 'active' &&
+        !u.isAdmin &&
+        u.id !== excludeUserId &&
+        u.currentTier === tier &&
+        u.balanceETB >= tier
+    );
+  }
+
+  getUserLedger(userId: string): LedgerEntry[] {
+    return this.ledger.filter((l) => l.userId === userId).slice(0, 40);
+  }
+
+  getUserDeposits(userId: string): DepositRecord[] {
+    return this.deposits.filter((d) => d.userId === userId);
+  }
+
+  getUserWithdrawals(userId: string): WithdrawalRequest[] {
+    return this.withdrawals.filter((w) => w.userId === userId);
+  }
+
+  queueUserNotice(userId: string, notice: string) {
+    const existing = this.pendingUserNotices.get(userId) ?? [];
+    existing.push(notice);
+    this.pendingUserNotices.set(userId, existing.slice(-10));
+  }
+
+  consumeUserNotices(userId: string): string[] {
+    const notices = this.pendingUserNotices.get(userId) ?? [];
+    if (notices.length > 0) {
+      this.pendingUserNotices.delete(userId);
+    }
+    return notices;
+  }
+
+  processExpiredWithdrawals(now = Date.now()): Array<{
+    withdrawal: WithdrawalRequest;
+    user: UserProfile | undefined;
+    notice: string;
+  }> {
+    const expiredEvents: Array<{
+      withdrawal: WithdrawalRequest;
+      user: UserProfile | undefined;
+      notice: string;
+    }> = [];
+
+    for (const wd of this.withdrawals) {
+      if (wd.status !== 'Pending' || now < wd.refundDeadline) {
+        continue;
+      }
+
+      // Transition atomically before side effects so the same request can never be refunded twice
+      wd.status = 'Expired / Refunded';
+      wd.processedAt = now;
+      if (!wd.adminNote) {
+        wd.adminNote = '24-hour processing window expired — automatically refunded';
+      }
+
+      const user = this.users.get(wd.userId);
+      if (user) {
+        user.lockedWithdrawalETB = Math.max(
+          0,
+          Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
+        );
+        user.balanceETB = Math.round((user.balanceETB + wd.amountETB) * 100) / 100;
+
+        this.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'refund',
+          amountETB: wd.amountETB,
+          description: `Withdrawal auto-refunded (${wd.amountETB.toLocaleString()} ETB · 24h timeout)`,
+          status: 'Expired / Refunded',
+          createdAt: now,
+        });
+      }
+
+      const notice = `Your ${wd.amountETB.toLocaleString()} ETB withdrawal request expired after 24 hours without processing and was automatically returned to your Available Balance.`;
+      expiredEvents.push({ withdrawal: wd, user, notice });
+    }
+
+    return expiredEvents;
+  }
+
+  getUserMatchStatistics(userId: string): {
+    matchStats: UserMatchStats;
+    matchHistory: UserMatchRecord[];
+  } {
+    const user = this.users.get(userId);
+    if (!user) {
+      return {
+        matchStats: this.computeMatchStats(0, 0, 0),
+        matchHistory: [],
+      };
+    }
+    const history = user.matchHistory ?? [];
+    const totalGames = user.matchesPlayed ?? history.length;
+    const wins = user.wins ?? history.filter((m) => m.result === 'win').length;
+    const losses = user.losses ?? Math.max(0, totalGames - wins);
+    const matchStats = this.computeMatchStats(totalGames, wins, losses);
+    user.matchStats = matchStats;
+    return {
+      matchStats,
+      matchHistory: history,
+    };
+  }
+
+  getActiveMatchForUser(userId: string): MatchState | null {
+    for (const match of this.matches.values()) {
+      if (
+        match.phase !== 'FINISHED' &&
+        (match.players.red.userId === userId || match.players.yellow.userId === userId)
+      ) {
+        return match;
+      }
+    }
+    return null;
+  }
+
+  // --- Admin Auth Helpers (Restricted strictly to configured admin phone) ---
+
+  getAdminAuthStatus(): { configured: boolean; mode: 'phone_password' } {
+    return { configured: true, mode: 'phone_password' };
+  }
+
+  verifyAdminCredentials(
+    phoneNumber: string,
+    password: string
+  ): { user: UserProfile; authToken: string; adminToken: string } {
+    const normalizedPhone = this.normalizePhone(phoneNumber);
+    if (!normalizedPhone || normalizedPhone !== this.adminPhone) {
+      throw Object.assign(
+        new Error('Admin panel access is restricted exclusively to the authorized admin phone number.'),
+        { statusCode: 403 }
+      );
+    }
+
+    const result = this.loginAccount({ phoneNumber: normalizedPhone, password });
+    if (!result.adminToken) {
+      throw Object.assign(new Error('Admin privileges unavailable.'), { statusCode: 403 });
+    }
+    return {
+      user: result.user,
+      authToken: result.authToken,
+      adminToken: result.adminToken,
+    };
+  }
+
+  private issueAdminToken(): string {
+    const token = crypto.randomBytes(32).toString('hex');
+    this.adminTokens.add(token);
+    return token;
+  }
+
+  isValidAdminToken(token: string | undefined): boolean {
+    if (!token) return false;
+    return this.adminTokens.has(token);
+  }
+
+  getAdminDashboard(): AdminDashboardPayload {
+    const allUsers = Array.from(this.users.values()).filter((u) => !u.isBot && !u.isAdmin);
+    const totalApprovedDepositsETB = this.deposits
+      .filter((d) => d.status === 'Verified')
+      .reduce((acc, d) => acc + d.requestedAmountETB, 0);
+    const pendingDepositsCount = this.deposits.filter((d) => d.status === 'Pending Review').length;
+    const pendingWithdrawals = this.withdrawals.filter((w) => w.status === 'Pending');
+    const pendingWithdrawalsETB = pendingWithdrawals.reduce((acc, w) => acc + w.amountETB, 0);
+    const activeMatchesCount = Array.from(this.matches.values()).filter(
+      (m) => m.phase !== 'FINISHED'
+    ).length;
+
+    return {
+      metrics: {
+        totalUsers: allUsers.length,
+        onlinePlayers: allUsers.filter((u) => u.online).length,
+        totalApprovedDepositsETB,
+        pendingDepositsCount,
+        pendingWithdrawalsCount: pendingWithdrawals.length,
+        pendingWithdrawalsETB,
+        totalCommissionEarnedETB: Math.round(this.totalCommissionEarnedETB * 100) / 100,
+        activeMatchesCount,
+        completedMatchesCount: this.completedMatchesCount,
+      },
+      deposits: [...this.deposits].sort((a, b) => b.createdAt - a.createdAt),
+      withdrawals: [...this.withdrawals].sort((a, b) => b.createdAt - a.createdAt),
+      users: allUsers,
+      config: { ...this.config, stakeTiers: [...this.config.stakeTiers] },
+      smsLogs: [...this.smsLogs].slice(0, 50),
+      recentMatches: [...this.recentMatches].slice(0, 20),
+    };
+  }
+
+  syncFirebaseUserSession(input: {
+    user: UserProfile;
+    isAdminSession?: boolean;
+  }): { user: UserProfile; authToken: string; adminToken?: string } {
+    const incoming = input.user;
+    const existing = this.users.get(incoming.id);
+
+    const synced: UserProfile = existing
+      ? {
+          ...existing,
+          ...incoming,
+          online: true,
+        }
+      : {
+          ...incoming,
+          online: true,
+        };
+
+    this.users.set(synced.id, synced);
+    if (synced.phoneNumber) {
+      const normalized = this.normalizePhone(synced.phoneNumber);
+      if (normalized) {
+        this.phoneToUserId.set(normalized, synced.id);
+      }
+    }
+
+    const authToken = this.issueSessionToken(synced.id);
+    const adminToken =
+      input.isAdminSession || synced.isAdmin ? this.issueAdminToken() : undefined;
+
+    return { user: synced, authToken, adminToken };
+  }
+
+  parseAndIngestSms(input: {
+    channel?: string;
+    referenceId?: string;
+    amount?: number;
+    rawText: string;
+  }): {
+    smsLog: SmsLogRecord;
+    matchedDeposit: DepositRecord | null;
+    creditedUser: UserProfile | null;
+  } {
+    const rawText = (input.rawText || '').trim();
+    const detectedChannel =
+      input.channel?.trim() ||
+      (/telebirr/i.test(rawText)
+        ? 'Telebirr'
+        : /cbe\s*birr/i.test(rawText)
+          ? 'CBE Birr'
+          : /cbe|commercial bank/i.test(rawText)
+            ? 'CBE'
+            : 'Telebirr');
+
+    let extractedRef = (input.referenceId ?? '').trim().toUpperCase();
+    if (!extractedRef && rawText) {
+      const refMatch =
+        rawText.match(/\b(FT[A-Z0-9]{5,20}|TB[-A-Z0-9]{4,24}|CI[A-Z0-9]{5,20}|TXN[-A-Z0-9]{4,24})\b/i) ||
+        rawText.match(/(?:ref(?:erence)?|txn|id|code)\s*[:#-]?\s*([A-Z0-9_-]{5,30})/i);
+      if (refMatch) {
+        extractedRef = (refMatch[1] || refMatch[0]).toUpperCase();
+      }
+    }
+    const cleanRef = extractedRef.replace(/\s+/g, '').replace(/[^A-Z0-9_-]/g, '');
+
+    let extractedAmount = Number(input.amount);
+    if (!Number.isFinite(extractedAmount) || extractedAmount <= 0) {
+      const amtMatch =
+        rawText.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
+        rawText.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i);
+      extractedAmount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : 0;
+    }
+
+    const smsLog: SmsLogRecord = {
+      id: `sms_${crypto.randomBytes(5).toString('hex')}`,
+      channel: detectedChannel,
+      referenceId: cleanRef || 'UNREADABLE',
+      amount: Number.isFinite(extractedAmount) ? extractedAmount : 0,
+      rawText: rawText || `${detectedChannel} credit ${extractedAmount} ETB Ref ${cleanRef}`,
+      matched: false,
+      matchedDepositId: null,
+      receivedAt: Date.now(),
+    };
+
+    let matchedDeposit: DepositRecord | null = null;
+    let creditedUser: UserProfile | null = null;
+
+    if (cleanRef.length >= 4) {
+      const pending = this.deposits.find(
+        (d) =>
+          d.status === 'Pending Review' &&
+          d.transactionCode.replace(/[\s-]+/g, '').toUpperCase() ===
+            cleanRef.replace(/[\s-]+/g, '').toUpperCase()
+      );
+
+      if (pending) {
+        const amountOk =
+          smsLog.amount <= 0 || Math.abs(pending.requestedAmountETB - smsLog.amount) <= 1;
+        if (amountOk) {
+          pending.status = 'Verified';
+          pending.reviewedAt = Date.now();
+          pending.adminNote = `Auto-approved via ${smsLog.channel} SMS (${cleanRef})`;
+          this.usedTransactionCodes.add(cleanRef);
+
+          const user = this.users.get(pending.userId) ?? null;
+          if (user) {
+            user.balanceETB =
+              Math.round((user.balanceETB + pending.requestedAmountETB) * 100) / 100;
+            user.lastDepositAt = Date.now();
+            this.ledger.unshift({
+              id: `led_${crypto.randomBytes(4).toString('hex')}`,
+              userId: user.id,
+              type: 'deposit',
+              amountETB: pending.requestedAmountETB,
+              description: `Auto-verified deposit via ${smsLog.channel} SMS (${cleanRef}) · 2h cooldown started`,
+              status: 'Verified',
+              createdAt: Date.now(),
+            });
+            creditedUser = user;
+          }
+
+          smsLog.matched = true;
+          smsLog.matchedDepositId = pending.id;
+          matchedDeposit = pending;
+        }
+      }
+    }
+
+    this.smsLogs.unshift(smsLog);
+    this.smsLogs = this.smsLogs.slice(0, 100);
+
+    return { smsLog, matchedDeposit, creditedUser };
+  }
+
+  recordMatchSettlement(match: MatchState, winnerColor: PlayerSeatColor) {
+    const winnerSeat = match.players[winnerColor];
+    const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
+    const loserSeat = match.players[loserColor];
+
+    const winnerUser = this.users.get(winnerSeat.userId);
+    const loserUser = this.users.get(loserSeat.userId);
+
+    if (winnerUser && !winnerUser.isBot) {
+      winnerUser.lockedStakeETB = Math.max(0, winnerUser.lockedStakeETB - match.stakeETB);
+      winnerUser.balanceETB += match.winnerPayoutETB;
+      winnerUser.wins += 1;
+      winnerUser.matchesPlayed += 1;
+      winnerUser.matchStats = this.computeMatchStats(
+        winnerUser.matchesPlayed,
+        winnerUser.wins,
+        winnerUser.losses
+      );
+      winnerUser.matchHistory = [
+        {
+          id: match.id,
+          stakeETB: match.stakeETB,
+          opponentName: loserSeat.displayName,
+          result: 'win' as const,
+          payoutETB: match.winnerPayoutETB,
+          endedAt: Date.now(),
+        },
+        ...(winnerUser.matchHistory ?? []),
+      ].slice(0, 100);
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: winnerUser.id,
+        type: 'match_win',
+        amountETB: match.winnerPayoutETB,
+        description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (10% fee: ${match.commissionETB} ETB)`,
+        status: 'Credited',
+        createdAt: Date.now(),
+      });
+    }
+
+    if (loserUser && !loserUser.isBot) {
+      loserUser.lockedStakeETB = Math.max(0, loserUser.lockedStakeETB - match.stakeETB);
+      loserUser.losses += 1;
+      loserUser.matchesPlayed += 1;
+      loserUser.matchStats = this.computeMatchStats(
+        loserUser.matchesPlayed,
+        loserUser.wins,
+        loserUser.losses
+      );
+      loserUser.matchHistory = [
+        {
+          id: match.id,
+          stakeETB: match.stakeETB,
+          opponentName: winnerSeat.displayName,
+          result: 'loss' as const,
+          payoutETB: 0,
+          endedAt: Date.now(),
+        },
+        ...(loserUser.matchHistory ?? []),
+      ].slice(0, 100);
+    }
+
+    this.totalCommissionEarnedETB += match.commissionETB;
+    this.completedMatchesCount += 1;
+    this.recentMatches.unshift({
+      id: match.id,
+      stakeETB: match.stakeETB,
+      poolETB: match.poolETB,
+      commissionETB: match.commissionETB,
+      winnerName: winnerSeat.displayName,
+      winnerColor,
+      endedAt: Date.now(),
+    });
+  }
+}
+
+export const store = new ClubStore();
