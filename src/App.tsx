@@ -17,6 +17,7 @@ import {
   isBootstrapAdminEmail,
   LOBBY_PRESENCE_TTL_MS,
   markLobbyPresenceOffline,
+  normalizeMatchState,
   reconcileExpiredWithdrawalsInFirestore,
   resolveGoogleRedirectResult,
   saveRealtimeMatchState,
@@ -35,6 +36,7 @@ import {
   subscribeUserWithdrawals,
   syncMatchSettlementInFirestore,
   syncMatchStakeLockInFirestore,
+  toSafeArray,
   updateChallengeStatusRealtime,
   updateUserProfileNameInFirestore,
   updateUserTierInFirestore,
@@ -157,6 +159,20 @@ export default function App() {
   const lockedMatchIdsRef = useRef<Set<string>>(new Set());
   const settledMatchIdsRef = useRef<Set<string>>(new Set());
   const autoOpenedMatchIdRef = useRef<string | null>(null);
+  const sentChallengeUnsubsRef = useRef<Map<string, () => void>>(new Map());
+
+  const clearAllSentChallengeWatchers = useCallback(() => {
+    for (const unsub of sentChallengeUnsubsRef.current.values()) {
+      try {
+        unsub();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    sentChallengeUnsubsRef.current.clear();
+  }, []);
+
+  useEffect(() => clearAllSentChallengeWatchers, [clearAllSentChallengeWatchers]);
 
   const isAdminSession = Boolean((user?.isAdmin && adminToken) || isFirebaseAdmin);
 
@@ -171,17 +187,19 @@ export default function App() {
   }, []);
 
   const applyIncomingMatchState = useCallback((incoming: MatchState) => {
+    const normalized = normalizeMatchState(incoming);
+    if (!normalized) return;
     setActiveMatch((prev) => {
-      if (!prev || prev.id !== incoming.id) {
-        return incoming;
+      if (!prev || prev.id !== normalized.id) {
+        return normalized;
       }
-      if (prev.phase === 'FINISHED' && incoming.phase !== 'FINISHED') {
+      if (prev.phase === 'FINISHED' && normalized.phase !== 'FINISHED') {
         return prev;
       }
-      if (incoming.updatedAt < prev.updatedAt) {
+      if (normalized.updatedAt < prev.updatedAt) {
         return prev;
       }
-      return incoming;
+      return normalized;
     });
   }, []);
 
@@ -268,21 +286,25 @@ export default function App() {
         if (!mountedRef.current) return;
         const isGoogleUser = userRef.current?.authProvider === 'google';
         if (!isGoogleUser) {
-          setUser(data.user);
-          if (!hasFirestoreConfigRef.current) {
-            setConfig(data.config);
+          setUser(data.user ?? null);
+          if (!hasFirestoreConfigRef.current && data.config) {
+            setConfig({
+              ...data.config,
+              stakeTiers: toSafeArray<number>(data.config.stakeTiers),
+            });
           }
-          setLedger(data.ledger);
-          setDeposits(data.deposits);
-          setWithdrawals(data.withdrawals);
+          setLedger(toSafeArray<LedgerEntry>(data.ledger));
+          setDeposits(toSafeArray<DepositRecord>(data.deposits));
+          setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
         }
-        setOnlineInTier(data.onlineInTier);
-        setTierCounts(data.tierCounts);
+        setOnlineInTier(toSafeArray<UserProfile>(data.onlineInTier));
+        setTierCounts(data.tierCounts && typeof data.tierCounts === 'object' ? data.tierCounts : {});
         if (data.activeMatch) {
           applyIncomingMatchState(data.activeMatch);
         }
-        if (data.notifications && data.notifications.length > 0) {
-          showToast(data.notifications[data.notifications.length - 1]);
+        const safeNotifications = toSafeArray<string>(data.notifications);
+        if (safeNotifications.length > 0) {
+          showToast(safeNotifications[safeNotifications.length - 1]);
         }
       } catch {
         // Transient network/restart interruption; WebSocket reconnect will resync state
@@ -558,7 +580,7 @@ export default function App() {
 
   const freshLivePlayers = useMemo(
     () =>
-      livePresencePlayers.filter(
+      toSafeArray<LiveLobbyPlayer>(livePresencePlayers).filter(
         (p) =>
           !p.profile.isAdmin &&
           p.profile.status === 'active' &&
@@ -570,7 +592,7 @@ export default function App() {
   const effectiveTierCounts = useMemo(() => {
     if (!isFirebaseConfigured) return tierCounts;
     const counts: Record<number, number> = {};
-    for (const tier of config.stakeTiers) {
+    for (const tier of toSafeArray<number>(config.stakeTiers)) {
       counts[tier] = freshLivePlayers.filter(
         (p) => p.profile.currentTier === tier && p.profile.balanceETB >= tier
       ).length;
@@ -579,7 +601,7 @@ export default function App() {
   }, [config.stakeTiers, freshLivePlayers, tierCounts]);
 
   const effectiveOnlineInTier = useMemo(() => {
-    if (!isFirebaseConfigured) return onlineInTier;
+    if (!isFirebaseConfigured) return toSafeArray<UserProfile>(onlineInTier);
     const activeTier = user ? user.currentTier : publicTier;
     return freshLivePlayers
       .filter(
@@ -594,17 +616,23 @@ export default function App() {
   // Assemble live AdminDashboardPayload from Firestore when signed in as Firebase Admin
   useEffect(() => {
     if (!isFirebaseAdmin) return;
-    const totalApprovedDepositsETB = adminDeposits
+    const safeDeps = toSafeArray<DepositRecord>(adminDeposits);
+    const safeWds = toSafeArray<WithdrawalRequest>(adminWithdrawals);
+    const safeUsers = toSafeArray<UserProfile>(adminAllUsers);
+    const safeSms = toSafeArray<SmsLogRecord>(adminSmsLogs);
+    const safeRecent = toSafeArray<AdminDashboardPayload['recentMatches'][number]>(adminRecentMatches);
+
+    const totalApprovedDepositsETB = safeDeps
       .filter((d) => d.status === 'Verified')
       .reduce((sum, d) => sum + d.requestedAmountETB, 0);
-    const pendingDepositsCount = adminDeposits.filter((d) => d.status === 'Pending Review').length;
-    const pendingWithdrawals = adminWithdrawals.filter((w) => w.status === 'Pending');
+    const pendingDepositsCount = safeDeps.filter((d) => d.status === 'Pending Review').length;
+    const pendingWithdrawals = safeWds.filter((w) => w.status === 'Pending');
     const pendingWithdrawalsETB = pendingWithdrawals.reduce((sum, w) => sum + w.amountETB, 0);
     const liveIds = new Set(freshLivePlayers.map((p) => p.profile.id));
 
     setAdminDashboard({
       metrics: {
-        totalUsers: adminAllUsers.length,
+        totalUsers: safeUsers.length,
         onlinePlayers: liveIds.size,
         totalApprovedDepositsETB,
         pendingDepositsCount,
@@ -614,15 +642,15 @@ export default function App() {
         activeMatchesCount: liveActiveMatchesCount,
         completedMatchesCount: systemMatchesCount,
       },
-      deposits: adminDeposits,
-      withdrawals: adminWithdrawals,
-      users: adminAllUsers.map((u) => ({
+      deposits: safeDeps,
+      withdrawals: safeWds,
+      users: safeUsers.map((u) => ({
         ...u,
         online: liveIds.has(u.id),
       })),
       config,
-      smsLogs: adminSmsLogs,
-      recentMatches: adminRecentMatches,
+      smsLogs: safeSms,
+      recentMatches: safeRecent,
     });
   }, [
     isFirebaseAdmin,
@@ -762,19 +790,22 @@ export default function App() {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const currentSeat = activeMatch.players[activeMatch.currentTurn];
+    const legalIndices = toSafeArray<number>(activeMatch.legalTokenIndices);
 
-    if (activeMatch.phase === 'MOVE' && activeMatch.legalTokenIndices.length === 0) {
+    if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
       const timer = setTimeout(() => {
         const next = applyClientPassTurn(activeMatch);
         setActiveMatch(next);
         if (!next.players.yellow.isBot) {
-          void saveRealtimeMatchState(next);
+          void saveRealtimeMatchState(next).catch((err) => {
+            showToast(formatFirestoreUserError(err), 'error');
+          });
         }
       }, 1050);
       return () => clearTimeout(timer);
     }
 
-    if (currentSeat.isBot) {
+    if (currentSeat?.isBot) {
       if (activeMatch.phase === 'ROLL') {
         const timer = setTimeout(() => {
           const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
@@ -783,7 +814,7 @@ export default function App() {
         return () => clearTimeout(timer);
       }
 
-      if (activeMatch.phase === 'MOVE' && activeMatch.legalTokenIndices.length > 0) {
+      if (activeMatch.phase === 'MOVE' && legalIndices.length > 0) {
         const timer = setTimeout(() => {
           const tokenIdx = pickClientBotToken(activeMatch, activeMatch.currentTurn);
           if (tokenIdx >= 0) {
@@ -794,7 +825,7 @@ export default function App() {
         return () => clearTimeout(timer);
       }
     }
-  }, [activeMatch]);
+  }, [activeMatch, showToast]);
 
   const syncMatchState = useCallback(
     async (matchId: string, isRetry = false) => {
@@ -903,23 +934,29 @@ export default function App() {
             };
             if (userRef.current?.authProvider !== 'google') {
               setUser(p.user);
-              if (!hasFirestoreConfigRef.current) {
-                setConfig(p.config);
+              if (!hasFirestoreConfigRef.current && p.config) {
+                setConfig({
+                  ...p.config,
+                  stakeTiers: toSafeArray<number>(p.config.stakeTiers),
+                });
               }
             }
-            setOnlineInTier(p.onlineInTier);
-            setTierCounts(p.tierCounts);
+            setOnlineInTier(toSafeArray<UserProfile>(p.onlineInTier));
+            setTierCounts(p.tierCounts && typeof p.tierCounts === 'object' ? p.tierCounts : {});
           } else if (msg.type === 'lobby:public') {
             const p = msg.payload as {
               config: SystemConfig;
               onlineInTier: UserProfile[];
               tierCounts: Record<number, number>;
             };
-            if (!hasFirestoreConfigRef.current) {
-              setConfig(p.config);
+            if (!hasFirestoreConfigRef.current && p.config) {
+              setConfig({
+                ...p.config,
+                stakeTiers: toSafeArray<number>(p.config.stakeTiers),
+              });
             }
-            setOnlineInTier(p.onlineInTier);
-            setTierCounts(p.tierCounts);
+            setOnlineInTier(toSafeArray<UserProfile>(p.onlineInTier));
+            setTierCounts(p.tierCounts && typeof p.tierCounts === 'object' ? p.tierCounts : {});
 
             // If Node restarted while Google user is active, re-register WS session seamlessly
             const activeFbProfile = userRef.current;
@@ -1004,14 +1041,14 @@ export default function App() {
             };
             if (userRef.current?.authProvider !== 'google') {
               if (p.user) setUser(p.user);
-              if (p.deposits) setDeposits(p.deposits);
-              if (p.withdrawals) setWithdrawals(p.withdrawals);
-              if (p.ledger) setLedger(p.ledger);
+              if (p.deposits) setDeposits(toSafeArray<DepositRecord>(p.deposits));
+              if (p.withdrawals) setWithdrawals(toSafeArray<WithdrawalRequest>(p.withdrawals));
+              if (p.ledger) setLedger(toSafeArray<LedgerEntry>(p.ledger));
             }
             if (p.notice) showToast(p.notice);
           } else if (msg.type === 'admin:dashboard') {
             const dash = msg.payload as AdminDashboardPayload;
-            setLiveActiveMatchesCount(dash.metrics.activeMatchesCount ?? 0);
+            setLiveActiveMatchesCount(dash.metrics?.activeMatchesCount ?? 0);
             if (!isFirebaseAdminRef.current) {
               setAdminDashboard(dash);
             }
@@ -1095,8 +1132,9 @@ export default function App() {
             window.history.pushState({}, '', '/');
           }
         }
-        if (auth.notifications && auth.notifications.length > 0) {
-          showToast(auth.notifications[auth.notifications.length - 1]);
+        const safeAuthNotifications = toSafeArray<string>(auth.notifications);
+        if (safeAuthNotifications.length > 0) {
+          showToast(safeAuthNotifications[safeAuthNotifications.length - 1]);
         } else {
           showToast(`Welcome, ${auth.user.displayName}!`);
         }
@@ -1173,6 +1211,8 @@ export default function App() {
     setWithdrawals([]);
     setIncomingChallenges([]);
     setSentChallengeIds(new Set());
+    clearAllSentChallengeWatchers();
+    setRtdbActiveMatchId(null);
     if (activeView === 'admin' || activeView === 'arena') {
       setActiveView('lobby');
       if (window.location.pathname !== '/') {
@@ -1181,7 +1221,15 @@ export default function App() {
     }
     showToast('Signed out.');
     void fetchBootstrap(null, publicTier);
-  }, [activeView, fetchBootstrap, firebaseUser, publicTier, sendWs, showToast]);
+  }, [
+    activeView,
+    clearAllSentChallengeWatchers,
+    fetchBootstrap,
+    firebaseUser,
+    publicTier,
+    sendWs,
+    showToast,
+  ]);
 
   const handleRollDie = useCallback(
     async (matchId: string) => {
@@ -1228,12 +1276,14 @@ export default function App() {
         if (next) {
           setActiveMatch(next);
           if (!next.players.yellow.isBot) {
-            void saveRealtimeMatchState(next);
+            void saveRealtimeMatchState(next).catch((err) => {
+              showToast(formatFirestoreUserError(err), 'error');
+            });
           }
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, openAuthModal, sendWs]
+    [activeMatch, applyIncomingMatchState, openAuthModal, sendWs, showToast]
   );
 
   const handleMoveToken = useCallback(
@@ -1284,12 +1334,14 @@ export default function App() {
         if (next) {
           setActiveMatch(next);
           if (!next.players.yellow.isBot) {
-            void saveRealtimeMatchState(next);
+            void saveRealtimeMatchState(next).catch((err) => {
+              showToast(formatFirestoreUserError(err), 'error');
+            });
           }
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs]
+    [activeMatch, applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs, showToast]
   );
 
   const handleForfeitMatch = useCallback(
@@ -1334,11 +1386,13 @@ export default function App() {
         const next = applyClientForfeit(activeMatch, myColor);
         setActiveMatch(next);
         if (!next.players.yellow.isBot) {
-          void saveRealtimeMatchState(next);
+          void saveRealtimeMatchState(next).catch((err) => {
+            showToast(formatFirestoreUserError(err), 'error');
+          });
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, fetchBootstrap, sendWs]
+    [activeMatch, applyIncomingMatchState, fetchBootstrap, sendWs, showToast]
   );
 
   const handleUpdateProfileName = async (name: string) => {
@@ -1492,27 +1546,69 @@ export default function App() {
                 createdAt: Date.now(),
               };
               setSentChallengeIds((prev) => new Set(prev).add(toUserId));
-              void sendChallengeRealtime(invite);
-              const unsubSent = subscribeSentChallengeRealtime(toUserId, invite.id, (statusData) => {
-                if (!statusData) return;
-                if (statusData.status === 'accepted' && statusData.matchId) {
+
+              void (async () => {
+                try {
+                  await sendChallengeRealtime(invite);
+                  if (!mountedRef.current) return;
+
+                  let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+                  const cleanupWatcher = () => {
+                    if (expiryTimer) {
+                      clearTimeout(expiryTimer);
+                      expiryTimer = null;
+                    }
+                    const existing = sentChallengeUnsubsRef.current.get(invite.id);
+                    if (existing) {
+                      sentChallengeUnsubsRef.current.delete(invite.id);
+                      existing();
+                    }
+                  };
+
+                  const unsubSent = subscribeSentChallengeRealtime(
+                    toUserId,
+                    invite.id,
+                    (statusData) => {
+                      if (!statusData) return;
+                      if (statusData.status === 'accepted' && statusData.matchId) {
+                        setSentChallengeIds((prev) => {
+                          const next = new Set(prev);
+                          next.delete(toUserId);
+                          return next;
+                        });
+                        setRtdbActiveMatchId(statusData.matchId);
+                        cleanupWatcher();
+                      } else if (statusData.status === 'declined') {
+                        setSentChallengeIds((prev) => {
+                          const next = new Set(prev);
+                          next.delete(toUserId);
+                          return next;
+                        });
+                        showToast(`${invite.toUserName} declined your Play Request.`, 'error');
+                        cleanupWatcher();
+                      }
+                    }
+                  );
+
+                  sentChallengeUnsubsRef.current.set(invite.id, unsubSent);
+                  expiryTimer = setTimeout(() => {
+                    setSentChallengeIds((prev) => {
+                      const next = new Set(prev);
+                      next.delete(toUserId);
+                      return next;
+                    });
+                    cleanupWatcher();
+                  }, 125_000);
+                } catch (err) {
+                  if (!mountedRef.current) return;
                   setSentChallengeIds((prev) => {
                     const next = new Set(prev);
                     next.delete(toUserId);
                     return next;
                   });
-                  setRtdbActiveMatchId(statusData.matchId);
-                  unsubSent();
-                } else if (statusData.status === 'declined') {
-                  setSentChallengeIds((prev) => {
-                    const next = new Set(prev);
-                    next.delete(toUserId);
-                    return next;
-                  });
-                  showToast(`${invite.toUserName} declined your Play Request.`, 'error');
-                  unsubSent();
+                  showToast(formatFirestoreUserError(err), 'error');
                 }
-              });
+              })();
             }}
             onPlayBot={(stakeETB) => {
               if (!user) {
@@ -1533,18 +1629,26 @@ export default function App() {
               applyIncomingMatchState(botMatch);
             }}
             onRespondChallenge={(challengeId, accept) => {
-              const targetInvite = incomingChallenges.find((c) => c.id === challengeId);
-              setIncomingChallenges((prev) => prev.filter((c) => c.id !== challengeId));
+              const targetInvite = toSafeArray<ChallengeInvite>(incomingChallenges).find(
+                (c) => c.id === challengeId
+              );
+              setIncomingChallenges((prev) =>
+                toSafeArray<ChallengeInvite>(prev).filter((c) => c.id !== challengeId)
+              );
               if (sendWs('challenge:respond', { challengeId, accept })) return;
 
               if (!user || !targetInvite) return;
               if (!accept) {
-                void updateChallengeStatusRealtime(user.id, challengeId, 'declined');
+                void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(
+                  (err) => showToast(formatFirestoreUserError(err), 'error')
+                );
                 return;
               }
               if (user.balanceETB < targetInvite.stakeETB) {
                 showToast(`Insufficient balance for ${targetInvite.stakeETB} ETB stake.`, 'error');
-                void updateChallengeStatusRealtime(user.id, challengeId, 'declined');
+                void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(
+                  () => {}
+                );
                 return;
               }
               const match = createClientMatchState({
@@ -1553,10 +1657,18 @@ export default function App() {
                 stakeETB: targetInvite.stakeETB,
                 commissionRate: config.commissionRate,
               });
-              void saveRealtimeMatchState(match);
-              void updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
-              setRtdbActiveMatchId(match.id);
-              applyIncomingMatchState(match);
+              void (async () => {
+                try {
+                  await saveRealtimeMatchState(match);
+                  await updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
+                  if (!mountedRef.current) return;
+                  setRtdbActiveMatchId(match.id);
+                  applyIncomingMatchState(match);
+                } catch (err) {
+                  if (!mountedRef.current) return;
+                  showToast(formatFirestoreUserError(err), 'error');
+                }
+              })();
             }}
             onOpenWalletDeposit={() => {
               if (!user) {

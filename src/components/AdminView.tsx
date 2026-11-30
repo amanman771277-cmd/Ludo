@@ -30,11 +30,13 @@ import {
   signInWithGooglePopup,
   signInWithGoogleRedirect,
 } from '../services/firestoreService';
+import { toSafeArray } from '../services/dbMappers';
 import type {
   AdminDashboardPayload,
   DepositRecord,
   LedgerEntry,
   MatchState,
+  SmsLogRecord,
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
@@ -87,6 +89,20 @@ export function AdminView({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
+  const safeDashboardDeposits = useMemo(
+    () => toSafeArray<DepositRecord>(dashboard?.deposits),
+    [dashboard?.deposits]
+  );
+  const safeDashboardWithdrawals = toSafeArray<WithdrawalRequest>(dashboard?.withdrawals);
+  const safeDashboardUsers = toSafeArray<UserProfile>(dashboard?.users);
+  const safeDashboardSmsLogs = toSafeArray<SmsLogRecord>(
+    dashboard?.smsLogs
+  );
+  const safeDashboardRecentMatches = toSafeArray<
+    AdminDashboardPayload['recentMatches'][number]
+  >(dashboard?.recentMatches);
+  const safeStakeTiers = toSafeArray<number>(dashboard?.config?.stakeTiers);
+
   const [tab, setTab] = useState<AdminTab>('overview');
   const [depositSearch, setDepositSearch] = useState('');
   const [depositSortField, setDepositSortField] = useState<DepositSortField>('createdAt');
@@ -133,13 +149,13 @@ export function AdminView({
       return;
     }
 
-    const currentIds = new Set(dashboard.deposits.map((d) => d.id));
+    const currentIds = new Set(safeDashboardDeposits.map((d) => d.id));
     if (seenDepositIdsRef.current === null) {
       seenDepositIdsRef.current = currentIds;
       return;
     }
 
-    const newlyUploaded = dashboard.deposits.filter(
+    const newlyUploaded = safeDashboardDeposits.filter(
       (d) => !seenDepositIdsRef.current!.has(d.id) && d.status === 'Pending Review'
     );
     seenDepositIdsRef.current = currentIds;
@@ -159,7 +175,7 @@ export function AdminView({
         return [...uniqueNew, ...prev].slice(0, 4);
       });
     }
-  }, [adminToken, isFirebaseAdmin, dashboard]);
+  }, [adminToken, isFirebaseAdmin, dashboard, safeDashboardDeposits]);
 
   useEffect(() => {
     if (depositToasts.length === 0) return;
@@ -179,7 +195,7 @@ export function AdminView({
   };
 
   const filteredSortedDeposits = useMemo(() => {
-    const list = dashboard?.deposits ?? [];
+    const list = safeDashboardDeposits;
     const rawQuery = depositSearch.trim().toLowerCase();
     const digitsQuery = rawQuery.replace(/\D/g, '');
 
@@ -201,7 +217,7 @@ export function AdminView({
       if (valA === valB) return b.createdAt - a.createdAt;
       return depositSortDir === 'desc' ? valB - valA : valA - valB;
     });
-  }, [dashboard?.deposits, depositSearch, depositSortField, depositSortDir]);
+  }, [safeDashboardDeposits, depositSearch, depositSortField, depositSortDir]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -352,7 +368,7 @@ export function AdminView({
     if ((!adminToken && !isFirebaseAdmin) || !dashboard) return;
     const cleanedTiers = Array.from(
       new Set(
-        (nextTiers ?? dashboard.config.stakeTiers)
+        toSafeArray<number>(nextTiers ?? safeStakeTiers)
           .map((n) => Math.round(Number(n)))
           .filter((n) => Number.isFinite(n) && n >= 100 && n <= 100000)
       )
@@ -363,7 +379,7 @@ export function AdminView({
 
     if (isFirebaseAdmin) {
       await adminUpdateSystemConfigInFirestore({
-        stakeTiers: cleanedTiers.length > 0 ? cleanedTiers : dashboard.config.stakeTiers,
+        stakeTiers: cleanedTiers.length > 0 ? cleanedTiers : safeStakeTiers,
         minDepositETB: minDep,
         maxDepositETB: maxDep,
         commissionRate: comm,
@@ -379,7 +395,7 @@ export function AdminView({
         Authorization: `Bearer ${adminToken}`,
       },
       body: JSON.stringify({
-        stakeTiers: nextTiers ?? dashboard.config.stakeTiers,
+        stakeTiers: nextTiers ?? safeStakeTiers,
         minDepositETB: Number(minDepositDraft),
         maxDepositETB: Number(maxDepositDraft),
         commissionRate: Number(commissionDraft) / 100,
@@ -623,7 +639,7 @@ export function AdminView({
             },
             {
               id: 'sms',
-              label: `SMS Logs (${(dashboard.smsLogs ?? []).length})`,
+              label: `SMS Logs (${safeDashboardSmsLogs.length})`,
             },
             { id: 'controls', label: enCopy.admin.controlsTab },
           ] as const
@@ -728,7 +744,7 @@ export function AdminView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5 font-mono tabular-nums">
-                {dashboard.recentMatches.map((m) => (
+                {safeDashboardRecentMatches.map((m) => (
                   <tr key={m.id} className="hover:bg-white/[0.02]">
                     <td className="px-5 py-3 font-sans font-medium text-[#F3F6F4]">
                       {m.winnerName}
@@ -778,7 +794,7 @@ export function AdminView({
 
             <div className="flex items-center gap-3 text-xs text-[#A3B3AA] font-mono tabular-nums">
               <span>
-                Showing {filteredSortedDeposits.length} of {dashboard.deposits.length} deposits
+                Showing {filteredSortedDeposits.length} of {safeDashboardDeposits.length} deposits
               </span>
             </div>
           </div>
@@ -998,7 +1014,7 @@ export function AdminView({
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5">
-              {dashboard.withdrawals.map((wd) => {
+              {safeDashboardWithdrawals.map((wd) => {
                 const refundDeadline =
                   wd.refundDeadline ?? wd.createdAt + 24 * 60 * 60 * 1000;
                 const msRemaining = Math.max(0, refundDeadline - Date.now());
@@ -1176,12 +1192,12 @@ export function AdminView({
               Received Bank SMS Logs (receivedBankSMS)
             </h2>
             <div className="mt-4 space-y-3">
-              {(dashboard.smsLogs ?? []).length === 0 ? (
+              {safeDashboardSmsLogs.length === 0 ? (
                 <p className="py-10 text-center text-xs text-[#8E9F96]">
                   No incoming Telebirr/CBE SMS webhook logs recorded yet.
                 </p>
               ) : (
-                (dashboard.smsLogs ?? []).map((sms) => (
+                safeDashboardSmsLogs.map((sms) => (
                   <div
                     key={sms.id}
                     className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-white/10 bg-[#0E1814] p-3.5"
@@ -1228,19 +1244,19 @@ export function AdminView({
                 Active Stake Tiers (ETB)
               </span>
               <div className="mt-2 flex flex-wrap gap-2">
-                {dashboard.config.stakeTiers.map((tier) => (
+                {safeStakeTiers.map((tier) => (
                   <div
                     key={tier}
                     className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#0E1814] px-3 py-1.5 font-mono text-xs text-[#F3F6F4]"
                   >
                     <span>{tier} ETB</span>
-                    {dashboard.config.stakeTiers.length > 1 && (
+                    {safeStakeTiers.length > 1 && (
                       <button
                         type="button"
                         aria-label={`Remove ${tier} ETB tier`}
                         onClick={() =>
                           saveSystemConfig(
-                            dashboard.config.stakeTiers.filter((t) => t !== tier)
+                            safeStakeTiers.filter((t) => t !== tier)
                           )
                         }
                         className="text-[#FCA5A5] hover:text-white cursor-pointer"
@@ -1265,8 +1281,8 @@ export function AdminView({
                   type="button"
                   onClick={() => {
                     const val = Number(newTierInput);
-                    if (val >= 100 && !dashboard.config.stakeTiers.includes(val)) {
-                      saveSystemConfig([...dashboard.config.stakeTiers, val]);
+                    if (val >= 100 && !safeStakeTiers.includes(val)) {
+                      saveSystemConfig([...safeStakeTiers, val]);
                     }
                   }}
                   className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] cursor-pointer whitespace-nowrap"
@@ -1332,7 +1348,7 @@ export function AdminView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {dashboard.users.map((u) => (
+                {safeDashboardUsers.map((u) => (
                   <tr key={u.id}>
                     <td className="py-3 text-[#F3F6F4]">
                       {u.displayName}{' '}

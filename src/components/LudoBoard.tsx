@@ -7,6 +7,7 @@ import {
 } from '../shared/ludoEngine';
 import type { MatchState, PlayerSeatColor } from '../shared/types';
 import { soundFX } from '../utils/sound';
+import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 
 interface LudoBoardProps {
   match: MatchState;
@@ -258,11 +259,19 @@ export function LudoBoard({
   onAnimatingChange,
   onSelectToken,
 }: LudoBoardProps) {
+  const safeTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
+    red: normalizeTokenTuple(match?.tokens?.red),
+    yellow: normalizeTokenTuple(match?.tokens?.yellow),
+  };
+  const safeLegalIndices = toSafeArray<number>(match?.legalTokenIndices);
+  const redTokensKey = safeTokens.red.join(',');
+  const yellowTokensKey = safeTokens.yellow.join(',');
+
   const [displayTokens, setDisplayTokens] = useState<
     Record<PlayerSeatColor, [number, number, number, number]>
   >(() => ({
-    red: [...match.tokens.red] as [number, number, number, number],
-    yellow: [...match.tokens.yellow] as [number, number, number, number],
+    red: [...safeTokens.red] as [number, number, number, number],
+    yellow: [...safeTokens.yellow] as [number, number, number, number],
   }));
   const [hopCounts, setHopCounts] = useState<
     Record<PlayerSeatColor, [number, number, number, number]>
@@ -275,16 +284,19 @@ export function LudoBoard({
   const matchIdRef = useRef(match.id);
   const displayTokensRef = useRef(displayTokens);
   displayTokensRef.current = displayTokens;
+  const safeTokensRef = useRef(safeTokens);
+  safeTokensRef.current = safeTokens;
   const onAnimatingChangeRef = useRef(onAnimatingChange);
   onAnimatingChangeRef.current = onAnimatingChange;
 
   // Sequential tile-by-tile stepping animation with per-step hop pop & deferred capture snap
   useEffect(() => {
+    const targetTokens = safeTokensRef.current;
     if (matchIdRef.current !== match.id) {
       matchIdRef.current = match.id;
       const resetTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
-        red: [...match.tokens.red] as [number, number, number, number],
-        yellow: [...match.tokens.yellow] as [number, number, number, number],
+        red: [...targetTokens.red] as [number, number, number, number],
+        yellow: [...targetTokens.yellow] as [number, number, number, number],
       };
       displayTokensRef.current = resetTokens;
       setDisplayTokens(resetTokens);
@@ -302,7 +314,7 @@ export function LudoBoard({
         [0, 1, 2, 3].some((idx) => a[color][idx] !== b[color][idx])
       );
 
-    if (!tokensDiffer(displayTokensRef.current, match.tokens)) {
+    if (!tokensDiffer(displayTokensRef.current, targetTokens)) {
       setIsSteppingAnim(false);
       onAnimatingChangeRef.current?.(false);
       return;
@@ -325,11 +337,13 @@ export function LudoBoard({
       const stepped: Array<{ color: PlayerSeatColor; idx: number }> = [];
       let anyForwardStep = false;
 
+      const latestTargets = safeTokensRef.current;
+
       // Phase 1: Advance forward-moving tokens 1 square at a time
       (['red', 'yellow'] as const).forEach((color) => {
         for (let i = 0; i < 4; i++) {
           const cur = prev[color][i];
-          const target = match.tokens[color][i];
+          const target = latestTargets[color][i];
           if (cur === target) continue;
 
           if (cur === -1 && target >= 0 && target <= 6) {
@@ -350,7 +364,7 @@ export function LudoBoard({
         (['red', 'yellow'] as const).forEach((color) => {
           for (let i = 0; i < 4; i++) {
             const cur = prev[color][i];
-            const target = match.tokens[color][i];
+            const target = latestTargets[color][i];
             if (cur === target) continue;
             if (cur >= 0 && target === -1) {
               triggeredCapture = true;
@@ -382,7 +396,7 @@ export function LudoBoard({
         }
       }
 
-      return tokensDiffer(next, match.tokens);
+      return tokensDiffer(next, latestTargets);
     };
 
     const finishStepping = () => {
@@ -419,7 +433,7 @@ export function LudoBoard({
       if (intervalId) clearInterval(intervalId);
       if (settleTimerId) clearTimeout(settleTimerId);
     };
-  }, [match.id, match.tokens]);
+  }, [match.id, redTokensKey, yellowTokensKey]);
 
   const canInteract =
     !interactionLocked &&
@@ -474,8 +488,8 @@ export function LudoBoard({
       const isLegal =
         canInteract &&
         color === myColor &&
-        match.legalTokenIndices.includes(idx);
-      const isStepping = prog !== match.tokens[color][idx];
+        safeLegalIndices.includes(idx);
+      const isStepping = prog !== safeTokens[color][idx];
 
       tokenItems.push({
         color,
@@ -559,7 +573,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
             </div>
             <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-[#451A03]">
-              {match.players.yellow.displayName}
+              {match.players?.yellow?.displayName ?? 'Yellow'}
             </span>
           </div>
 
@@ -579,7 +593,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
             </div>
             <span className="pointer-events-none absolute bottom-1 left-2 right-2 truncate text-[10px] font-bold text-white">
-              {match.players.red.displayName}
+              {match.players?.red?.displayName ?? 'Red'}
             </span>
           </div>
 

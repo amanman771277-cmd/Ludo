@@ -2,6 +2,7 @@ import { Swords, Bot, UserCheck, Send, Check, X, LogIn, UserPlus } from 'lucide-
 import { enCopy } from '../i18n/en';
 import type { ChallengeInvite, SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
+import { toSafeArray } from '../services/dbMappers';
 
 interface LobbyViewProps {
   user: UserProfile | null;
@@ -35,15 +36,22 @@ export function LobbyView({
   onOpenWalletDeposit,
 }: LobbyViewProps) {
 
+  const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
+  const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier);
+  const safeIncomingChallenges = toSafeArray<ChallengeInvite>(incomingChallenges);
+  const safeTierCounts = tierCounts && typeof tierCounts === 'object' ? tierCounts : {};
+  const safeSentChallengeIds =
+    sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
+
   const activeTier = user ? user.currentTier : publicTier;
   const poolETB = activeTier * 2;
-  const commissionETB = Math.round(poolETB * config.commissionRate * 100) / 100;
+  const commissionETB = Math.round(poolETB * (config?.commissionRate ?? 0.1) * 100) / 100;
   const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
   const canAffordTier = user ? user.balanceETB >= activeTier : true;
 
   return (
     <section className="mx-auto max-w-[1380px] space-y-8 px-6 py-8">
-      {incomingChallenges.map((chg) => (
+      {safeIncomingChallenges.map((chg) => (
         <div
           key={chg.id}
           className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D4AF37] bg-[#182922] p-5"
@@ -160,11 +168,11 @@ export function LobbyView({
         </div>
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
-          {config.stakeTiers.map((tier) => {
+          {safeStakeTiers.map((tier) => {
             const isSelected = activeTier === tier;
             const tierPool = tier * 2;
-            const tierWin = Math.round(tierPool * (1 - config.commissionRate));
-            const onlineCount = tierCounts[tier] ?? 0;
+            const tierWin = Math.round(tierPool * (1 - (config?.commissionRate ?? 0.1)));
+            const onlineCount = safeTierCounts[tier] ?? 0;
 
             return (
               <button
@@ -229,14 +237,14 @@ export function LobbyView({
           </div>
         </div>
 
-        {onlineInTier.length === 0 ? (
+        {safeOnlineInTier.length === 0 ? (
           <div className="py-10 text-center text-sm text-[#8E9F96]">
             No other online players in this tier with ≥ {activeTier.toLocaleString()} ETB yet — challenge Addis Club Bot or invite a friend!
           </div>
         ) : (
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {onlineInTier.map((opponent) => {
-              const alreadySent = sentChallengeIds.has(opponent.id);
+            {safeOnlineInTier.map((opponent) => {
+              const alreadySent = safeSentChallengeIds.has(opponent.id);
               const oppCanAfford = opponent.isBot || opponent.balanceETB >= activeTier;
               const disabled = user ? !canAffordTier || !oppCanAfford || alreadySent : false;
 

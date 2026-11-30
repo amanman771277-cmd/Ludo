@@ -1,6 +1,6 @@
 import { applyTokenMove, chooseBotToken, getLegalTokenIndices } from '../shared/ludoEngine';
 import type { MatchState, PlayerSeatColor, UserProfile } from '../shared/types';
-import { makeDocId } from './dbMappers';
+import { makeDocId, normalizeMatchState } from './dbMappers';
 
 const TURN_DURATION_MS = 60_000;
 
@@ -82,7 +82,8 @@ export function createClientBotMatch(user: UserProfile, stakeETB: number, commis
   });
 }
 
-export function applyClientRoll(match: MatchState, color: PlayerSeatColor): MatchState | null {
+export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): MatchState | null {
+  const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase !== 'ROLL' || match.currentTurn !== color) return null;
   const now = Date.now();
   const roll = randomDie();
@@ -152,7 +153,8 @@ export function applyClientRoll(match: MatchState, color: PlayerSeatColor): Matc
   };
 }
 
-export function applyClientPassTurn(match: MatchState): MatchState {
+export function applyClientPassTurn(rawMatch: MatchState): MatchState {
+  const match = normalizeMatchState(rawMatch) ?? rawMatch;
   const now = Date.now();
   const nextColor: PlayerSeatColor = match.currentTurn === 'red' ? 'yellow' : 'red';
   return {
@@ -168,10 +170,11 @@ export function applyClientPassTurn(match: MatchState): MatchState {
 }
 
 export function applyClientMove(
-  match: MatchState,
+  rawMatch: MatchState,
   color: PlayerSeatColor,
   tokenIndex: number
 ): MatchState | null {
+  const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase !== 'MOVE' || match.currentTurn !== color || match.diceValue === null) {
     return null;
   }
@@ -240,7 +243,8 @@ export function applyClientMove(
   };
 }
 
-export function applyClientForfeit(match: MatchState, forfeitingColor: PlayerSeatColor): MatchState {
+export function applyClientForfeit(rawMatch: MatchState, forfeitingColor: PlayerSeatColor): MatchState {
+  const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase === 'FINISHED') return match;
   const now = Date.now();
   const winnerColor: PlayerSeatColor = forfeitingColor === 'red' ? 'yellow' : 'red';
@@ -264,7 +268,8 @@ export function applyClientForfeit(match: MatchState, forfeitingColor: PlayerSea
   };
 }
 
-export function pickClientBotToken(match: MatchState, botColor: PlayerSeatColor): number {
+export function pickClientBotToken(rawMatch: MatchState, botColor: PlayerSeatColor): number {
+  const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.diceValue === null) return -1;
   return chooseBotToken(match.tokens, botColor, match.diceValue);
 }

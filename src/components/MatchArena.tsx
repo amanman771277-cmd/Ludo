@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, Flag, Trophy, ArrowLeft, WifiOff } from 'lucide-react';
 import { enCopy } from '../i18n/en';
-import type { MatchState, PlayerSeatColor } from '../shared/types';
+import type { MatchMoveLogItem, MatchState, PlayerSeatColor } from '../shared/types';
 import { LudoBoard } from './LudoBoard';
 import { soundFX } from '../utils/sound';
+import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 
 interface MatchArenaProps {
   match: MatchState | null;
@@ -67,6 +68,10 @@ export function MatchArena({
   presentedMatchRef.current = presentedMatch;
 
   const match = propMatch ? presentedMatch ?? propMatch : null;
+  const safeRedTokens = normalizeTokenTuple(match?.tokens?.red);
+  const safeYellowTokens = normalizeTokenTuple(match?.tokens?.yellow);
+  const safeLegalTokenIndices = toSafeArray<number>(match?.legalTokenIndices);
+  const safeMoveLog = toSafeArray<MatchMoveLogItem>(match?.moveLog);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 250);
@@ -143,7 +148,7 @@ export function MatchArena({
   // Safety-net resync if a no-valid-move 1.2s auto-pass or turn deadline passes without a WS push
   useEffect(() => {
     if (!match || match.phase === 'FINISHED' || isPawnAnimating) return;
-    const isAutoPassing = match.phase === 'MOVE' && match.legalTokenIndices.length === 0;
+    const isAutoPassing = match.phase === 'MOVE' && safeLegalTokenIndices.length === 0;
     const delayMs = isAutoPassing
       ? 1350
       : Math.max(400, match.turnDeadline - Date.now() + 500);
@@ -158,7 +163,7 @@ export function MatchArena({
     match?.currentTurn,
     match?.updatedAt,
     match?.turnDeadline,
-    match?.legalTokenIndices.length,
+    safeLegalTokenIndices.length,
     isPawnAnimating,
     onSyncMatch,
   ]);
@@ -201,9 +206,9 @@ export function MatchArena({
   }
 
   const myColor: PlayerSeatColor | null =
-    match.players.red.userId === currentUserId
+    match.players?.red?.userId === currentUserId
       ? 'red'
-      : match.players.yellow.userId === currentUserId
+      : match.players?.yellow?.userId === currentUserId
         ? 'yellow'
         : null;
 
@@ -212,12 +217,12 @@ export function MatchArena({
   const secondsLeft = Math.max(0, Math.ceil((match.turnDeadline - now) / 1000));
   const timerPct = Math.min(100, (secondsLeft / 25) * 100);
 
-  const redHomeCount = match.tokens.red.filter((p) => p === 56).length;
-  const yellowHomeCount = match.tokens.yellow.filter((p) => p === 56).length;
+  const redHomeCount = safeRedTokens.filter((p) => p === 56).length;
+  const yellowHomeCount = safeYellowTokens.filter((p) => p === 56).length;
 
   const opponentColor: PlayerSeatColor | null =
     myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
-  const opponentSeat = opponentColor ? match.players[opponentColor] : null;
+  const opponentSeat = opponentColor ? match.players?.[opponentColor] : null;
   const disconnectSecondsLeft =
     opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
       ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - now) / 1000))
@@ -236,13 +241,13 @@ export function MatchArena({
 
   const handleTokenClick = (tokenIndex: number) => {
     if (actionBusy || isPawnAnimating || !isMyTurn || match.phase !== 'MOVE') return;
-    if (!match.legalTokenIndices.includes(tokenIndex)) return;
+    if (!safeLegalTokenIndices.includes(tokenIndex)) return;
     setActionBusy(true);
     onMoveToken(match.id, tokenIndex);
   };
 
   const noMovesAvailable =
-    match.phase === 'MOVE' && match.legalTokenIndices.length === 0;
+    match.phase === 'MOVE' && safeLegalTokenIndices.length === 0;
 
   return (
     <section className="mx-auto max-w-[1380px] px-3 py-3 sm:px-6 sm:py-6">
@@ -338,7 +343,7 @@ export function MatchArena({
                         ? match.phase === 'MOVE'
                           ? enCopy.arena.selectToken
                           : enCopy.arena.yourTurn
-                        : `${match.players[match.currentTurn].displayName}'s Turn`}
+                        : `${match.players?.[match.currentTurn]?.displayName ?? 'Opponent'}'s Turn`}
               </span>
               {match.phase !== 'FINISHED' && !noMovesAvailable && (
                 <span
@@ -370,7 +375,7 @@ export function MatchArena({
                   <div className="rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3">
                     <div className="flex items-center gap-2 text-[#D4AF37] font-display font-bold text-sm">
                       <Trophy className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{match.players[match.winner].displayName} Won!</span>
+                      <span className="truncate">{match.players?.[match.winner]?.displayName ?? 'Winner'} Won!</span>
                     </div>
                     <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
                       Credited +{match.winnerPayoutETB} ETB (10% fee: {match.commissionETB} ETB)
@@ -405,7 +410,8 @@ export function MatchArena({
           {/* Player Cards */}
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-1 lg:gap-3">
             {(['red', 'yellow'] as const).map((seatColor) => {
-              const seat = match.players[seatColor];
+              const seat = match.players?.[seatColor];
+              if (!seat) return null;
               const isTurn = match.currentTurn === seatColor && match.phase !== 'FINISHED';
               const homeCount = seatColor === 'red' ? redHomeCount : yellowHomeCount;
               const isMe = seat.userId === currentUserId;
@@ -462,7 +468,7 @@ export function MatchArena({
               Synchronized Match Feed
             </h2>
             <div className="mt-3 max-h-52 space-y-2 overflow-y-auto pr-1">
-              {match.moveLog.map((entry) => (
+              {safeMoveLog.map((entry) => (
                 <div
                   key={entry.id}
                   className="flex items-start justify-between gap-3 border-b border-white/5 pb-2 text-xs last:border-0"

@@ -61,8 +61,11 @@ import {
   mapDocToSmsLog,
   mapDocToUserProfile,
   mapDocToWithdrawal,
+  normalizeMatchState,
   normalizePhone,
+  normalizeTokenTuple,
   normalizeTxCode,
+  toSafeArray,
   type LiveLobbyPlayer,
 } from './dbMappers';
 import * as rtdbService from './rtdbService';
@@ -73,8 +76,11 @@ export {
   formatFirebaseAuthError,
   isBootstrapAdminEmail,
   LOBBY_PRESENCE_TTL_MS,
+  normalizeMatchState,
   normalizePhone,
+  normalizeTokenTuple,
   normalizeTxCode,
+  toSafeArray,
   type LiveLobbyPlayer,
 };
 
@@ -360,11 +366,12 @@ export function subscribeSystemSettings(
     (snap) => {
       if (!snap.exists()) return;
       const d = snap.data() as Record<string, unknown>;
+      const parsedTiers = toSafeArray<unknown>(d.stakeTiers)
+        .map(Number)
+        .filter((n) => Number.isFinite(n) && n >= 10);
       onUpdate({
         config: {
-          stakeTiers: Array.isArray(d.stakeTiers)
-            ? (d.stakeTiers as number[]).map(Number)
-            : DEFAULT_SYSTEM_CONFIG.stakeTiers,
+          stakeTiers: parsedTiers.length > 0 ? parsedTiers : DEFAULT_SYSTEM_CONFIG.stakeTiers,
           minDepositETB: Number(d.minDepositETB ?? DEFAULT_SYSTEM_CONFIG.minDepositETB),
           maxDepositETB: Number(d.maxDepositETB ?? DEFAULT_SYSTEM_CONFIG.maxDepositETB),
           commissionRate: Number(d.commissionRate ?? DEFAULT_SYSTEM_CONFIG.commissionRate),
@@ -1098,9 +1105,7 @@ export async function syncMatchSettlementInFirestore(input: {
       const nextWins = Number(d.wins ?? 0) + (input.won ? 1 : 0);
       const nextLosses = Number(d.losses ?? 0) + (input.won ? 0 : 1);
       const nextPlayed = Number(d.matchesPlayed ?? 0) + 1;
-      const existingHistory = Array.isArray(d.matchHistory)
-        ? (d.matchHistory as UserMatchRecord[])
-        : [];
+      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
       const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
       const nextHistory: UserMatchRecord[] = [
         {

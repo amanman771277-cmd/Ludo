@@ -15,6 +15,7 @@ import {
   createWithdrawalInFirestore,
   submitDepositInFirestore,
 } from '../services/firestoreService';
+import { toSafeArray } from '../services/dbMappers';
 
 const CLOUDINARY_CLOUD_NAME = 'du5fpqadb';
 const CLOUDINARY_UPLOAD_PRESET = 'Ludovico';
@@ -58,6 +59,10 @@ export function WalletView({
   onDepositQueued,
   onWithdrawalCreated,
 }: WalletViewProps) {
+  const safeDeposits = toSafeArray<DepositRecord>(deposits);
+  const safeWithdrawals = toSafeArray<WithdrawalRequest>(withdrawals);
+  const safeLedger = toSafeArray<LedgerEntry>(ledger);
+
   const [tab, setTab] = useState<WalletTab>('deposit');
   const [now, setNow] = useState(() => Date.now());
 
@@ -512,8 +517,8 @@ export function WalletView({
             balanceETB: result.nextBalanceETB,
             lockedWithdrawalETB: result.nextLockedWithdrawalETB,
           },
-          withdrawals: [result.withdrawal, ...withdrawals],
-          ledger,
+          withdrawals: [result.withdrawal, ...safeWithdrawals],
+          ledger: safeLedger,
         });
 
         setWithdrawSuccess(
@@ -552,8 +557,8 @@ export function WalletView({
 
       onWithdrawalCreated({
         user: data.user,
-        withdrawals: data.withdrawals ?? withdrawals,
-        ledger: data.ledger ?? ledger,
+        withdrawals: data.withdrawals ?? safeWithdrawals,
+        ledger: data.ledger ?? safeLedger,
       });
       setWithdrawSuccess(
         `Withdrawal request for ${Number(withdrawAmount).toLocaleString()} ETB submitted. Funds were deducted from your Available Balance and will automatically refund if not marked sent within 24 hours.`
@@ -876,12 +881,12 @@ export function WalletView({
               Submitted receipts enter the Admin Deposits &amp; OCR queue and update immediately once Verified or Rejected.
             </p>
             <div className="mt-4 space-y-3">
-              {deposits.length === 0 ? (
+              {safeDeposits.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#8E9F96]">
                   No deposits submitted yet.
                 </p>
               ) : (
-                deposits.map((dep) => (
+                safeDeposits.map((dep) => (
                   <div
                     key={dep.id}
                     className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0E1814] p-3.5"
@@ -1107,12 +1112,12 @@ export function WalletView({
               Amounts are held immediately upon submission and auto-refund to Available Balance if not sent within 24 hours.
             </p>
             <div className="mt-4 space-y-3">
-              {withdrawals.length === 0 ? (
+              {safeWithdrawals.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#8E9F96]">
                   No withdrawal requests submitted yet.
                 </p>
               ) : (
-                withdrawals.map((wd) => {
+                safeWithdrawals.map((wd) => {
                   const refundDeadline =
                     wd.refundDeadline ?? wd.createdAt + (config.withdrawalRefundWindowMs ?? 86_400_000);
                   const remainingRefundMs = Math.max(0, refundDeadline - now);
@@ -1200,14 +1205,14 @@ export function WalletView({
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5">
-              {ledger.length === 0 ? (
+              {safeLedger.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="px-4 py-8 text-center text-[#8E9F96]">
                     No wallet transactions recorded yet.
                   </td>
                 </tr>
               ) : (
-                ledger.map((item) => (
+                safeLedger.map((item) => (
                   <tr key={item.id} className="hover:bg-white/[0.02]">
                     <td className="px-4 py-3 text-[#E5ECE8]">{item.description}</td>
                     <td className="px-4 py-3 text-[#A3B3AA]">{item.status}</td>

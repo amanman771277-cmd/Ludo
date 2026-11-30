@@ -40,8 +40,11 @@ import {
   mapDocToSmsLog,
   mapDocToUserProfile,
   mapDocToWithdrawal,
+  normalizeChallengeInvite,
+  normalizeMatchState,
   normalizePhone,
   normalizeTxCode,
+  toSafeArray,
   type LiveLobbyPlayer,
 } from './dbMappers';
 
@@ -232,14 +235,13 @@ export function subscribeSystemSettingsRtdb(
     (snap) => {
       if (!snap.exists()) return;
       const d = snap.val() as Record<string, unknown>;
-      const rawTiers = Array.isArray(d.stakeTiers)
-        ? d.stakeTiers
-        : d.stakeTiers && typeof d.stakeTiers === 'object'
-          ? Object.values(d.stakeTiers as Record<string, unknown>)
-          : DEFAULT_SYSTEM_CONFIG.stakeTiers;
+      const parsedTiers = toSafeArray<unknown>(d.stakeTiers)
+        .map(Number)
+        .filter((n) => Number.isFinite(n) && n >= 10);
+      const stakeTiers = parsedTiers.length > 0 ? parsedTiers : DEFAULT_SYSTEM_CONFIG.stakeTiers;
       onUpdate({
         config: {
-          stakeTiers: rawTiers.map(Number),
+          stakeTiers,
           minDepositETB: Number(d.minDepositETB ?? DEFAULT_SYSTEM_CONFIG.minDepositETB),
           maxDepositETB: Number(d.maxDepositETB ?? DEFAULT_SYSTEM_CONFIG.maxDepositETB),
           commissionRate: Number(d.commissionRate ?? DEFAULT_SYSTEM_CONFIG.commissionRate),
@@ -917,11 +919,7 @@ export async function syncMatchSettlementRtdb(input: {
       nextWins = Number(d.wins ?? 0) + (input.won ? 1 : 0);
       const nextLosses = Number(d.losses ?? 0) + (input.won ? 0 : 1);
       const nextPlayed = Number(d.matchesPlayed ?? 0) + 1;
-      const existingHistory = Array.isArray(d.matchHistory)
-        ? (d.matchHistory as UserMatchRecord[])
-        : d.matchHistory && typeof d.matchHistory === 'object'
-          ? (Object.values(d.matchHistory as Record<string, UserMatchRecord>) as UserMatchRecord[])
-          : [];
+      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
       const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
       const nextHistory: UserMatchRecord[] = [
         {
@@ -1505,8 +1503,18 @@ export async function ingestAndMatchSmsLogRtdb(input: {
 // --- Direct Realtime Database Challenges & Live Match Sync (serverless fallback for Vercel) ---
 
 export async function sendChallengeRtdb(invite: ChallengeInvite): Promise<void> {
-  if (!rtdb) return;
-  await set(ref(rtdb, `challenges/${invite.toUserId}/${invite.id}`), invite);
+  if (!rtdb) {
+    throw new Error('Firebase Realtime Database is not initialized.');
+  }
+  const path = `challenges/${invite.toUserId}/${invite.id}`;
+  try {
+    await set(ref(rtdb, path), invite);
+  } catch (err) {
+    if (isRtdbPermissionOrTransportError(err)) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+    throw err;
+  }
 }
 
 export function subscribeIncomingChallengesRtdb(
@@ -1519,12 +1527,15 @@ export function subscribeIncomingChallengesRtdb(
     (snap) => {
       const now = Date.now();
       const invites = entriesFromSnapshot(snap.val())
-        .map(([, d]) => d as unknown as ChallengeInvite)
+        .map(([id, d]) => normalizeChallengeInvite(id, d))
+        .filter((c): c is ChallengeInvite => Boolean(c))
         .filter((c) => c.status === 'pending' && now - c.createdAt <= 120_000)
         .sort((a, b) => b.createdAt - a.createdAt);
       onUpdate(invites);
     },
-    () => {}
+    (err) => {
+      console.warn('RTDB incoming challenges listener notice:', err.message);
+    }
   );
 }
 
@@ -1535,10 +1546,18 @@ export async function updateChallengeStatusRtdb(
   matchId?: string
 ): Promise<void> {
   if (!rtdb) return;
-  await update(ref(rtdb, `challenges/${toUserId}/${challengeId}`), {
-    status,
-    ...(matchId ? { matchId } : {}),
-  });
+  const path = `challenges/${toUserId}/${challengeId}`;
+  try {
+    await update(ref(rtdb, path), {
+      status,
+      ...(matchId ? { matchId } : {}),
+    });
+  } catch (err) {
+    if (isRtdbPermissionOrTransportError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+    throw err;
+  }
 }
 
 export function subscribeSentChallengeRtdb(
@@ -1550,18 +1569,42 @@ export function subscribeSentChallengeRtdb(
   return onValue(
     ref(rtdb, `challenges/${toUserId}/${challengeId}`),
     (snap) => {
-      onUpdate(snap.exists() ? (snap.val() as { status?: string; matchId?: string }) : null);
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const val = snap.val();
+      if (!val || typeof val !== 'object') {
+        onUpdate(null);
+        return;
+      }
+      const rec = val as Record<string, unknown>;
+      onUpdate({
+        status: typeof rec.status === 'string' ? rec.status : undefined,
+        matchId: typeof rec.matchId === 'string' ? rec.matchId : undefined,
+      });
     },
-    () => {}
+    (err) => {
+      console.warn('RTDB sent challenge listener notice:', err.message);
+    }
   );
 }
 
 export async function saveRealtimeMatchStateRtdb(match: MatchState): Promise<void> {
   if (!rtdb) return;
-  await set(ref(rtdb, `matches/${match.id}`), match);
-  await set(ref(rtdb, `userActiveMatches/${match.players.red.userId}`), match.id);
-  if (!match.players.yellow.isBot) {
-    await set(ref(rtdb, `userActiveMatches/${match.players.yellow.userId}`), match.id);
+  const normalized = normalizeMatchState(match) ?? match;
+  const path = `matches/${normalized.id}`;
+  try {
+    await set(ref(rtdb, path), normalized);
+    await set(ref(rtdb, `userActiveMatches/${normalized.players.red.userId}`), normalized.id);
+    if (!normalized.players.yellow.isBot) {
+      await set(ref(rtdb, `userActiveMatches/${normalized.players.yellow.userId}`), normalized.id);
+    }
+  } catch (err) {
+    if (isRtdbPermissionOrTransportError(err)) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+    throw err;
   }
 }
 
@@ -1574,9 +1617,14 @@ export function subscribeRealtimeMatchRtdb(
     ref(rtdb, `matches/${matchId}`),
     (snap) => {
       if (!snap.exists()) return;
-      onUpdate(snap.val() as MatchState);
+      const normalized = normalizeMatchState(snap.val());
+      if (normalized) {
+        onUpdate(normalized);
+      }
     },
-    () => {}
+    (err) => {
+      console.warn('RTDB match listener notice:', err.message);
+    }
   );
 }
 
@@ -1588,9 +1636,11 @@ export function subscribeUserActiveMatchIdRtdb(
   return onValue(
     ref(rtdb, `userActiveMatches/${userId}`),
     (snap) => {
-      onUpdate(snap.exists() ? String(snap.val()) : null);
+      onUpdate(snap.exists() && snap.val() ? String(snap.val()) : null);
     },
-    () => {}
+    (err) => {
+      console.warn('RTDB user active match listener notice:', err.message);
+    }
   );
 }
 

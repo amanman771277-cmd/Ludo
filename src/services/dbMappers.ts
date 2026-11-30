@@ -1,7 +1,13 @@
 import type {
+  ChallengeInvite,
   DepositRecord,
   LedgerEntry,
+  MatchMoveLogItem,
+  MatchPhase,
+  MatchPlayerSeat,
+  MatchState,
   PayoutAccountSettings,
+  PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
   UserMatchRecord,
@@ -26,6 +32,152 @@ export const DEFAULT_SYSTEM_CONFIG: SystemConfig = {
   withdrawalCooldownMs: 2 * 60 * 60 * 1000,
   withdrawalRefundWindowMs: 24 * 60 * 60 * 1000,
 };
+
+export function toSafeArray<T>(val: unknown): T[] {
+  if (Array.isArray(val)) {
+    return val.filter((item): item is T => item !== undefined && item !== null);
+  }
+  if (val && typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>);
+    entries.sort(([a], [b]) => {
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return a.localeCompare(b);
+    });
+    return entries
+      .map(([, v]) => v)
+      .filter((item): item is T => item !== undefined && item !== null);
+  }
+  return [];
+}
+
+export function normalizeTokenTuple(val: unknown): [number, number, number, number] {
+  if (Array.isArray(val)) {
+    return [0, 1, 2, 3].map((i) => {
+      const n = Number(val[i]);
+      return Number.isFinite(n) ? n : -1;
+    }) as [number, number, number, number];
+  }
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    return [0, 1, 2, 3].map((i) => {
+      const n = Number(rec[String(i)]);
+      return Number.isFinite(n) ? n : -1;
+    }) as [number, number, number, number];
+  }
+  return [-1, -1, -1, -1];
+}
+
+function normalizeMatchSeat(val: unknown, color: PlayerSeatColor): MatchPlayerSeat {
+  const rec = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+  return {
+    userId: String(rec.userId ?? ''),
+    displayName: String(rec.displayName ?? (color === 'red' ? 'Player 1' : 'Player 2')),
+    color,
+    connected: typeof rec.connected === 'boolean' ? rec.connected : true,
+    disconnectedAt: typeof rec.disconnectedAt === 'number' ? rec.disconnectedAt : null,
+    isBot: Boolean(rec.isBot),
+  };
+}
+
+export function normalizeMatchState(raw: unknown): MatchState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const id = typeof d.id === 'string' ? d.id : '';
+  if (!id) return null;
+
+  const rawPlayers =
+    d.players && typeof d.players === 'object' ? (d.players as Record<string, unknown>) : {};
+  const rawTokens =
+    d.tokens && typeof d.tokens === 'object' ? (d.tokens as Record<string, unknown>) : {};
+
+  const phase: MatchPhase =
+    d.phase === 'MOVE' || d.phase === 'FINISHED' ? d.phase : 'ROLL';
+  const currentTurn: PlayerSeatColor = d.currentTurn === 'yellow' ? 'yellow' : 'red';
+  const winner: PlayerSeatColor | null =
+    d.winner === 'red' || d.winner === 'yellow' ? d.winner : null;
+  const finishReason =
+    d.finishReason === 'home' ||
+    d.finishReason === 'forfeit' ||
+    d.finishReason === 'disconnect_timeout'
+      ? d.finishReason
+      : undefined;
+
+  const legalTokenIndices = toSafeArray<unknown>(d.legalTokenIndices)
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < 4);
+
+  const moveLog: MatchMoveLogItem[] = toSafeArray<unknown>(d.moveLog)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      id: String(item.id ?? `log_${idx}`),
+      color: item.color === 'yellow' ? 'yellow' : 'red',
+      playerName: String(item.playerName ?? 'Player'),
+      text: String(item.text ?? ''),
+      timestamp: Number(item.timestamp ?? Date.now()),
+    }));
+
+  const stakeETB = Number(d.stakeETB ?? 0);
+  const poolETB = Number(d.poolETB ?? stakeETB * 2);
+  const commissionETB = Number(d.commissionETB ?? 0);
+  const winnerPayoutETB = Number(d.winnerPayoutETB ?? Math.max(0, poolETB - commissionETB));
+
+  return {
+    id,
+    stakeETB,
+    poolETB,
+    commissionETB,
+    winnerPayoutETB,
+    players: {
+      red: normalizeMatchSeat(rawPlayers.red, 'red'),
+      yellow: normalizeMatchSeat(rawPlayers.yellow, 'yellow'),
+    },
+    tokens: {
+      red: normalizeTokenTuple(rawTokens.red),
+      yellow: normalizeTokenTuple(rawTokens.yellow),
+    },
+    currentTurn,
+    diceValue: typeof d.diceValue === 'number' && Number.isFinite(d.diceValue) ? d.diceValue : null,
+    consecutiveSixes: Number(d.consecutiveSixes ?? 0),
+    phase,
+    legalTokenIndices,
+    turnDeadline: Number(d.turnDeadline ?? Date.now() + 60_000),
+    winner,
+    ...(finishReason ? { finishReason } : {}),
+    moveLog,
+    createdAt: Number(d.createdAt ?? Date.now()),
+    updatedAt: Number(d.updatedAt ?? Date.now()),
+  };
+}
+
+export function normalizeChallengeInvite(
+  fallbackId: string,
+  raw: unknown
+): ChallengeInvite | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const fromUserId = String(d.fromUserId ?? '');
+  const toUserId = String(d.toUserId ?? '');
+  if (!fromUserId || !toUserId) return null;
+
+  const statusRaw = d.status;
+  const status: ChallengeInvite['status'] =
+    statusRaw === 'accepted' || statusRaw === 'declined' || statusRaw === 'expired'
+      ? statusRaw
+      : 'pending';
+
+  return {
+    id: String(d.id ?? fallbackId),
+    fromUserId,
+    fromUserName: String(d.fromUserName ?? 'Player'),
+    toUserId,
+    toUserName: String(d.toUserName ?? 'Player'),
+    stakeETB: Number(d.stakeETB ?? 100),
+    status,
+    createdAt: Number(d.createdAt ?? Date.now()),
+  };
+}
 
 export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
   return Boolean(email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase());
@@ -90,11 +242,7 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
       ? rawStats
       : computeMatchStats(matchesPlayed, wins, losses);
 
-  const rawHistory = Array.isArray(data.matchHistory)
-    ? (data.matchHistory as UserMatchRecord[])
-    : data.matchHistory && typeof data.matchHistory === 'object'
-      ? (Object.values(data.matchHistory as Record<string, UserMatchRecord>) as UserMatchRecord[])
-      : [];
+  const rawHistory = toSafeArray<UserMatchRecord>(data.matchHistory);
 
   return {
     id,

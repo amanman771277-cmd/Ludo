@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
+import { toSafeArray } from '../services/dbMappers';
 
 interface MatchStatsProps {
   user: UserProfile;
@@ -48,7 +49,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
   }, [authToken, user.id, user.matchesPlayed, user.authProvider]);
 
   const metrics = useMemo(() => {
-    const history = fetchedHistory ?? user.matchHistory ?? [];
+    const history = toSafeArray<UserMatchRecord>(fetchedHistory ?? user.matchHistory);
     const baseStats = fetchedStats ?? user.matchStats;
 
     const historyWins = history.filter((m) => m.result === 'win').length;
