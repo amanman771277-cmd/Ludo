@@ -1,10 +1,14 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, X, Lock, Phone, User, ShieldCheck } from 'lucide-react';
+import { AlertCircle, X, Lock, Phone, User, ShieldCheck, ExternalLink } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { isFirebaseConfigured } from '../firebase';
 import {
+  canUseRedirectAuth,
   completeGoogleProfileOnboarding,
+  formatFirestoreUserError,
   signInWithGooglePopup,
+  signInWithGoogleRedirect,
+  signOutFirebase,
 } from '../services/firestoreService';
 import type { AuthResponse, UserProfile } from '../shared/types';
 
@@ -14,6 +18,8 @@ interface AuthModalProps {
   open: boolean;
   initialMode?: AuthModalMode;
   pendingGoogleUser?: FirebaseUser | null;
+  externalError?: string | null;
+  onClearExternalError?: () => void;
   onClose: () => void;
   onAuthenticated: (auth: AuthResponse) => void;
   onGoogleProfileCompleted?: (user: UserProfile) => void;
@@ -23,6 +29,8 @@ export function AuthModal({
   open,
   initialMode = 'login',
   pendingGoogleUser = null,
+  externalError = null,
+  onClearExternalError,
   onClose,
   onAuthenticated,
   onGoogleProfileCompleted,
@@ -33,6 +41,10 @@ export function AuthModal({
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showRedirectFallback, setShowRedirectFallback] = useState(false);
+
+  const allowRedirect = canUseRedirectAuth();
+  const displayError = error || externalError;
 
   useEffect(() => {
     if (!open) return;
@@ -43,21 +55,56 @@ export function AuthModal({
       setMode(initialMode);
     }
     setError(null);
+    setShowRedirectFallback(false);
   }, [open, initialMode, pendingGoogleUser]);
 
   if (!open) return null;
 
   const handleGoogleSignIn = async () => {
     setError(null);
+    onClearExternalError?.();
     setLoading(true);
+    let redirected = false;
     try {
-      await signInWithGooglePopup();
+      const res = await signInWithGooglePopup();
+      redirected = res.redirected;
       // App.tsx onAuthStateChanged listener handles profile hydration or opens complete-google step
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setError(msg);
+      setError(msg);
+      if (allowRedirect) {
+        setShowRedirectFallback(true);
       }
+    } finally {
+      if (!redirected) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    setError(null);
+    onClearExternalError?.();
+    setLoading(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google redirect sign-in failed.');
+      setLoading(false);
+    }
+  };
+
+  const handleSwitchGoogleAccount = async () => {
+    setError(null);
+    onClearExternalError?.();
+    setLoading(true);
+    try {
+      await signOutFirebase();
+      setMode('login');
+      setUsername('');
+      setPhoneNumber('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sign out.');
     } finally {
       setLoading(false);
     }
@@ -67,6 +114,7 @@ export function AuthModal({
     e.preventDefault();
     if (!pendingGoogleUser) return;
     setError(null);
+    onClearExternalError?.();
     setLoading(true);
     try {
       const profile = await completeGoogleProfileOnboarding({
@@ -77,7 +125,7 @@ export function AuthModal({
       onGoogleProfileCompleted?.(profile);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save your player profile.');
+      setError(formatFirestoreUserError(err));
     } finally {
       setLoading(false);
     }
@@ -91,6 +139,7 @@ export function AuthModal({
     }
 
     setError(null);
+    onClearExternalError?.();
     setLoading(true);
 
     try {
@@ -187,9 +236,28 @@ export function AuthModal({
               <ShieldCheck className="h-4 w-4" />
               <span>{loading ? 'Signing in...' : 'Continue with Google'}</span>
             </button>
-            {error && (
-              <p className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs text-[#FCA5A5]">
-                {error}
+            {allowRedirect && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleGoogleRedirectSignIn}
+                data-testid="google-redirect-signin-button"
+                className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                  showRedirectFallback
+                    ? 'border-[#D4AF37]/60 bg-[#D4AF37]/10 text-[#F8E7A6] hover:bg-[#D4AF37]/20'
+                    : 'border-white/15 bg-[#0E1814] text-[#CBD5CF] hover:border-white/30 hover:text-white'
+                }`}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Sign in with Redirect instead</span>
+              </button>
+            )}
+            {displayError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs leading-relaxed text-[#FCA5A5]"
+              >
+                {displayError}
               </p>
             )}
             <p className="text-center text-[11px] text-[#8E9F96]">
@@ -287,9 +355,12 @@ export function AuthModal({
               </div>
             )}
 
-            {error && (
-              <p className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs text-[#FCA5A5]">
-                {error}
+            {displayError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs leading-relaxed text-[#FCA5A5]"
+              >
+                {displayError}
               </p>
             )}
 
@@ -306,6 +377,17 @@ export function AuthModal({
                     ? 'Login'
                     : 'Create Account (600 ETB Starter)'}
             </button>
+
+            {mode === 'complete-google' && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleSwitchGoogleAccount}
+                className="w-full text-center text-[11px] text-[#A3B3AA] hover:text-[#F3F6F4] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Use a different Google account
+              </button>
+            )}
           </form>
         )}
       </div>

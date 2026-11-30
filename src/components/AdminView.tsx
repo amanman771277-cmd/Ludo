@@ -25,8 +25,10 @@ import {
   adminReviewWithdrawalInFirestore,
   adminUpdateSystemConfigInFirestore,
   adminUpdateUserInFirestore,
+  canUseRedirectAuth,
   ingestAndMatchSmsLogInFirestore,
   signInWithGooglePopup,
+  signInWithGoogleRedirect,
 } from '../services/firestoreService';
 import type {
   AdminDashboardPayload,
@@ -51,6 +53,7 @@ export interface AdminLoginPayload {
 interface AdminViewProps {
   adminToken: string | null;
   isFirebaseAdmin?: boolean;
+  externalAuthError?: string | null;
   dashboard: AdminDashboardPayload | null;
   onAdminAuthenticated: (payload: AdminLoginPayload) => void;
   onAdminDashboardUpdate: (dashboard: AdminDashboardPayload) => void;
@@ -73,6 +76,7 @@ interface DepositToast {
 export function AdminView({
   adminToken,
   isFirebaseAdmin = false,
+  externalAuthError = null,
   dashboard,
   onAdminAuthenticated,
   onAdminDashboardUpdate,
@@ -230,15 +234,28 @@ export function AdminView({
   const handleGoogleAdminSignIn = async () => {
     setAuthError(null);
     setAuthLoading(true);
+    let redirected = false;
     try {
-      await signInWithGooglePopup();
+      const res = await signInWithGooglePopup();
+      redirected = res.redirected;
       // App.tsx handles Firebase admin detection and populates dashboard
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Admin sign-in failed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
-      }
+      setAuthError(msg);
     } finally {
+      if (!redirected) {
+        setAuthLoading(false);
+      }
+    }
+  };
+
+  const handleGoogleAdminRedirectSignIn = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google Admin redirect sign-in failed.');
       setAuthLoading(false);
     }
   };
@@ -492,8 +509,18 @@ export function AdminView({
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#D4AF37]/40 bg-[#182922] px-4 py-2.5 text-xs font-semibold text-[#F8E7A6] hover:bg-[#1E352B] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
-                <span>Sign in with Google (Firestore Admin)</span>
+                <span>{authLoading ? 'Signing in...' : 'Sign in with Google (Firestore Admin)'}</span>
               </button>
+              {canUseRedirectAuth() && (
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={handleGoogleAdminRedirectSignIn}
+                  className="flex w-full items-center justify-center rounded-lg border border-white/15 bg-[#0E1814] px-4 py-2 text-xs font-medium text-[#CBD5CF] hover:border-white/30 hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
+                >
+                  Sign in with Redirect instead
+                </button>
+              )}
               <div className="flex items-center gap-3 text-[11px] text-[#73857C]">
                 <span className="h-px flex-1 bg-white/10" />
                 <span>or operator phone login</span>
@@ -532,9 +559,9 @@ export function AdminView({
               />
             </div>
 
-            {authError && (
-              <p className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs text-[#FCA5A5]">
-                {authError}
+            {(authError || externalAuthError) && (
+              <p role="alert" className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs text-[#FCA5A5]">
+                {authError || externalAuthError}
               </p>
             )}
 

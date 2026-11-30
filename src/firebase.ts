@@ -15,6 +15,10 @@ interface ResolvedFirebaseConfig {
   firestoreDatabaseId?: string;
 }
 
+function cleanEnv(val: string | undefined): string {
+  return (val ?? '').trim().replace(/^["']|["']$/g, '');
+}
+
 const hasProvisionedAppletConfig = Boolean(
   appletConfig.apiKey &&
     appletConfig.projectId &&
@@ -23,7 +27,7 @@ const hasProvisionedAppletConfig = Boolean(
 );
 
 function sanitizeFirestoreDatabaseId(raw: string | undefined): string {
-  const trimmed = (raw ?? '').trim();
+  const trimmed = cleanEnv(raw);
   if (!trimmed || trimmed === '(default)') return '';
   // Reject Realtime Database URLs or markdown-formatted links passed into VITE_FIREBASE_DATABASE_ID
   if (trimmed.includes('://') || trimmed.includes('[') || !/^[a-z0-9-]+$/i.test(trimmed)) {
@@ -32,25 +36,65 @@ function sanitizeFirestoreDatabaseId(raw: string | undefined): string {
   return trimmed;
 }
 
-const resolvedConfig: ResolvedFirebaseConfig = hasProvisionedAppletConfig
+const isAiStudioRuntimeHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname.endsWith('.run.app') ||
+    window.location.hostname.endsWith('.aistudio.google.com') ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1');
+
+const envConfig = {
+  apiKey: cleanEnv(import.meta.env.VITE_FIREBASE_API_KEY),
+  authDomain: cleanEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+  projectId: cleanEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+  storageBucket: cleanEnv(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
+  messagingSenderId: cleanEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+  appId: cleanEnv(import.meta.env.VITE_FIREBASE_APP_ID),
+  firestoreDatabaseId: sanitizeFirestoreDatabaseId(import.meta.env.VITE_FIREBASE_DATABASE_ID),
+};
+
+const hasCompleteEnvConfig = Boolean(
+  envConfig.apiKey &&
+    envConfig.projectId &&
+    envConfig.appId &&
+    envConfig.projectId !== 'remixed-project-id'
+);
+
+const useEnvConfig = hasCompleteEnvConfig && !(isAiStudioRuntimeHost && hasProvisionedAppletConfig);
+
+const resolvedConfig: ResolvedFirebaseConfig = useEnvConfig
   ? {
-      apiKey: appletConfig.apiKey,
-      authDomain: appletConfig.authDomain,
-      projectId: appletConfig.projectId,
-      storageBucket: appletConfig.storageBucket,
-      messagingSenderId: appletConfig.messagingSenderId,
-      appId: appletConfig.appId,
-      firestoreDatabaseId: sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId),
+      apiKey: envConfig.apiKey,
+      authDomain: envConfig.authDomain || `${envConfig.projectId}.firebaseapp.com`,
+      projectId: envConfig.projectId,
+      storageBucket: envConfig.storageBucket || `${envConfig.projectId}.firebasestorage.app`,
+      messagingSenderId: envConfig.messagingSenderId,
+      appId: envConfig.appId,
+      firestoreDatabaseId:
+        envConfig.firestoreDatabaseId ||
+        (envConfig.projectId === appletConfig.projectId
+          ? sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId)
+          : ''),
     }
-  : {
-      apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-      authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-      projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-      messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-      appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
-      firestoreDatabaseId: sanitizeFirestoreDatabaseId(import.meta.env.VITE_FIREBASE_DATABASE_ID),
-    };
+  : hasProvisionedAppletConfig
+    ? {
+        apiKey: appletConfig.apiKey,
+        authDomain: appletConfig.authDomain,
+        projectId: appletConfig.projectId,
+        storageBucket: appletConfig.storageBucket,
+        messagingSenderId: appletConfig.messagingSenderId,
+        appId: appletConfig.appId,
+        firestoreDatabaseId: sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId),
+      }
+    : {
+        apiKey: envConfig.apiKey,
+        authDomain: envConfig.authDomain,
+        projectId: envConfig.projectId,
+        storageBucket: envConfig.storageBucket,
+        messagingSenderId: envConfig.messagingSenderId,
+        appId: envConfig.appId,
+        firestoreDatabaseId: envConfig.firestoreDatabaseId,
+      };
 
 export const isFirebaseConfigured = Boolean(
   resolvedConfig.apiKey &&
@@ -58,6 +102,12 @@ export const isFirebaseConfigured = Boolean(
     resolvedConfig.appId &&
     resolvedConfig.projectId !== 'remixed-project-id'
 );
+
+export const activeFirebaseConfigInfo = {
+  projectId: resolvedConfig.projectId,
+  authDomain: resolvedConfig.authDomain,
+  firestoreDatabaseId: resolvedConfig.firestoreDatabaseId || '(default)',
+};
 
 let app: FirebaseApp | null = null;
 let authInstance: Auth | null = null;

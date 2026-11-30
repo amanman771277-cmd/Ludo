@@ -11,11 +11,13 @@ import { AuthModal, type AuthModalMode } from './components/AuthModal';
 import { auth, isFirebaseConfigured } from './firebase';
 import {
   ensureDefaultSystemSettingsIfAdmin,
+  formatFirestoreUserError,
   ingestAndMatchSmsLogInFirestore,
   isBootstrapAdminEmail,
   LOBBY_PRESENCE_TTL_MS,
   markLobbyPresenceOffline,
   reconcileExpiredWithdrawalsInFirestore,
+  resolveGoogleRedirectResult,
   signOutFirebase,
   subscribeAdminDashboardCollections,
   subscribeLiveLobbyPresence,
@@ -91,6 +93,7 @@ export default function App() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
+  const [authFlowError, setAuthFlowError] = useState<string | null>(null);
 
   const [config, setConfig] = useState<SystemConfig>({
     stakeTiers: [100, 200, 500, 1000],
@@ -143,6 +146,7 @@ export default function App() {
   }, []);
 
   const openAuthModal = useCallback((mode: AuthModalMode = 'login') => {
+    setAuthFlowError(null);
     setAuthModalMode(mode);
     setAuthModalOpen(true);
   }, []);
@@ -338,6 +342,24 @@ export default function App() {
     };
   }, [firebaseUser, user?.id, user?.authProvider, user?.isAdmin, user?.status, isFirebaseAdmin]);
 
+  // Surface any Google Redirect sign-in errors on return from OAuth redirect
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    let active = true;
+    void resolveGoogleRedirectResult().then(({ error }) => {
+      if (!active || !mountedRef.current || !error) return;
+      setAuthFlowError(error);
+      showToast(error, 'error');
+      if (activeViewRef.current !== 'admin') {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [showToast]);
+
   // Firebase Auth & real-time user/admin Firestore subscriptions
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) return;
@@ -441,6 +463,7 @@ export default function App() {
       }
 
       setFirebaseUser(fbUser);
+      setAuthFlowError(null);
       const adminFlag = isBootstrapAdminEmail(fbUser.email);
       setIsFirebaseAdmin(adminFlag);
 
@@ -455,32 +478,45 @@ export default function App() {
         });
       }
 
-      const unsubProfile = subscribeUserProfile(fbUser.uid, (fsProfile) => {
-        if (!mountedRef.current) return;
-        if (!fsProfile) {
-          setPendingGoogleUser(fbUser);
-          if (!adminFlag && activeViewRef.current !== 'admin') {
-            setAuthModalMode('complete-google');
+      const unsubProfile = subscribeUserProfile(
+        fbUser.uid,
+        (fsProfile) => {
+          if (!mountedRef.current) return;
+          if (!fsProfile) {
+            setPendingGoogleUser(fbUser);
+            if (activeViewRef.current !== 'admin') {
+              setAuthModalMode('complete-google');
+              setAuthModalOpen(true);
+            } else if (authModalOpenRef.current) {
+              setAuthModalMode('complete-google');
+            }
+            return;
+          }
+
+          const effectiveProfile: UserProfile =
+            adminFlag && !fsProfile.isAdmin ? { ...fsProfile, isAdmin: true } : fsProfile;
+
+          setPendingGoogleUser(null);
+          setAuthFlowError(null);
+          setUser(effectiveProfile);
+          if (authModalOpenRef.current) {
+            setAuthModalOpen(false);
+            if (authModalModeRef.current !== 'complete-google') {
+              showToast(`Welcome, ${effectiveProfile.displayName}!`);
+            }
+          }
+          void syncFirebaseProfileToServer(effectiveProfile, adminFlag);
+        },
+        (err) => {
+          if (!mountedRef.current) return;
+          const msg = formatFirestoreUserError(err);
+          setAuthFlowError(msg);
+          showToast(msg, 'error');
+          if (activeViewRef.current !== 'admin') {
             setAuthModalOpen(true);
-          } else if (authModalOpenRef.current) {
-            setAuthModalMode('complete-google');
-          }
-          return;
-        }
-
-        const effectiveProfile: UserProfile =
-          adminFlag && !fsProfile.isAdmin ? { ...fsProfile, isAdmin: true } : fsProfile;
-
-        setPendingGoogleUser(null);
-        setUser(effectiveProfile);
-        if (authModalOpenRef.current) {
-          setAuthModalOpen(false);
-          if (authModalModeRef.current !== 'complete-google') {
-            showToast(`Welcome, ${effectiveProfile.displayName}!`);
           }
         }
-        void syncFirebaseProfileToServer(effectiveProfile, adminFlag);
-      });
+      );
 
       const unsubDeps = subscribeUserDeposits(fbUser.uid, (items) => {
         if (mountedRef.current) setDeposits(items);
@@ -1386,6 +1422,7 @@ export default function App() {
           <AdminView
             adminToken={adminToken}
             isFirebaseAdmin={isFirebaseAdmin}
+            externalAuthError={authFlowError}
             dashboard={adminDashboard}
             onAdminAuthenticated={handleAdminAuthenticated}
             onAdminDashboardUpdate={setAdminDashboard}
@@ -1407,10 +1444,13 @@ export default function App() {
         open={authModalOpen}
         initialMode={authModalMode}
         pendingGoogleUser={pendingGoogleUser}
+        externalError={authFlowError}
+        onClearExternalError={() => setAuthFlowError(null)}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
         onGoogleProfileCompleted={(profile) => {
           setPendingGoogleUser(null);
+          setAuthFlowError(null);
           setUser(profile);
           showToast(`Welcome, ${profile.displayName}! 600 ETB starter balance credited.`);
         }}

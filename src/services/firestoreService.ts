@@ -14,8 +14,17 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
+  browserLocalPersistence,
+  getRedirectResult,
+  setPersistence,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  activeFirebaseConfigInfo,
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
   db,
@@ -242,12 +251,146 @@ function mapDocToSmsLog(id: string, data: Record<string, unknown>): SmsLogRecord
   };
 }
 
-export async function signInWithGooglePopup(): Promise<FirebaseUser> {
-  if (!isFirebaseConfigured || !auth || !googleProvider) {
-    throw new Error('Firebase configuration is missing. Check environment variables or firebase-applet-config.json.');
+export function canUseRedirectAuth(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
   }
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+}
+
+function extractFirebaseAuthCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  if (err instanceof Error) {
+    const match = err.message.match(/auth\/[a-z0-9-]+/i);
+    if (match) return match[0].toLowerCase();
+  }
+  return '';
+}
+
+export function formatFirebaseAuthError(err: unknown): string {
+  const code = extractFirebaseAuthCode(err);
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+  const project = activeFirebaseConfigInfo.projectId || 'unknown-project';
+
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return `Domain "${host}" is not authorized for Google Sign-In in Firebase project "${project}". Add "${host}" under Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+    case 'auth/operation-not-allowed':
+      return `Google Sign-In is disabled in Firebase Console for project "${project}". Enable Google under Authentication -> Sign-in method.`;
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google Sign-In popup. Allow popups for this site or use Redirect Sign-In below.';
+    case 'auth/popup-closed-by-user':
+      return 'The Google Sign-In window closed before completing sign-in. Please try again or use Redirect Sign-In below.';
+    case 'auth/cancelled-popup-request':
+      return 'A previous sign-in popup was cancelled. Click "Continue with Google" again.';
+    case 'auth/invalid-api-key':
+    case 'auth/api-key-not-valid.-please-pass-a-valid-api-key.':
+      return `Invalid Firebase API key for project "${project}". Verify your VITE_FIREBASE_API_KEY configuration.`;
+    case 'auth/configuration-not-found':
+      return `Firebase Authentication is not configured for project "${project}". Enable Authentication & Google Sign-In in Firebase Console.`;
+    case 'auth/network-request-failed':
+      return 'Network error contacting Google / Firebase Authentication. Check your connection or disable strict popup/tracker blockers.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in provider.';
+    case 'auth/user-disabled':
+      return 'This Google account has been disabled in Firebase Authentication.';
+    case 'auth/operation-not-supported-in-this-environment':
+    case 'auth/web-storage-unsupported':
+      return 'Browser storage or popup isolation blocked Google Sign-In here. Please open in a standard browser tab or use Redirect Sign-In.';
+    default: {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? 'Google sign-in failed.');
+      return code && !rawMsg.includes(code) ? `${rawMsg} (${code})` : rawMsg;
+    }
+  }
+}
+
+export function formatFirestoreUserError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Failed to access Firestore.');
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; path?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      const lower = parsed.error.toLowerCase();
+      if (lower.includes('permission') || lower.includes('insufficient')) {
+        return `Firestore permission denied (${parsed.path ?? 'database'}) on project "${activeFirebaseConfigInfo.projectId}" / DB "${activeFirebaseConfigInfo.firestoreDatabaseId}". Make sure Firestore Security Rules are deployed and your Google email is verified.`;
+      }
+      if (lower.includes('offline') || lower.includes('not found')) {
+        return `Unable to reach Firestore database "${activeFirebaseConfigInfo.firestoreDatabaseId}" in project "${activeFirebaseConfigInfo.projectId}". Check your VITE_FIREBASE_DATABASE_ID and network connection.`;
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Plain error string
+  }
+  return raw;
+}
+
+export async function signInWithGooglePopup(): Promise<{
+  user: FirebaseUser | null;
+  redirected: boolean;
+}> {
+  if (!isFirebaseConfigured || !auth || !googleProvider) {
+    throw new Error(
+      'Firebase configuration is missing. Check your VITE_FIREBASE_* environment variables or firebase-applet-config.json.'
+    );
+  }
+
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return { user: cred.user, redirected: false };
+  } catch (err) {
+    const code = extractFirebaseAuthCode(err);
+    const shouldFallbackRedirect =
+      canUseRedirectAuth() &&
+      (code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        code === 'auth/web-storage-unsupported');
+
+    if (shouldFallbackRedirect) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, redirected: true };
+    }
+
+    const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
+    wrapped.code = code;
+    throw wrapped;
+  }
+}
+
+export async function signInWithGoogleRedirect(): Promise<void> {
+  if (!isFirebaseConfigured || !auth || !googleProvider) {
+    throw new Error(
+      'Firebase configuration is missing. Check your VITE_FIREBASE_* environment variables or firebase-applet-config.json.'
+    );
+  }
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+  try {
+    await signInWithRedirect(auth, googleProvider);
+  } catch (err) {
+    const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
+    wrapped.code = extractFirebaseAuthCode(err);
+    throw wrapped;
+  }
+}
+
+export async function resolveGoogleRedirectResult(): Promise<{
+  user: FirebaseUser | null;
+  error: string | null;
+}> {
+  if (!isFirebaseConfigured || !auth) {
+    return { user: null, error: null };
+  }
+  try {
+    const result = await getRedirectResult(auth);
+    return { user: result?.user ?? null, error: null };
+  } catch (err) {
+    return { user: null, error: formatFirebaseAuthError(err) };
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -456,7 +599,8 @@ export function subscribeSystemSettings(
 
 export function subscribeUserProfile(
   uid: string,
-  onUpdate: (user: UserProfile | null) => void
+  onUpdate: (user: UserProfile | null) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   if (!db) return () => {};
   const path = `users/${uid}`;
@@ -469,7 +613,10 @@ export function subscribeUserProfile(
       }
       onUpdate(mapDocToUserProfile(snap.id, snap.data() as Record<string, unknown>));
     },
-    (err) => handleFirestoreError(err, OperationType.GET, path)
+    (err) => {
+      onError?.(err);
+      handleFirestoreError(err, OperationType.GET, path);
+    }
   );
 }
 
