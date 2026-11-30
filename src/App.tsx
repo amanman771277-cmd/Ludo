@@ -8,8 +8,9 @@ import { RulesView } from './components/RulesView';
 import { ProfileView } from './components/ProfileView';
 import { AdminView, type AdminLoginPayload } from './components/AdminView';
 import { AuthModal, type AuthModalMode } from './components/AuthModal';
-import { auth, isFirebaseConfigured } from './firebase';
+import { auth, databaseBackend, isFirebaseConfigured } from './firebase';
 import {
+  clearUserActiveMatch,
   ensureDefaultSystemSettingsIfAdmin,
   formatFirestoreUserError,
   ingestAndMatchSmsLogInFirestore,
@@ -18,21 +19,37 @@ import {
   markLobbyPresenceOffline,
   reconcileExpiredWithdrawalsInFirestore,
   resolveGoogleRedirectResult,
+  saveRealtimeMatchState,
+  sendChallengeRealtime,
   signOutFirebase,
   subscribeAdminDashboardCollections,
+  subscribeIncomingChallengesRealtime,
   subscribeLiveLobbyPresence,
+  subscribeRealtimeMatchState,
+  subscribeSentChallengeRealtime,
   subscribeSystemSettings,
+  subscribeUserActiveMatchId,
   subscribeUserDeposits,
   subscribeUserLedger,
   subscribeUserProfile,
   subscribeUserWithdrawals,
   syncMatchSettlementInFirestore,
   syncMatchStakeLockInFirestore,
+  updateChallengeStatusRealtime,
   updateUserProfileNameInFirestore,
   updateUserTierInFirestore,
   upsertLobbyPresenceByUid,
   type LiveLobbyPlayer,
 } from './services/firestoreService';
+import {
+  applyClientForfeit,
+  applyClientMove,
+  applyClientPassTurn,
+  applyClientRoll,
+  createClientBotMatch,
+  createClientMatchState,
+  pickClientBotToken,
+} from './services/localMatchEngine';
 import type {
   AdminDashboardPayload,
   AuthResponse,
@@ -40,6 +57,7 @@ import type {
   DepositRecord,
   LedgerEntry,
   MatchState,
+  PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
   UserProfile,
@@ -112,6 +130,7 @@ export default function App() {
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
 
   const [activeMatch, setActiveMatch] = useState<MatchState | null>(null);
+  const [rtdbActiveMatchId, setRtdbActiveMatchId] = useState<string | null>(null);
   const [incomingChallenges, setIncomingChallenges] = useState<ChallengeInvite[]>([]);
   const [sentChallengeIds, setSentChallengeIds] = useState<Set<string>>(() => new Set());
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
@@ -288,7 +307,7 @@ export default function App() {
     }
   }, [activeMatch?.id, activeMatch?.phase]);
 
-  // Global Firestore systemSettings/club listener
+  // Global Firebase systemSettings/club listener (re-attaches after sign-in if auth-gated)
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     return subscribeSystemSettings(
@@ -299,9 +318,9 @@ export default function App() {
         setSystemMatchesCount(completedMatchesCount);
       }
     );
-  }, []);
+  }, [firebaseUser?.uid]);
 
-  // Global Firestore live lobbyPresence listener & freshness clock
+  // Global Firebase live lobbyPresence listener & freshness clock
   useEffect(() => {
     if (!isFirebaseConfigured) return;
     const unsub = subscribeLiveLobbyPresence((players) => {
@@ -315,7 +334,7 @@ export default function App() {
       unsub();
       clearInterval(timer);
     };
-  }, []);
+  }, [firebaseUser?.uid]);
 
   // Live online presence heartbeat & tab-close offline cleanup for active Firebase players
   useEffect(() => {
@@ -709,6 +728,74 @@ export default function App() {
     }
   }, [activeMatch]);
 
+  // Serverless RTDB challenges & match listeners (for static deployments without WS server)
+  useEffect(() => {
+    if (databaseBackend !== 'rtdb' || !user?.id || user.authProvider !== 'google') return;
+
+    const unsubChallenges = subscribeIncomingChallengesRealtime(user.id, (invites) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      setIncomingChallenges(invites);
+    });
+
+    const unsubActiveId = subscribeUserActiveMatchId(user.id, (matchId) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      setRtdbActiveMatchId(matchId);
+    });
+
+    return () => {
+      unsubChallenges();
+      unsubActiveId();
+    };
+  }, [user?.id, user?.authProvider]);
+
+  useEffect(() => {
+    if (databaseBackend !== 'rtdb' || !rtdbActiveMatchId) return;
+    return subscribeRealtimeMatchState(rtdbActiveMatchId, (match) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      applyIncomingMatchState(match);
+    });
+  }, [rtdbActiveMatchId, applyIncomingMatchState]);
+
+  // Serverless client-side bot & auto-pass loop (only active when WS server is disconnected)
+  useEffect(() => {
+    if (!activeMatch || activeMatch.phase === 'FINISHED') return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+
+    const currentSeat = activeMatch.players[activeMatch.currentTurn];
+
+    if (activeMatch.phase === 'MOVE' && activeMatch.legalTokenIndices.length === 0) {
+      const timer = setTimeout(() => {
+        const next = applyClientPassTurn(activeMatch);
+        setActiveMatch(next);
+        if (!next.players.yellow.isBot) {
+          void saveRealtimeMatchState(next);
+        }
+      }, 1050);
+      return () => clearTimeout(timer);
+    }
+
+    if (currentSeat.isBot) {
+      if (activeMatch.phase === 'ROLL') {
+        const timer = setTimeout(() => {
+          const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
+          if (next) setActiveMatch(next);
+        }, 550);
+        return () => clearTimeout(timer);
+      }
+
+      if (activeMatch.phase === 'MOVE' && activeMatch.legalTokenIndices.length > 0) {
+        const timer = setTimeout(() => {
+          const tokenIdx = pickClientBotToken(activeMatch, activeMatch.currentTurn);
+          if (tokenIdx >= 0) {
+            const next = applyClientMove(activeMatch, activeMatch.currentTurn, tokenIdx);
+            if (next) setActiveMatch(next);
+          }
+        }, 650);
+        return () => clearTimeout(timer);
+      }
+    }
+  }, [activeMatch]);
+
   const syncMatchState = useCallback(
     async (matchId: string, isRetry = false) => {
       const token = authTokenRef.current;
@@ -1099,95 +1186,159 @@ export default function App() {
   const handleRollDie = useCallback(
     async (matchId: string) => {
       const token = authTokenRef.current;
-      if (!token) {
+      const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+
+      if (token && wsOpen) {
+        try {
+          const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({}),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { match?: MatchState };
+            if (data.match) {
+              applyIncomingMatchState(data.match);
+            }
+            return;
+          }
+        } catch {
+          // Fall back to WebSocket or client engine
+        }
+        if (sendWs('match:roll', { matchId })) return;
+      }
+
+      const currentUser = userRef.current;
+      if (!currentUser) {
         openAuthModal('login');
         return;
       }
-      try {
-        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({}),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { match?: MatchState };
-          if (data.match) {
-            applyIncomingMatchState(data.match);
+      if (activeMatch && activeMatch.id === matchId) {
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        const next = applyClientRoll(activeMatch, myColor);
+        if (next) {
+          setActiveMatch(next);
+          if (!next.players.yellow.isBot) {
+            void saveRealtimeMatchState(next);
           }
-          return;
         }
-      } catch {
-        // Fall back to WebSocket transport seamlessly
       }
-      sendWs('match:roll', { matchId });
     },
-    [applyIncomingMatchState, openAuthModal, sendWs]
+    [activeMatch, applyIncomingMatchState, openAuthModal, sendWs]
   );
 
   const handleMoveToken = useCallback(
     async (matchId: string, tokenIndex: number) => {
       const token = authTokenRef.current;
-      if (!token) {
+      const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+
+      if (token && wsOpen) {
+        try {
+          const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ tokenIndex }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { match?: MatchState };
+            if (data.match) {
+              applyIncomingMatchState(data.match);
+              if (data.match.phase === 'FINISHED') {
+                void fetchBootstrap(token);
+              }
+            }
+            return;
+          }
+        } catch {
+          // Fall back to WebSocket or client engine
+        }
+        if (sendWs('match:move', { matchId, tokenIndex })) return;
+      }
+
+      const currentUser = userRef.current;
+      if (!currentUser) {
         openAuthModal('login');
         return;
       }
-      try {
-        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ tokenIndex }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { match?: MatchState };
-          if (data.match) {
-            applyIncomingMatchState(data.match);
-            if (data.match.phase === 'FINISHED') {
-              void fetchBootstrap(token);
-            }
+      if (activeMatch && activeMatch.id === matchId) {
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        const next = applyClientMove(activeMatch, myColor, tokenIndex);
+        if (next) {
+          setActiveMatch(next);
+          if (!next.players.yellow.isBot) {
+            void saveRealtimeMatchState(next);
           }
-          return;
         }
-      } catch {
-        // Fall back to WebSocket transport seamlessly
       }
-      sendWs('match:move', { matchId, tokenIndex });
     },
-    [applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs]
+    [activeMatch, applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs]
   );
 
   const handleForfeitMatch = useCallback(
     async (matchId: string) => {
       const token = authTokenRef.current;
-      if (!token) return;
-      try {
-        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({}),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { match?: MatchState };
-          if (data.match) {
-            applyIncomingMatchState(data.match);
-            void fetchBootstrap(token);
+      const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+
+      if (token && wsOpen) {
+        try {
+          const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({}),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { match?: MatchState };
+            if (data.match) {
+              applyIncomingMatchState(data.match);
+              void fetchBootstrap(token);
+            }
+            return;
           }
-          return;
+        } catch {
+          // Fall back to WebSocket or client engine
         }
-      } catch {
-        // Fall back to WebSocket transport seamlessly
+        if (sendWs('match:forfeit', { matchId })) return;
       }
-      sendWs('match:forfeit', { matchId });
+
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+      if (activeMatch && activeMatch.id === matchId) {
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        const next = applyClientForfeit(activeMatch, myColor);
+        setActiveMatch(next);
+        if (!next.players.yellow.isBot) {
+          void saveRealtimeMatchState(next);
+        }
+      }
     },
-    [applyIncomingMatchState, fetchBootstrap, sendWs]
+    [activeMatch, applyIncomingMatchState, fetchBootstrap, sendWs]
   );
 
   const handleUpdateProfileName = async (name: string) => {
@@ -1319,18 +1470,93 @@ export default function App() {
                 openAuthModal('login');
                 return;
               }
-              sendWs('challenge:send', { toUserId, stakeETB });
+              if (sendWs('challenge:send', { toUserId, stakeETB })) return;
+
+              if (databaseBackend !== 'rtdb') {
+                showToast('Live match server is disconnected. Try playing Addis Club Bot or reload.', 'error');
+                return;
+              }
+              if (user.balanceETB < stakeETB) {
+                showToast(`Insufficient balance for ${stakeETB} ETB stake.`, 'error');
+                return;
+              }
+              const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
+              const invite: ChallengeInvite = {
+                id: `chal_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                fromUserId: user.id,
+                fromUserName: user.displayName,
+                toUserId,
+                toUserName: targetPlayer?.displayName ?? 'Player',
+                stakeETB,
+                status: 'pending',
+                createdAt: Date.now(),
+              };
+              setSentChallengeIds((prev) => new Set(prev).add(toUserId));
+              void sendChallengeRealtime(invite);
+              const unsubSent = subscribeSentChallengeRealtime(toUserId, invite.id, (statusData) => {
+                if (!statusData) return;
+                if (statusData.status === 'accepted' && statusData.matchId) {
+                  setSentChallengeIds((prev) => {
+                    const next = new Set(prev);
+                    next.delete(toUserId);
+                    return next;
+                  });
+                  setRtdbActiveMatchId(statusData.matchId);
+                  unsubSent();
+                } else if (statusData.status === 'declined') {
+                  setSentChallengeIds((prev) => {
+                    const next = new Set(prev);
+                    next.delete(toUserId);
+                    return next;
+                  });
+                  showToast(`${invite.toUserName} declined your Play Request.`, 'error');
+                  unsubSent();
+                }
+              });
             }}
             onPlayBot={(stakeETB) => {
               if (!user) {
                 openAuthModal('login');
                 return;
               }
-              sendWs('match:start_bot', { stakeETB });
+              if (sendWs('match:start_bot', { stakeETB })) return;
+
+              if (activeMatch && activeMatch.phase !== 'FINISHED') {
+                navigate('arena');
+                return;
+              }
+              if (user.balanceETB < stakeETB) {
+                showToast(`Insufficient balance for ${stakeETB} ETB stake.`, 'error');
+                return;
+              }
+              const botMatch = createClientBotMatch(user, stakeETB, config.commissionRate);
+              applyIncomingMatchState(botMatch);
             }}
             onRespondChallenge={(challengeId, accept) => {
+              const targetInvite = incomingChallenges.find((c) => c.id === challengeId);
               setIncomingChallenges((prev) => prev.filter((c) => c.id !== challengeId));
-              sendWs('challenge:respond', { challengeId, accept });
+              if (sendWs('challenge:respond', { challengeId, accept })) return;
+
+              if (!user || !targetInvite) return;
+              if (!accept) {
+                void updateChallengeStatusRealtime(user.id, challengeId, 'declined');
+                return;
+              }
+              if (user.balanceETB < targetInvite.stakeETB) {
+                showToast(`Insufficient balance for ${targetInvite.stakeETB} ETB stake.`, 'error');
+                void updateChallengeStatusRealtime(user.id, challengeId, 'declined');
+                return;
+              }
+              const match = createClientMatchState({
+                redUser: { id: targetInvite.fromUserId, displayName: targetInvite.fromUserName },
+                yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
+                stakeETB: targetInvite.stakeETB,
+                commissionRate: config.commissionRate,
+              });
+              void saveRealtimeMatchState(match);
+              void updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
+              setRtdbActiveMatchId(match.id);
+              applyIncomingMatchState(match);
             }}
             onOpenWalletDeposit={() => {
               if (!user) {
@@ -1362,6 +1588,10 @@ export default function App() {
               if (activeMatch?.phase === 'FINISHED') {
                 autoOpenedMatchIdRef.current = null;
                 setActiveMatch(null);
+                setRtdbActiveMatchId(null);
+                if (user) {
+                  void clearUserActiveMatch(user.id);
+                }
               }
               navigate('lobby');
             }}

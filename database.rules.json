@@ -1,0 +1,95 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "systemSettings": {
+      "club": {
+        ".read": true,
+        ".write": "auth != null && (auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com' || newData.child('completedMatchesCount').val() == data.child('completedMatchesCount').val() + 1)"
+      }
+    },
+    "users": {
+      ".read": "auth != null && auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com'",
+      "$uid": {
+        ".read": "auth != null && (auth.uid == $uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && (auth.uid == $uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "phoneIndex": {
+      "$phone": {
+        ".read": "auth != null && (!data.exists() || data.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && (!data.exists() && newData.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "lobbyPresence": {
+      ".read": true,
+      ".indexOn": ["isOnline"],
+      "$uid": {
+        ".write": "auth != null && (auth.uid == $uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "txCodes": {
+      "$code": {
+        ".read": "auth != null && (!data.exists() || data.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && (!data.exists() && newData.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "deposits": {
+      ".indexOn": ["userId", "transactionCode"],
+      ".read": "auth != null && (auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com' || (query.orderByChild == 'userId' && query.equalTo == auth.uid) || (query.orderByChild == 'transactionCode'))",
+      "$depId": {
+        ".read": "auth != null && (data.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'Pending Review') || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "withdrawals": {
+      ".indexOn": ["userId"],
+      ".read": "auth != null && (auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com' || (query.orderByChild == 'userId' && query.equalTo == auth.uid))",
+      "$wdId": {
+        ".read": "auth != null && (data.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'Pending') || (data.child('userId').val() == auth.uid && data.child('status').val() == 'Pending' && newData.child('status').val() == 'Expired / Refunded' && now >= data.child('refundDeadlineMs').val()) || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "ledger": {
+      ".indexOn": ["userId"],
+      ".read": "auth != null && (auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com' || (query.orderByChild == 'userId' && query.equalTo == auth.uid))",
+      "$ledId": {
+        ".read": "auth != null && (data.child('userId').val() == auth.uid || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')",
+        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid) || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "smsLogs": {
+      ".indexOn": ["receivedAtMs"],
+      ".read": "auth != null && auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com'",
+      ".write": "auth != null && auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com'"
+    },
+    "recentMatches": {
+      ".indexOn": ["endedAtMs"],
+      ".read": "auth != null && auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com'",
+      "$rmId": {
+        ".write": "auth != null && (!data.exists() || auth.token.email_verified == true && auth.token.email == 'amanuelyohannes929@gmail.com')"
+      }
+    },
+    "challenges": {
+      "$toUid": {
+        ".read": "auth != null && auth.uid == $toUid",
+        "$chalId": {
+          ".read": "auth != null && (auth.uid == $toUid || data.child('fromUserId').val() == auth.uid)",
+          ".write": "auth != null && (auth.uid == $toUid || (!data.exists() && newData.child('fromUserId').val() == auth.uid))"
+        }
+      }
+    },
+    "matches": {
+      "$matchId": {
+        ".read": "auth != null && (data.child('players/red/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid)",
+        ".write": "auth != null && ((!data.exists() && (newData.child('players/red/userId').val() == auth.uid || newData.child('players/yellow/userId').val() == auth.uid)) || data.child('players/red/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid)"
+      }
+    },
+    "userActiveMatches": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null"
+      }
+    }
+  }
+}

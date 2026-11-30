@@ -26,7 +26,7 @@ import {
 import {
   activeFirebaseConfigInfo,
   auth,
-  BOOTSTRAP_ADMIN_EMAIL,
+  databaseBackend,
   db,
   googleProvider,
   handleFirestoreError,
@@ -35,81 +35,48 @@ import {
 } from '../firebase';
 import type {
   AdminDashboardPayload,
+  ChallengeInvite,
   DepositRecord,
   LedgerEntry,
+  MatchState,
   PayoutAccountSettings,
   PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
   UserMatchRecord,
-  UserMatchStats,
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
+import {
+  canUseRedirectAuth,
+  computeMatchStats,
+  DEFAULT_SYSTEM_CONFIG,
+  extractFirebaseAuthCode,
+  formatFirebaseAuthError,
+  isBootstrapAdminEmail,
+  LOBBY_PRESENCE_TTL_MS,
+  makeDocId,
+  mapDocToDeposit,
+  mapDocToLedger,
+  mapDocToSmsLog,
+  mapDocToUserProfile,
+  mapDocToWithdrawal,
+  normalizePhone,
+  normalizeTxCode,
+  type LiveLobbyPlayer,
+} from './dbMappers';
+import * as rtdbService from './rtdbService';
 
-export const LOBBY_PRESENCE_TTL_MS = 90_000;
-
-export interface LiveLobbyPlayer {
-  profile: UserProfile;
-  lastActiveAtMs: number;
-}
-
-export const DEFAULT_SYSTEM_CONFIG: SystemConfig = {
-  stakeTiers: [100, 200, 500, 1000],
-  minDepositETB: 100,
-  maxDepositETB: 50000,
-  commissionRate: 0.1,
-  withdrawalCooldownMs: 2 * 60 * 60 * 1000,
-  withdrawalRefundWindowMs: 24 * 60 * 60 * 1000,
+export {
+  canUseRedirectAuth,
+  DEFAULT_SYSTEM_CONFIG,
+  formatFirebaseAuthError,
+  isBootstrapAdminEmail,
+  LOBBY_PRESENCE_TTL_MS,
+  normalizePhone,
+  normalizeTxCode,
+  type LiveLobbyPlayer,
 };
-
-export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
-  return Boolean(email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase());
-}
-
-export function normalizePhone(raw: string): string | null {
-  const stripped = raw.replace(/[\s\-().]/g, '');
-  if (!stripped) return null;
-
-  let digits = stripped;
-  if (digits.startsWith('+251')) {
-    digits = `0${digits.slice(4)}`;
-  } else if (digits.startsWith('251') && digits.length === 12) {
-    digits = `0${digits.slice(3)}`;
-  } else if (digits.startsWith('+')) {
-    digits = digits.slice(1);
-  }
-
-  if (/^[79]\d{8}$/.test(digits)) {
-    digits = `0${digits}`;
-  }
-
-  if (!/^\d{9,15}$/.test(digits)) {
-    return null;
-  }
-  return digits;
-}
-
-export function normalizeTxCode(raw: string): string {
-  return raw
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, '')
-    .replace(/[^A-Z0-9_-]/g, '');
-}
-
-function makeDocId(prefix: string): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
-      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  return `${prefix}_${rand}`;
-}
-
-function computeMatchStats(totalGames: number, wins: number, losses: number): UserMatchStats {
-  const winPercentage = totalGames > 0 ? Math.round((wins / totalGames) * 1000) / 10 : 0;
-  return { totalGames, wins, losses, winPercentage };
-}
 
 function isFirestorePermissionOrTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -122,202 +89,22 @@ function isFirestorePermissionOrTransportError(err: unknown): boolean {
   );
 }
 
-function mapDocToUserProfile(id: string, data: Record<string, unknown>): UserProfile {
-  const email = typeof data.email === 'string' ? data.email : undefined;
-  const wins = Number(data.wins ?? 0);
-  const losses = Number(data.losses ?? 0);
-  const matchesPlayed = Number(data.matchesPlayed ?? wins + losses);
-  const rawStats = data.matchStats as UserMatchStats | undefined;
-  const matchStats =
-    rawStats && typeof rawStats.totalGames === 'number'
-      ? rawStats
-      : computeMatchStats(matchesPlayed, wins, losses);
-
-  return {
-    id,
-    email,
-    authProvider: 'google',
-    displayName: String(data.displayName ?? 'Player'),
-    handle: String(data.handle ?? '@player'),
-    phoneNumber: typeof data.phoneNumber === 'string' ? data.phoneNumber : undefined,
-    isAdmin: Boolean(data.isAdmin) || isBootstrapAdminEmail(email),
-    balanceETB: Number(data.balanceETB ?? 0),
-    lockedStakeETB: Number(data.lockedStakeETB ?? 0),
-    lockedWithdrawalETB: Number(data.lockedWithdrawalETB ?? 0),
-    lastDepositAt: typeof data.lastDepositAtMs === 'number' ? data.lastDepositAtMs : null,
-    online: Boolean(data.online ?? true),
-    currentTier: Number(data.currentTier ?? 100),
-    status: data.status === 'suspended' ? 'suspended' : 'active',
-    wins,
-    losses,
-    matchesPlayed,
-    matchStats,
-    matchHistory: Array.isArray(data.matchHistory) ? (data.matchHistory as UserMatchRecord[]) : [],
-    payoutSettings: (data.payoutSettings as PayoutAccountSettings | undefined) ?? undefined,
-  };
-}
-
-function mapDocToDeposit(id: string, data: Record<string, unknown>): DepositRecord {
-  const providerRaw = data.screenshotProvider;
-  const screenshotProvider =
-    providerRaw === 'cloudinary' || providerRaw === 'inline' ? providerRaw : undefined;
-
-  return {
-    id,
-    userId: String(data.userId ?? ''),
-    userName: String(data.userName ?? 'Player'),
-    userPhone: typeof data.userPhone === 'string' ? data.userPhone : undefined,
-    requestedAmountETB: Number(data.requestedAmountETB ?? 0),
-    extractedAmountETB:
-      typeof data.extractedAmountETB === 'number' ? data.extractedAmountETB : null,
-    transactionCode: String(data.transactionCode ?? ''),
-    paymentMethod: String(data.paymentMethod ?? 'Telebirr'),
-    paymentDetails: String(data.paymentDetails ?? ''),
-    confidence:
-      data.confidence === 'High' || data.confidence === 'Medium' || data.confidence === 'Low'
-        ? data.confidence
-        : 'High',
-    duplicateDetected: Boolean(data.duplicateDetected),
-    mismatchFlag: Boolean(data.mismatchFlag),
-    screenshotDataUrl: String(data.screenshotDataUrl ?? ''),
-    screenshotProvider,
-    status:
-      data.status === 'Verified' || data.status === 'Rejected' ? data.status : 'Pending Review',
-    createdAt: Number(data.createdAtMs ?? Date.now()),
-    reviewedAt: typeof data.reviewedAtMs === 'number' ? data.reviewedAtMs : null,
-    adminNote: typeof data.adminNote === 'string' ? data.adminNote : undefined,
-  };
-}
-
-function mapDocToWithdrawal(id: string, data: Record<string, unknown>): WithdrawalRequest {
-  const statusRaw = data.status;
-  const status =
-    statusRaw === 'Approved' ||
-    statusRaw === 'Rejected' ||
-    statusRaw === 'Expired / Refunded'
-      ? statusRaw
-      : 'Pending';
-
-  return {
-    id,
-    userId: String(data.userId ?? ''),
-    userName: String(data.userName ?? 'Player'),
-    amountETB: Number(data.amountETB ?? 0),
-    payoutMethod: String(data.payoutMethod ?? 'Telebirr'),
-    payoutAccount: String(data.payoutAccount ?? ''),
-    accountHolder: String(data.accountHolder ?? ''),
-    status,
-    createdAt: Number(data.createdAtMs ?? Date.now()),
-    refundDeadline: Number(
-      data.refundDeadlineMs ?? Number(data.createdAtMs ?? Date.now()) + 24 * 60 * 60 * 1000
-    ),
-    processedAt: typeof data.processedAtMs === 'number' ? data.processedAtMs : null,
-    adminNote: typeof data.adminNote === 'string' ? data.adminNote : undefined,
-  };
-}
-
-function mapDocToLedger(id: string, data: Record<string, unknown>): LedgerEntry {
-  const typeRaw = data.type;
-  const type =
-    typeRaw === 'deposit' ||
-    typeRaw === 'withdrawal' ||
-    typeRaw === 'stake_lock' ||
-    typeRaw === 'match_win' ||
-    typeRaw === 'refund'
-      ? typeRaw
-      : 'deposit';
-
-  return {
-    id,
-    userId: String(data.userId ?? ''),
-    type,
-    amountETB: Number(data.amountETB ?? 0),
-    description: String(data.description ?? ''),
-    status: String(data.status ?? ''),
-    createdAt: Number(data.createdAtMs ?? Date.now()),
-  };
-}
-
-function mapDocToSmsLog(id: string, data: Record<string, unknown>): SmsLogRecord {
-  return {
-    id,
-    channel: String(data.channel ?? 'Telebirr'),
-    referenceId: String(data.referenceId ?? ''),
-    amount: Number(data.amount ?? 0),
-    rawText: String(data.rawText ?? ''),
-    matched: Boolean(data.matched),
-    matchedDepositId: typeof data.matchedDepositId === 'string' ? data.matchedDepositId : null,
-    receivedAt: Number(data.receivedAtMs ?? Date.now()),
-  };
-}
-
-export function canUseRedirectAuth(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.self === window.top;
-  } catch {
-    return false;
-  }
-}
-
-function extractFirebaseAuthCode(err: unknown): string {
-  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
-    return (err as { code: string }).code;
-  }
-  if (err instanceof Error) {
-    const match = err.message.match(/auth\/[a-z0-9-]+/i);
-    if (match) return match[0].toLowerCase();
-  }
-  return '';
-}
-
-export function formatFirebaseAuthError(err: unknown): string {
-  const code = extractFirebaseAuthCode(err);
-  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-  const project = activeFirebaseConfigInfo.projectId || 'unknown-project';
-
-  switch (code) {
-    case 'auth/unauthorized-domain':
-      return `Domain "${host}" is not authorized for Google Sign-In in Firebase project "${project}". Add "${host}" under Firebase Console -> Authentication -> Settings -> Authorized domains.`;
-    case 'auth/operation-not-allowed':
-      return `Google Sign-In is disabled in Firebase Console for project "${project}". Enable Google under Authentication -> Sign-in method.`;
-    case 'auth/popup-blocked':
-      return 'Your browser blocked the Google Sign-In popup. Allow popups for this site or use Redirect Sign-In below.';
-    case 'auth/popup-closed-by-user':
-      return 'The Google Sign-In window closed before completing sign-in. Please try again or use Redirect Sign-In below.';
-    case 'auth/cancelled-popup-request':
-      return 'A previous sign-in popup was cancelled. Click "Continue with Google" again.';
-    case 'auth/invalid-api-key':
-    case 'auth/api-key-not-valid.-please-pass-a-valid-api-key.':
-      return `Invalid Firebase API key for project "${project}". Verify your VITE_FIREBASE_API_KEY configuration.`;
-    case 'auth/configuration-not-found':
-      return `Firebase Authentication is not configured for project "${project}". Enable Authentication & Google Sign-In in Firebase Console.`;
-    case 'auth/network-request-failed':
-      return 'Network error contacting Google / Firebase Authentication. Check your connection or disable strict popup/tracker blockers.';
-    case 'auth/account-exists-with-different-credential':
-      return 'An account already exists with this email using a different sign-in provider.';
-    case 'auth/user-disabled':
-      return 'This Google account has been disabled in Firebase Authentication.';
-    case 'auth/operation-not-supported-in-this-environment':
-    case 'auth/web-storage-unsupported':
-      return 'Browser storage or popup isolation blocked Google Sign-In here. Please open in a standard browser tab or use Redirect Sign-In.';
-    default: {
-      const rawMsg = err instanceof Error ? err.message : String(err ?? 'Google sign-in failed.');
-      return code && !rawMsg.includes(code) ? `${rawMsg} (${code})` : rawMsg;
-    }
-  }
-}
-
 export function formatFirestoreUserError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err ?? 'Failed to access Firestore.');
+  const raw = err instanceof Error ? err.message : String(err ?? 'Failed to access database.');
   try {
     const parsed = JSON.parse(raw) as { error?: string; path?: string };
     if (parsed && typeof parsed.error === 'string') {
       const lower = parsed.error.toLowerCase();
       if (lower.includes('permission') || lower.includes('insufficient')) {
+        if (databaseBackend === 'rtdb') {
+          return `Realtime Database permission denied (${parsed.path ?? 'database'}) at "${activeFirebaseConfigInfo.databaseURL}". Update your Realtime Database Rules in Firebase Console -> Realtime Database -> Rules.`;
+        }
         return `Firestore permission denied (${parsed.path ?? 'database'}) on project "${activeFirebaseConfigInfo.projectId}" / DB "${activeFirebaseConfigInfo.firestoreDatabaseId}". Make sure Firestore Security Rules are deployed and your Google email is verified.`;
       }
       if (lower.includes('offline') || lower.includes('not found')) {
+        if (databaseBackend === 'rtdb') {
+          return `Unable to reach Realtime Database "${activeFirebaseConfigInfo.databaseURL}" in project "${activeFirebaseConfigInfo.projectId}". Check your network connection.`;
+        }
         return `Unable to reach Firestore database "${activeFirebaseConfigInfo.firestoreDatabaseId}" in project "${activeFirebaseConfigInfo.projectId}". Check your VITE_FIREBASE_DATABASE_ID and network connection.`;
       }
       return parsed.error;
@@ -399,6 +186,7 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 export async function fetchUserProfileByUid(uid: string): Promise<UserProfile | null> {
+  if (databaseBackend === 'rtdb') return rtdbService.fetchUserProfileByUidRtdb(uid);
   if (!db) return null;
   const path = `users/${uid}`;
   try {
@@ -411,6 +199,7 @@ export async function fetchUserProfileByUid(uid: string): Promise<UserProfile | 
 }
 
 export async function ensureDefaultSystemSettingsIfAdmin(isAdmin: boolean): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.ensureDefaultSystemSettingsIfAdminRtdb(isAdmin);
   if (!db || !isAdmin) return;
   const path = 'systemSettings/club';
   try {
@@ -440,6 +229,7 @@ export async function completeGoogleProfileOnboarding(input: {
   fullName: string;
   phoneNumber: string;
 }): Promise<UserProfile> {
+  if (databaseBackend === 'rtdb') return rtdbService.completeGoogleProfileOnboardingRtdb(input);
   if (!db) {
     throw new Error('Firestore is not initialized.');
   }
@@ -562,6 +352,7 @@ export function subscribeSystemSettings(
     completedMatchesCount: number;
   }) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeSystemSettingsRtdb(onUpdate);
   if (!db) return () => {};
   const path = 'systemSettings/club';
   return onSnapshot(
@@ -602,6 +393,7 @@ export function subscribeUserProfile(
   onUpdate: (user: UserProfile | null) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeUserProfileRtdb(uid, onUpdate, onError);
   if (!db) return () => {};
   const path = `users/${uid}`;
   return onSnapshot(
@@ -624,6 +416,7 @@ export function subscribeUserDeposits(
   uid: string,
   onUpdate: (deposits: DepositRecord[]) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeUserDepositsRtdb(uid, onUpdate);
   if (!db) return () => {};
   const path = 'deposits';
   const q = query(collection(db, path), where('userId', '==', uid));
@@ -643,6 +436,7 @@ export function subscribeUserWithdrawals(
   uid: string,
   onUpdate: (withdrawals: WithdrawalRequest[]) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeUserWithdrawalsRtdb(uid, onUpdate);
   if (!db) return () => {};
   const path = 'withdrawals';
   const q = query(collection(db, path), where('userId', '==', uid));
@@ -662,6 +456,7 @@ export function subscribeUserLedger(
   uid: string,
   onUpdate: (ledger: LedgerEntry[]) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeUserLedgerRtdb(uid, onUpdate);
   if (!db) return () => {};
   const path = 'ledger';
   const q = query(collection(db, path), where('userId', '==', uid));
@@ -681,6 +476,7 @@ export function subscribeUserLedger(
 export function subscribeLiveLobbyPresence(
   onUpdate: (players: LiveLobbyPlayer[]) => void
 ): Unsubscribe {
+  if (databaseBackend === 'rtdb') return rtdbService.subscribeLiveLobbyPresenceRtdb(onUpdate);
   if (!db) return () => {};
   const path = 'lobbyPresence';
   const q = query(collection(db, path), where('isOnline', '==', true));
@@ -727,6 +523,7 @@ export function subscribeLiveLobbyPresence(
 }
 
 export async function upsertLobbyPresenceByUid(uid: string, isOnline: boolean): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.upsertLobbyPresenceByUidRtdb(uid, isOnline);
   if (!db || !uid) return;
   try {
     await runTransaction(db, async (tx) => {
@@ -767,6 +564,7 @@ export async function updateUserProfileNameInFirestore(
   uid: string,
   cleanName: string
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.updateUserProfileNameRtdb(uid, cleanName);
   if (!db) return;
   const path = `users/${uid}`;
   const handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28) || 'player'}`;
@@ -801,6 +599,7 @@ export async function updateUserPayoutSettingsInFirestore(
   uid: string,
   payoutSettings: PayoutAccountSettings
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.updateUserPayoutSettingsRtdb(uid, payoutSettings);
   if (!db) return;
   const path = `users/${uid}`;
   const cleanSettings: PayoutAccountSettings = {
@@ -819,6 +618,7 @@ export async function updateUserPayoutSettingsInFirestore(
 }
 
 export async function updateUserTierInFirestore(uid: string, currentTier: number): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.updateUserTierRtdb(uid, currentTier);
   if (!db) return;
   const path = `users/${uid}`;
   try {
@@ -849,6 +649,7 @@ export async function updateUserTierInFirestore(uid: string, currentTier: number
 }
 
 export async function checkTxReferenceDuplicateInFirestore(rawCode: string): Promise<boolean> {
+  if (databaseBackend === 'rtdb') return rtdbService.checkTxReferenceDuplicateRtdb(rawCode);
   if (!db) return false;
   const code = normalizeTxCode(rawCode);
   if (!code || code.length < 5 || code === 'UNREADABLE') return false;
@@ -877,6 +678,7 @@ export async function submitDepositInFirestore(input: {
   screenshotDataUrl: string;
   screenshotProvider?: 'cloudinary' | 'inline';
 }): Promise<DepositRecord> {
+  if (databaseBackend === 'rtdb') return rtdbService.submitDepositRtdb(input);
   if (!db) {
     throw new Error('Firestore is not initialized.');
   }
@@ -987,6 +789,7 @@ export async function createWithdrawalInFirestore(input: {
   accountHolder: string;
   config: SystemConfig;
 }): Promise<{ withdrawal: WithdrawalRequest; nextBalanceETB: number; nextLockedWithdrawalETB: number }> {
+  if (databaseBackend === 'rtdb') return rtdbService.createWithdrawalRtdb(input);
   if (!db) {
     throw new Error('Firestore is not initialized.');
   }
@@ -1107,6 +910,9 @@ export async function reconcileExpiredWithdrawalsInFirestore(
   userId: string,
   withdrawals: WithdrawalRequest[]
 ): Promise<string[]> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.reconcileExpiredWithdrawalsRtdb(userId, withdrawals);
+  }
   if (!db) return [];
   const nowMs = Date.now();
   const expired = withdrawals.filter(
@@ -1200,6 +1006,9 @@ export async function syncMatchStakeLockInFirestore(
   stakeETB: number,
   opponentName: string
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.syncMatchStakeLockRtdb(uid, stakeETB, opponentName);
+  }
   if (!db) return;
   const ledId = makeDocId('led');
   const nowMs = Date.now();
@@ -1259,6 +1068,7 @@ export async function syncMatchSettlementInFirestore(input: {
   winnerName: string;
   winnerColor: PlayerSeatColor;
 }): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.syncMatchSettlementRtdb(input);
   if (!db) return;
   const nowMs = Date.now();
   const ledId = makeDocId('led');
@@ -1380,6 +1190,9 @@ export function subscribeAdminDashboardCollections(callbacks: {
   onSmsLogs: (logs: SmsLogRecord[]) => void;
   onRecentMatches: (matches: AdminDashboardPayload['recentMatches']) => void;
 }): () => void {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.subscribeAdminDashboardCollectionsRtdb(callbacks);
+  }
   if (!db) return () => {};
 
   const unsubs: Unsubscribe[] = [
@@ -1454,6 +1267,9 @@ export async function adminReviewDepositInFirestore(
   action: 'approve' | 'reject',
   note?: string
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.adminReviewDepositRtdb(depositId, action, note);
+  }
   if (!db) throw new Error('Firestore is not initialized.');
   const nowMs = Date.now();
   const ledId = makeDocId('led');
@@ -1544,6 +1360,9 @@ export async function adminReviewWithdrawalInFirestore(
   action: 'approve' | 'reject',
   note?: string
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.adminReviewWithdrawalRtdb(withdrawalId, action, note);
+  }
   if (!db) throw new Error('Firestore is not initialized.');
   const nowMs = Date.now();
   const ledId = makeDocId('led');
@@ -1645,6 +1464,7 @@ export async function adminUpdateSystemConfigInFirestore(updates: {
   maxDepositETB: number;
   commissionRate: number;
 }): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.adminUpdateSystemConfigRtdb(updates);
   if (!db) return;
   const path = 'systemSettings/club';
   try {
@@ -1681,6 +1501,7 @@ export async function adminUpdateUserInFirestore(
   userId: string,
   payload: { balanceDelta?: number; status?: 'active' | 'suspended'; clearCooldown?: boolean }
 ): Promise<void> {
+  if (databaseBackend === 'rtdb') return rtdbService.adminUpdateUserRtdb(userId, payload);
   if (!db) return;
   const nowMs = Date.now();
   const ledId = makeDocId('led');
@@ -1757,6 +1578,7 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
   rawText: string;
   receivedAt?: number;
 }): Promise<{ smsLog: SmsLogRecord; matchedDepositId: string | null }> {
+  if (databaseBackend === 'rtdb') return rtdbService.ingestAndMatchSmsLogRtdb(input);
   if (!db) throw new Error('Firestore is not initialized.');
   const smsId = input.id && /^[a-zA-Z0-9_-]+$/.test(input.id) ? input.id : makeDocId('sms');
   const normRef = normalizeTxCode(input.referenceId);
@@ -1833,5 +1655,77 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
       handleFirestoreError(err, OperationType.WRITE, `smsLogs/${smsId}`);
     }
     throw err;
+  }
+}
+
+// --- Serverless Realtime Match & Challenge Fallback Helpers (for RTDB deployments without WS server) ---
+
+export async function sendChallengeRealtime(invite: ChallengeInvite): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    await rtdbService.sendChallengeRtdb(invite);
+  }
+}
+
+export function subscribeIncomingChallengesRealtime(
+  userId: string,
+  onUpdate: (invites: ChallengeInvite[]) => void
+): Unsubscribe {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.subscribeIncomingChallengesRtdb(userId, onUpdate);
+  }
+  return () => {};
+}
+
+export async function updateChallengeStatusRealtime(
+  toUserId: string,
+  challengeId: string,
+  status: 'accepted' | 'declined',
+  matchId?: string
+): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    await rtdbService.updateChallengeStatusRtdb(toUserId, challengeId, status, matchId);
+  }
+}
+
+export function subscribeSentChallengeRealtime(
+  toUserId: string,
+  challengeId: string,
+  onUpdate: (data: { status?: string; matchId?: string } | null) => void
+): Unsubscribe {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.subscribeSentChallengeRtdb(toUserId, challengeId, onUpdate);
+  }
+  return () => {};
+}
+
+export async function saveRealtimeMatchState(match: MatchState): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    await rtdbService.saveRealtimeMatchStateRtdb(match);
+  }
+}
+
+export function subscribeRealtimeMatchState(
+  matchId: string,
+  onUpdate: (match: MatchState) => void
+): Unsubscribe {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.subscribeRealtimeMatchRtdb(matchId, onUpdate);
+  }
+  return () => {};
+}
+
+export function subscribeUserActiveMatchId(
+  userId: string,
+  onUpdate: (matchId: string | null) => void
+): Unsubscribe {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.subscribeUserActiveMatchIdRtdb(userId, onUpdate);
+  }
+  return () => {};
+}
+
+export async function clearUserActiveMatch(userId: string): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    await rtdbService.clearUserActiveMatchRtdb(userId);
   }
 }

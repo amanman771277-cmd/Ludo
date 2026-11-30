@@ -1,9 +1,12 @@
 import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import { getDatabase, type Database } from 'firebase/database';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import appletConfig from '../firebase-applet-config.json';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'amanuelyohannes929@gmail.com';
+
+export type FirebaseDatabaseBackend = 'firestore' | 'rtdb' | 'none';
 
 interface ResolvedFirebaseConfig {
   apiKey: string;
@@ -13,10 +16,18 @@ interface ResolvedFirebaseConfig {
   messagingSenderId: string;
   appId: string;
   firestoreDatabaseId?: string;
+  databaseURL?: string;
 }
 
 function cleanEnv(val: string | undefined): string {
   return (val ?? '').trim().replace(/^["']|["']$/g, '');
+}
+
+function extractRtdbUrl(raw: string | undefined): string {
+  const trimmed = cleanEnv(raw);
+  if (!trimmed) return '';
+  const match = trimmed.match(/https:\/\/[a-z0-9.-]+(?:\.firebaseio\.com|\.firebasedatabase\.app)/i);
+  return match ? match[0] : '';
 }
 
 const hasProvisionedAppletConfig = Boolean(
@@ -43,6 +54,13 @@ const isAiStudioRuntimeHost =
     window.location.hostname === 'localhost' ||
     window.location.hostname === '127.0.0.1');
 
+const envRtdbUrl =
+  extractRtdbUrl(import.meta.env.VITE_FIREBASE_DATABASE_URL) ||
+  extractRtdbUrl(import.meta.env.VITE_FIREBASE_DATABASE_ID);
+
+const forceRtdbFlag =
+  cleanEnv(import.meta.env.VITE_FIREBASE_USE_RTDB).toLowerCase() === 'true';
+
 const envConfig = {
   apiKey: cleanEnv(import.meta.env.VITE_FIREBASE_API_KEY),
   authDomain: cleanEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
@@ -51,6 +69,7 @@ const envConfig = {
   messagingSenderId: cleanEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
   appId: cleanEnv(import.meta.env.VITE_FIREBASE_APP_ID),
   firestoreDatabaseId: sanitizeFirestoreDatabaseId(import.meta.env.VITE_FIREBASE_DATABASE_ID),
+  databaseURL: envRtdbUrl,
 };
 
 const hasCompleteEnvConfig = Boolean(
@@ -62,6 +81,13 @@ const hasCompleteEnvConfig = Boolean(
 
 const useEnvConfig = hasCompleteEnvConfig && !(isAiStudioRuntimeHost && hasProvisionedAppletConfig);
 
+const shouldEnvUseRtdb = Boolean(
+  useEnvConfig &&
+    (envConfig.databaseURL ||
+      forceRtdbFlag ||
+      envConfig.projectId === 'social-media-54318')
+);
+
 const resolvedConfig: ResolvedFirebaseConfig = useEnvConfig
   ? {
       apiKey: envConfig.apiKey,
@@ -70,11 +96,15 @@ const resolvedConfig: ResolvedFirebaseConfig = useEnvConfig
       storageBucket: envConfig.storageBucket || `${envConfig.projectId}.firebasestorage.app`,
       messagingSenderId: envConfig.messagingSenderId,
       appId: envConfig.appId,
-      firestoreDatabaseId:
-        envConfig.firestoreDatabaseId ||
-        (envConfig.projectId === appletConfig.projectId
-          ? sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId)
-          : ''),
+      firestoreDatabaseId: shouldEnvUseRtdb
+        ? ''
+        : envConfig.firestoreDatabaseId ||
+          (envConfig.projectId === appletConfig.projectId
+            ? sanitizeFirestoreDatabaseId(appletConfig.firestoreDatabaseId)
+            : ''),
+      databaseURL: shouldEnvUseRtdb
+        ? envConfig.databaseURL || `https://${envConfig.projectId}-default-rtdb.firebaseio.com`
+        : undefined,
     }
   : hasProvisionedAppletConfig
     ? {
@@ -94,6 +124,7 @@ const resolvedConfig: ResolvedFirebaseConfig = useEnvConfig
         messagingSenderId: envConfig.messagingSenderId,
         appId: envConfig.appId,
         firestoreDatabaseId: envConfig.firestoreDatabaseId,
+        databaseURL: envConfig.databaseURL || undefined,
       };
 
 export const isFirebaseConfigured = Boolean(
@@ -103,15 +134,24 @@ export const isFirebaseConfigured = Boolean(
     resolvedConfig.projectId !== 'remixed-project-id'
 );
 
+export const databaseBackend: FirebaseDatabaseBackend = !isFirebaseConfigured
+  ? 'none'
+  : resolvedConfig.databaseURL
+    ? 'rtdb'
+    : 'firestore';
+
 export const activeFirebaseConfigInfo = {
   projectId: resolvedConfig.projectId,
   authDomain: resolvedConfig.authDomain,
   firestoreDatabaseId: resolvedConfig.firestoreDatabaseId || '(default)',
+  databaseURL: resolvedConfig.databaseURL || '',
+  databaseBackend,
 };
 
 let app: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
+let rtdbInstance: Database | null = null;
 let googleProviderInstance: GoogleAuthProvider | null = null;
 
 if (isFirebaseConfigured) {
@@ -120,16 +160,21 @@ if (isFirebaseConfigured) {
   googleProviderInstance = new GoogleAuthProvider();
   googleProviderInstance.setCustomParameters({ prompt: 'select_account' });
 
-  const databaseId = resolvedConfig.firestoreDatabaseId?.trim();
-  dbInstance =
-    databaseId && databaseId !== '(default)'
-      ? getFirestore(app, databaseId)
-      : getFirestore(app);
+  if (databaseBackend === 'rtdb') {
+    rtdbInstance = getDatabase(app, resolvedConfig.databaseURL);
+  } else {
+    const databaseId = resolvedConfig.firestoreDatabaseId?.trim();
+    dbInstance =
+      databaseId && databaseId !== '(default)'
+        ? getFirestore(app, databaseId)
+        : getFirestore(app);
+  }
 }
 
 export const firebaseApp = app;
 export const auth = authInstance;
 export const db = dbInstance;
+export const rtdb = rtdbInstance;
 export const googleProvider = googleProviderInstance;
 
 export enum OperationType {
@@ -180,13 +225,19 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error('Database Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
 export async function testConnection(): Promise<boolean> {
-  if (!db) {
+  if (!isFirebaseConfigured) {
     console.warn('Firebase configuration not found; running in local fallback mode.');
+    return false;
+  }
+  if (databaseBackend === 'rtdb') {
+    return Boolean(rtdb);
+  }
+  if (!db) {
     return false;
   }
   try {
