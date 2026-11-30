@@ -33,13 +33,19 @@ service cloud.firestore {
 
     function isBootstrapAdmin() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
-        && request.auth.token.email == 'amanuelyohannes929@gmail.com';
+        && (
+          (request.auth.token.email_verified == true
+            && request.auth.token.email in ['amanman771277@gmail.com', 'amanuelyohannes929@gmail.com'])
+          || ('phone_number' in request.auth.token && request.auth.token.phone_number in ['+251977127799', '0977127799'])
+        );
     }
 
     function isAdmin() {
       return isBootstrapAdmin()
-        || (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+        || (isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+        || (isEmailVerified()
+          && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.phoneNumber == '0977127799');
     }
 
     // 3. Entity Validation Blueprints (Create + Update safe: no existing() or diff() inside)

@@ -54,6 +54,8 @@ import {
   extractFirebaseAuthCode,
   formatFirebaseAuthError,
   isBootstrapAdminEmail,
+  isDesignatedAdminAccount,
+  isDesignatedAdminPhone,
   LOBBY_PRESENCE_TTL_MS,
   makeDocId,
   mapDocToDeposit,
@@ -75,6 +77,8 @@ export {
   DEFAULT_SYSTEM_CONFIG,
   formatFirebaseAuthError,
   isBootstrapAdminEmail,
+  isDesignatedAdminAccount,
+  isDesignatedAdminPhone,
   LOBBY_PRESENCE_TTL_MS,
   normalizeMatchState,
   normalizePhone,
@@ -539,9 +543,15 @@ export async function upsertLobbyPresenceByUid(uid: string, isOnline: boolean): 
       const [userSnap, presenceSnap] = await Promise.all([tx.get(userRef), tx.get(presenceRef)]);
       if (!userSnap.exists()) return;
       const u = userSnap.data() as Record<string, unknown>;
-      const userIsAdmin = Boolean(u.isAdmin);
+      const docIsAdmin = Boolean(u.isAdmin);
+      const effectiveAdmin =
+        docIsAdmin ||
+        isDesignatedAdminAccount({
+          email: typeof u.email === 'string' ? u.email : undefined,
+          phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
+        });
       const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
-      const nextOnline = Boolean(isOnline && !userIsAdmin && userStatus === 'active');
+      const nextOnline = Boolean(isOnline && !effectiveAdmin && userStatus === 'active');
       if (!presenceSnap.exists() && !nextOnline) return;
 
       tx.set(presenceRef, {
@@ -552,7 +562,7 @@ export async function upsertLobbyPresenceByUid(uid: string, isOnline: boolean): 
         balanceETB: Number(u.balanceETB ?? 0),
         wins: Number(u.wins ?? 0),
         isOnline: nextOnline,
-        isAdmin: userIsAdmin,
+        isAdmin: docIsAdmin,
         status: userStatus,
         lastActiveAtMs: Date.now(),
         updatedAt: serverTimestamp(),
@@ -1096,6 +1106,8 @@ export async function syncMatchSettlementInFirestore(input: {
       const d = userSnap.data() as Record<string, unknown>;
       const curBal = Number(d.balanceETB ?? 0);
       const curStake = Number(d.lockedStakeETB ?? 0);
+      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
+      if (existingHistory.some((m) => m.id === input.matchId)) return;
       if (curStake <= 0) return;
 
       const nextStake = Math.max(0, Math.round((curStake - input.stakeETB) * 100) / 100);
@@ -1105,7 +1117,6 @@ export async function syncMatchSettlementInFirestore(input: {
       const nextWins = Number(d.wins ?? 0) + (input.won ? 1 : 0);
       const nextLosses = Number(d.losses ?? 0) + (input.won ? 0 : 1);
       const nextPlayed = Number(d.matchesPlayed ?? 0) + 1;
-      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
       const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
       const nextHistory: UserMatchRecord[] = [
         {
@@ -1200,6 +1211,10 @@ export function subscribeAdminDashboardCollections(callbacks: {
   }
   if (!db) return () => {};
 
+  const logNonFatalAdminErr = (path: string, err: unknown) => {
+    console.warn(`Admin listener notice (${path}):`, err instanceof Error ? err.message : String(err));
+  };
+
   const unsubs: Unsubscribe[] = [
     onSnapshot(
       collection(db, 'deposits'),
@@ -1209,7 +1224,7 @@ export function subscribeAdminDashboardCollections(callbacks: {
           .sort((a, b) => b.createdAt - a.createdAt);
         callbacks.onDeposits(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'deposits')
+      (err) => logNonFatalAdminErr('deposits', err)
     ),
     onSnapshot(
       collection(db, 'withdrawals'),
@@ -1219,7 +1234,7 @@ export function subscribeAdminDashboardCollections(callbacks: {
           .sort((a, b) => b.createdAt - a.createdAt);
         callbacks.onWithdrawals(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'withdrawals')
+      (err) => logNonFatalAdminErr('withdrawals', err)
     ),
     onSnapshot(
       collection(db, 'users'),
@@ -1229,7 +1244,7 @@ export function subscribeAdminDashboardCollections(callbacks: {
         );
         callbacks.onUsers(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+      (err) => logNonFatalAdminErr('users', err)
     ),
     onSnapshot(
       query(collection(db, 'smsLogs'), orderBy('receivedAtMs', 'desc'), limit(50)),
@@ -1239,7 +1254,7 @@ export function subscribeAdminDashboardCollections(callbacks: {
         );
         callbacks.onSmsLogs(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'smsLogs')
+      (err) => logNonFatalAdminErr('smsLogs', err)
     ),
     onSnapshot(
       query(collection(db, 'recentMatches'), orderBy('endedAtMs', 'desc'), limit(20)),
@@ -1258,7 +1273,7 @@ export function subscribeAdminDashboardCollections(callbacks: {
         });
         callbacks.onRecentMatches(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'recentMatches')
+      (err) => logNonFatalAdminErr('recentMatches', err)
     ),
   ];
 
@@ -1733,4 +1748,40 @@ export async function clearUserActiveMatch(userId: string): Promise<void> {
   if (databaseBackend === 'rtdb') {
     await rtdbService.clearUserActiveMatchRtdb(userId);
   }
+}
+
+export function getRealtimeServerNow(): number {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.getRtdbServerNow();
+  }
+  return Date.now();
+}
+
+export function bindRealtimeMatchSeatPresence(
+  matchId: string,
+  myColor: PlayerSeatColor
+): () => void {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.bindRtdbMatchSeatPresenceRtdb(matchId, myColor);
+  }
+  return () => {};
+}
+
+export async function markRealtimeMatchSeatOffline(
+  matchId: string,
+  myColor: PlayerSeatColor
+): Promise<void> {
+  if (databaseBackend === 'rtdb') {
+    await rtdbService.markRtdbMatchSeatOfflineRtdb(matchId, myColor);
+  }
+}
+
+export async function claimRealtimeDisconnectTimeoutWin(
+  matchId: string,
+  winnerColor: PlayerSeatColor
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.claimDisconnectTimeoutWinRtdb(matchId, winnerColor);
+  }
+  return null;
 }

@@ -57,11 +57,23 @@ export class ClubStore {
 
   // Admin auth state
   readonly adminPhone: string;
+  readonly adminEmails = new Set([
+    'amanman771277@gmail.com',
+    'amanuelyohannes929@gmail.com',
+  ]);
   private adminTokens = new Set<string>();
 
   constructor() {
     this.adminPhone = this.normalizePhone(process.env.ADMIN_PHONE || '0977127799') ?? '0977127799';
     this.seedInitialState();
+  }
+
+  isDesignatedAdminAccount(account?: { email?: string; phoneNumber?: string } | null): boolean {
+    if (!account) return false;
+    const email = account.email?.trim().toLowerCase();
+    if (email && this.adminEmails.has(email)) return true;
+    const phone = account.phoneNumber ? this.normalizePhone(account.phoneNumber) : null;
+    return Boolean(phone && phone === this.adminPhone);
   }
 
   normalizePhone(raw: string): string | null {
@@ -494,29 +506,39 @@ export class ClubStore {
   }): { user: UserProfile; authToken: string; adminToken?: string } {
     const incoming = input.user;
     const existing = this.users.get(incoming.id);
+    const isDesignatedAdmin = Boolean(
+      input.isAdminSession || incoming.isAdmin || this.isDesignatedAdminAccount(incoming)
+    );
+    const mergedHistory =
+      Array.isArray(incoming.matchHistory) && incoming.matchHistory.length > 0
+        ? incoming.matchHistory
+        : existing?.matchHistory ?? [];
 
     const synced: UserProfile = existing
       ? {
           ...existing,
           ...incoming,
+          isAdmin: isDesignatedAdmin || Boolean(existing.isAdmin),
+          matchHistory: mergedHistory,
           online: true,
         }
       : {
           ...incoming,
+          isAdmin: isDesignatedAdmin,
+          matchHistory: mergedHistory,
           online: true,
         };
 
     this.users.set(synced.id, synced);
     if (synced.phoneNumber) {
       const normalized = this.normalizePhone(synced.phoneNumber);
-      if (normalized) {
+      if (normalized && this.phoneToUserId.get(normalized) !== 'usr_admin') {
         this.phoneToUserId.set(normalized, synced.id);
       }
     }
 
     const authToken = this.issueSessionToken(synced.id);
-    const adminToken =
-      input.isAdminSession || synced.isAdmin ? this.issueAdminToken() : undefined;
+    const adminToken = isDesignatedAdmin ? this.issueAdminToken() : undefined;
 
     return { user: synced, authToken, adminToken };
   }

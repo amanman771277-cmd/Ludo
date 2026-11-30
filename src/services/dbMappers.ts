@@ -15,7 +15,12 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
-import { activeFirebaseConfigInfo, BOOTSTRAP_ADMIN_EMAIL } from '../firebase';
+import {
+  activeFirebaseConfigInfo,
+  BOOTSTRAP_ADMIN_EMAIL,
+  BOOTSTRAP_ADMIN_EMAILS,
+  DESIGNATED_ADMIN_PHONE,
+} from '../firebase';
 
 export const LOBBY_PRESENCE_TTL_MS = 90_000;
 
@@ -78,6 +83,28 @@ function normalizeMatchSeat(val: unknown, color: PlayerSeatColor): MatchPlayerSe
     connected: typeof rec.connected === 'boolean' ? rec.connected : true,
     disconnectedAt: typeof rec.disconnectedAt === 'number' ? rec.disconnectedAt : null,
     isBot: Boolean(rec.isBot),
+  };
+}
+
+export function normalizeUserMatchRecord(raw: unknown, fallbackIndex = 0): UserMatchRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const endedAtRaw = Number(d.endedAt ?? d.endedAtMs ?? Date.now());
+  const endedAt = Number.isFinite(endedAtRaw) && endedAtRaw > 0 ? endedAtRaw : Date.now();
+  const rawId = typeof d.id === 'string' && d.id.trim().length > 0 ? d.id.trim() : '';
+  const id = rawId || `match_${endedAt}_${fallbackIndex}`;
+  const stakeRaw = Number(d.stakeETB ?? 0);
+  const payoutRaw = Number(d.payoutETB ?? 0);
+  return {
+    id,
+    stakeETB: Number.isFinite(stakeRaw) ? stakeRaw : 0,
+    opponentName:
+      typeof d.opponentName === 'string' && d.opponentName.trim().length > 0
+        ? d.opponentName
+        : 'Opponent',
+    result: d.result === 'win' ? 'win' : 'loss',
+    payoutETB: Number.isFinite(payoutRaw) ? payoutRaw : 0,
+    endedAt,
   };
 }
 
@@ -180,7 +207,26 @@ export function normalizeChallengeInvite(
 }
 
 export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
-  return Boolean(email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase());
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() ||
+    BOOTSTRAP_ADMIN_EMAILS.some((adminEmail) => adminEmail.toLowerCase() === normalized)
+  );
+}
+
+export function isDesignatedAdminPhone(phoneNumber: string | null | undefined): boolean {
+  if (!phoneNumber) return false;
+  const normalized = normalizePhone(phoneNumber);
+  return normalized === DESIGNATED_ADMIN_PHONE;
+}
+
+export function isDesignatedAdminAccount(
+  account?: { email?: string | null; phoneNumber?: string | null } | null
+): boolean {
+  if (!account) return false;
+  return isBootstrapAdminEmail(account.email) || isDesignatedAdminPhone(account.phoneNumber);
 }
 
 export function normalizePhone(raw: string): string | null {
@@ -233,16 +279,27 @@ export function computeMatchStats(
 
 export function mapDocToUserProfile(id: string, data: Record<string, unknown>): UserProfile {
   const email = typeof data.email === 'string' ? data.email : undefined;
+  const phoneNumber = typeof data.phoneNumber === 'string' ? data.phoneNumber : undefined;
   const wins = Number(data.wins ?? 0);
   const losses = Number(data.losses ?? 0);
   const matchesPlayed = Number(data.matchesPlayed ?? wins + losses);
   const rawStats = data.matchStats as UserMatchStats | undefined;
   const matchStats =
     rawStats && typeof rawStats.totalGames === 'number'
-      ? rawStats
+      ? {
+          totalGames: Number(rawStats.totalGames ?? matchesPlayed),
+          wins: Number(rawStats.wins ?? wins),
+          losses: Number(rawStats.losses ?? losses),
+          winPercentage: Number(
+            rawStats.winPercentage ??
+              (matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 1000) / 10 : 0)
+          ),
+        }
       : computeMatchStats(matchesPlayed, wins, losses);
 
-  const rawHistory = toSafeArray<UserMatchRecord>(data.matchHistory);
+  const rawHistory = toSafeArray<unknown>(data.matchHistory)
+    .map((item, idx) => normalizeUserMatchRecord(item, idx))
+    .filter((item): item is UserMatchRecord => item !== null);
 
   return {
     id,
@@ -250,8 +307,8 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
     authProvider: 'google',
     displayName: String(data.displayName ?? 'Player'),
     handle: String(data.handle ?? '@player'),
-    phoneNumber: typeof data.phoneNumber === 'string' ? data.phoneNumber : undefined,
-    isAdmin: Boolean(data.isAdmin) || isBootstrapAdminEmail(email),
+    phoneNumber,
+    isAdmin: Boolean(data.isAdmin) || isDesignatedAdminAccount({ email, phoneNumber }),
     balanceETB: Number(data.balanceETB ?? 0),
     lockedStakeETB: Number(data.lockedStakeETB ?? 0),
     lockedWithdrawalETB: Number(data.lockedWithdrawalETB ?? 0),

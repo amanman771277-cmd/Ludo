@@ -1,6 +1,7 @@
 import {
   equalTo,
   get,
+  onDisconnect,
   onValue,
   orderByChild,
   query,
@@ -22,6 +23,7 @@ import type {
   ChallengeInvite,
   DepositRecord,
   LedgerEntry,
+  MatchMoveLogItem,
   MatchState,
   PayoutAccountSettings,
   PlayerSeatColor,
@@ -34,6 +36,7 @@ import type {
 import {
   computeMatchStats,
   DEFAULT_SYSTEM_CONFIG,
+  isDesignatedAdminAccount,
   makeDocId,
   mapDocToDeposit,
   mapDocToLedger,
@@ -47,6 +50,35 @@ import {
   toSafeArray,
   type LiveLobbyPlayer,
 } from './dbMappers';
+
+let rtdbServerTimeOffsetMs = 0;
+let rtdbServerTimeListenerBound = false;
+
+function ensureRtdbServerTimeSync(): void {
+  if (!rtdb || rtdbServerTimeListenerBound) return;
+  rtdbServerTimeListenerBound = true;
+  try {
+    onValue(
+      ref(rtdb, '.info/serverTimeOffset'),
+      (snap) => {
+        const val = Number(snap.val() ?? 0);
+        if (Number.isFinite(val)) {
+          rtdbServerTimeOffsetMs = val;
+        }
+      },
+      () => {
+        // Ignore offset listener errors
+      }
+    );
+  } catch {
+    // Ignore listener setup failures
+  }
+}
+
+export function getRtdbServerNow(): number {
+  ensureRtdbServerTimeSync();
+  return Date.now() + rtdbServerTimeOffsetMs;
+}
 
 function isRtdbPermissionOrTransportError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -402,9 +434,15 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
     ]);
     if (!userSnap.exists()) return;
     const u = userSnap.val() as Record<string, unknown>;
-    const userIsAdmin = Boolean(u.isAdmin);
+    const docIsAdmin = Boolean(u.isAdmin);
+    const effectiveAdmin =
+      docIsAdmin ||
+      isDesignatedAdminAccount({
+        email: typeof u.email === 'string' ? u.email : undefined,
+        phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
+      });
     const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
-    const nextOnline = Boolean(isOnline && !userIsAdmin && userStatus === 'active');
+    const nextOnline = Boolean(isOnline && !effectiveAdmin && userStatus === 'active');
     if (!presenceSnap.exists() && !nextOnline) return;
 
     await set(ref(rtdb, `lobbyPresence/${uid}`), {
@@ -415,7 +453,7 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
       balanceETB: Number(u.balanceETB ?? 0),
       wins: Number(u.wins ?? 0),
       isOnline: nextOnline,
-      isAdmin: userIsAdmin,
+      isAdmin: docIsAdmin,
       status: userStatus,
       lastActiveAtMs: Date.now(),
       updatedAt: rtdbServerTimestamp(),
@@ -910,6 +948,8 @@ export async function syncMatchSettlementRtdb(input: {
       const d = current as Record<string, unknown>;
       const curBal = Number(d.balanceETB ?? 0);
       const curStake = Number(d.lockedStakeETB ?? 0);
+      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
+      if (existingHistory.some((m) => m.id === input.matchId)) return;
       if (curStake <= 0) return;
 
       const nextStake = Math.max(0, Math.round((curStake - input.stakeETB) * 100) / 100);
@@ -919,7 +959,6 @@ export async function syncMatchSettlementRtdb(input: {
       nextWins = Number(d.wins ?? 0) + (input.won ? 1 : 0);
       const nextLosses = Number(d.losses ?? 0) + (input.won ? 0 : 1);
       const nextPlayed = Number(d.matchesPlayed ?? 0) + 1;
-      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
       const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
       const nextHistory: UserMatchRecord[] = [
         {
@@ -1647,4 +1686,120 @@ export function subscribeUserActiveMatchIdRtdb(
 export async function clearUserActiveMatchRtdb(userId: string): Promise<void> {
   if (!rtdb || !userId) return;
   await set(ref(rtdb, `userActiveMatches/${userId}`), null).catch(() => {});
+}
+
+export function bindRtdbMatchSeatPresenceRtdb(
+  matchId: string,
+  myColor: PlayerSeatColor
+): () => void {
+  if (!rtdb || !matchId) return () => {};
+  ensureRtdbServerTimeSync();
+  const seatRef = ref(rtdb, `matches/${matchId}/players/${myColor}`);
+  const matchPhaseRef = ref(rtdb, `matches/${matchId}/phase`);
+  const connectedRef = ref(rtdb, '.info/connected');
+  let active = true;
+
+  const unsub = onValue(connectedRef, (snap) => {
+    if (!active || snap.val() !== true) return;
+    void (async () => {
+      try {
+        const phaseSnap = await get(matchPhaseRef);
+        if (!active || phaseSnap.val() === 'FINISHED') return;
+        await onDisconnect(seatRef).update({
+          connected: false,
+          disconnectedAt: rtdbServerTimestamp(),
+        });
+        await update(seatRef, {
+          connected: true,
+          disconnectedAt: null,
+        });
+      } catch {
+        // Non-fatal: match may have just finished or permissions lapsed
+      }
+    })();
+  });
+
+  return () => {
+    active = false;
+    unsub();
+    void onDisconnect(seatRef).cancel().catch(() => {});
+  };
+}
+
+export async function markRtdbMatchSeatOfflineRtdb(
+  matchId: string,
+  myColor: PlayerSeatColor
+): Promise<void> {
+  if (!rtdb || !matchId) return;
+  try {
+    const phaseSnap = await get(ref(rtdb, `matches/${matchId}/phase`));
+    if (phaseSnap.val() === 'FINISHED') return;
+    await update(ref(rtdb, `matches/${matchId}/players/${myColor}`), {
+      connected: false,
+      disconnectedAt: rtdbServerTimestamp(),
+    });
+  } catch {
+    // Expected when browser is already offline; RTDB onDisconnect handles server side
+  }
+}
+
+export async function claimDisconnectTimeoutWinRtdb(
+  matchId: string,
+  winnerColor: PlayerSeatColor
+): Promise<MatchState | null> {
+  if (!rtdb || !matchId) return null;
+  ensureRtdbServerTimeSync();
+  const oppColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
+  let claimed = false;
+
+  try {
+    const txRes = await runTransaction(ref(rtdb, `matches/${matchId}`), (current) => {
+      if (!current || typeof current !== 'object') return current;
+      const d = current as Record<string, unknown>;
+      if (d.phase === 'FINISHED') return;
+
+      const players =
+        d.players && typeof d.players === 'object'
+          ? (d.players as Record<string, Record<string, unknown>>)
+          : {};
+      const oppSeat = players[oppColor];
+      const winnerSeat = players[winnerColor];
+      if (!oppSeat || !winnerSeat || Boolean(oppSeat.isBot)) return;
+      if (oppSeat.connected !== false || typeof oppSeat.disconnectedAt !== 'number') return;
+
+      const serverNow = getRtdbServerNow();
+      if (serverNow - oppSeat.disconnectedAt < 29_500) return;
+
+      const winnerName = String(winnerSeat.displayName ?? 'Winner');
+      const existingLog = toSafeArray<MatchMoveLogItem>(d.moveLog);
+      const nextLog: MatchMoveLogItem[] = [
+        {
+          id: makeDocId('log'),
+          color: winnerColor,
+          playerName: winnerName,
+          text: 'Won by opponent disconnect timeout',
+          timestamp: serverNow,
+        },
+        ...existingLog,
+      ].slice(0, 30);
+
+      claimed = true;
+      return {
+        ...d,
+        phase: 'FINISHED',
+        winner: winnerColor,
+        finishReason: 'disconnect_timeout',
+        legalTokenIndices: [],
+        moveLog: nextLog,
+        updatedAt: serverNow,
+      };
+    });
+
+    if (!txRes.committed || !claimed || !txRes.snapshot.exists()) {
+      return null;
+    }
+    return normalizeMatchState(txRes.snapshot.val());
+  } catch {
+    return null;
+  }
 }

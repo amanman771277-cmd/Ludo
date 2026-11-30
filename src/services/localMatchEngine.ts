@@ -1,4 +1,8 @@
-import { applyTokenMove, chooseBotToken, getLegalTokenIndices } from '../shared/ludoEngine';
+import {
+  applyTokenMove,
+  chooseBotToken,
+  getLegalTokenIndices,
+} from '../shared/ludoEngine';
 import type { MatchState, PlayerSeatColor, UserProfile } from '../shared/types';
 import { makeDocId, normalizeMatchState } from './dbMappers';
 
@@ -90,6 +94,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
   const seat = match.players[color];
 
   if (roll === 6 && match.consecutiveSixes >= 2) {
+    const text = 'Rolled three 6s in a row — passing turn';
     return {
       ...match,
       diceValue: roll,
@@ -102,7 +107,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
           id: makeDocId('log'),
           color,
           playerName: seat.displayName,
-          text: 'Rolled three 6s in a row — passing turn',
+          text,
           timestamp: now,
         },
         ...match.moveLog,
@@ -112,6 +117,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
 
   const legal = getLegalTokenIndices(match.tokens[color], roll);
   if (legal.length === 0) {
+    const text = `Rolled ${roll} · No valid moves — passing turn`;
     return {
       ...match,
       diceValue: roll,
@@ -124,7 +130,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
           id: makeDocId('log'),
           color,
           playerName: seat.displayName,
-          text: `Rolled ${roll} · No valid moves — passing turn`,
+          text,
           timestamp: now,
         },
         ...match.moveLog,
@@ -132,6 +138,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
     };
   }
 
+  const rollText = `Rolled ${roll}`;
   return {
     ...match,
     diceValue: roll,
@@ -145,7 +152,7 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
         id: makeDocId('log'),
         color,
         playerName: seat.displayName,
-        text: `Rolled ${roll}`,
+        text: rollText,
         timestamp: now,
       },
       ...match.moveLog,
@@ -248,6 +255,7 @@ export function applyClientForfeit(rawMatch: MatchState, forfeitingColor: Player
   if (match.phase === 'FINISHED') return match;
   const now = Date.now();
   const winnerColor: PlayerSeatColor = forfeitingColor === 'red' ? 'yellow' : 'red';
+  const winnerName = match.players[winnerColor].displayName;
   return {
     ...match,
     phase: 'FINISHED',
@@ -258,7 +266,7 @@ export function applyClientForfeit(rawMatch: MatchState, forfeitingColor: Player
       {
         id: makeDocId('log'),
         color: winnerColor,
-        playerName: match.players[winnerColor].displayName,
+        playerName: winnerName,
         text: 'Won by opponent forfeit',
         timestamp: now,
       },

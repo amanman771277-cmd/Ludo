@@ -5,6 +5,11 @@ import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/fi
 import appletConfig from '../firebase-applet-config.json';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'amanuelyohannes929@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAILS = [
+  'amanman771277@gmail.com',
+  'amanuelyohannes929@gmail.com',
+] as const;
+export const DESIGNATED_ADMIN_PHONE = '0977127799';
 
 export type FirebaseDatabaseBackend = 'firestore' | 'rtdb' | 'none';
 

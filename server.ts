@@ -34,6 +34,7 @@ interface ClientSocketMeta {
   userId?: string;
   publicTier?: number;
   isAdmin?: boolean;
+  isAlive?: boolean;
 }
 
 const clients = new Set<ClientSocketMeta>();
@@ -266,13 +267,14 @@ function createAndStartMatch(
 
 function advanceTurn(match: MatchState, nextColor: PlayerSeatColor) {
   clearMatchAutoPassTimer(match.id);
+  const now = Date.now();
   match.currentTurn = nextColor;
   match.diceValue = null;
   match.consecutiveSixes = 0;
   match.phase = 'ROLL';
   match.legalTokenIndices = [];
-  match.turnDeadline = Date.now() + TURN_DURATION_MS;
-  match.updatedAt = Date.now();
+  match.turnDeadline = now + TURN_DURATION_MS;
+  match.updatedAt = now;
   broadcastMatchState(match);
   maybeScheduleBotAction(match);
 }
@@ -303,15 +305,17 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
   match.updatedAt = Date.now();
 
   if (roll === 6 && match.consecutiveSixes >= 2) {
+    const text = 'Rolled three 6s in a row — passing turn';
+    const now = Date.now();
     match.phase = 'MOVE';
     match.legalTokenIndices = [];
-    match.turnDeadline = Date.now() + 1200;
+    match.turnDeadline = now + 1200;
     match.moveLog.unshift({
       id: `log_${crypto.randomBytes(3).toString('hex')}`,
       color,
       playerName: seat.displayName,
-      text: 'Rolled three 6s in a row — passing turn',
-      timestamp: Date.now(),
+      text,
+      timestamp: now,
     });
     match.moveLog = match.moveLog.slice(0, 30);
     broadcastMatchState(match);
@@ -323,30 +327,34 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
   match.legalTokenIndices = legal;
 
   if (legal.length === 0) {
+    const text = `Rolled ${roll} · No valid moves — passing turn`;
+    const now = Date.now();
     match.moveLog.unshift({
       id: `log_${crypto.randomBytes(3).toString('hex')}`,
       color,
       playerName: seat.displayName,
-      text: `Rolled ${roll} · No valid moves — passing turn`,
-      timestamp: Date.now(),
+      text,
+      timestamp: now,
     });
     match.moveLog = match.moveLog.slice(0, 30);
     match.phase = 'MOVE';
-    match.turnDeadline = Date.now() + 1200;
+    match.turnDeadline = now + 1200;
     broadcastMatchState(match);
     scheduleNoMoveAutoPass(match, color);
     return true;
   }
 
+  const now = Date.now();
+  const rollText = `Rolled ${roll}`;
   match.phase = 'MOVE';
   match.consecutiveSixes = roll === 6 ? match.consecutiveSixes + 1 : 0;
-  match.turnDeadline = Date.now() + TURN_DURATION_MS;
+  match.turnDeadline = now + TURN_DURATION_MS;
   match.moveLog.unshift({
     id: `log_${crypto.randomBytes(3).toString('hex')}`,
     color,
     playerName: seat.displayName,
-    text: `Rolled ${roll}`,
-    timestamp: Date.now(),
+    text: rollText,
+    timestamp: now,
   });
   match.moveLog = match.moveLog.slice(0, 30);
 
@@ -403,17 +411,20 @@ function performServerMove(match: MatchState, color: PlayerSeatColor, tokenIndex
   match.moveLog = match.moveLog.slice(0, 30);
 
   if (outcome.won) {
+    const now = Date.now();
     match.phase = 'FINISHED';
     match.winner = color;
     match.finishReason = 'home';
     match.legalTokenIndices = [];
-    match.updatedAt = Date.now();
+    match.updatedAt = now;
     store.recordMatchSettlement(match, color);
     broadcastMatchState(match);
     broadcastLobbyState();
     broadcastAdminDashboard();
     return true;
   }
+
+  const now = Date.now();
 
   const nextColor: PlayerSeatColor = outcome.bonusRoll
     ? color
@@ -428,8 +439,8 @@ function performServerMove(match: MatchState, color: PlayerSeatColor, tokenIndex
   }
   match.phase = 'ROLL';
   match.legalTokenIndices = [];
-  match.turnDeadline = Date.now() + TURN_DURATION_MS;
-  match.updatedAt = Date.now();
+  match.turnDeadline = now + TURN_DURATION_MS;
+  match.updatedAt = now;
 
   broadcastMatchState(match);
   maybeScheduleBotAction(match);
@@ -443,6 +454,12 @@ function finishMatchByForfeit(
 ) {
   if (match.phase === 'FINISHED') return;
   clearMatchAutoPassTimer(match.id);
+  const now = Date.now();
+  const winnerName = match.players[winnerColor].displayName;
+  const forfeitText =
+    reason === 'disconnect_timeout'
+      ? 'Won by opponent disconnect timeout'
+      : 'Won by opponent forfeit';
   match.phase = 'FINISHED';
   match.winner = winnerColor;
   match.finishReason = reason;
@@ -450,14 +467,11 @@ function finishMatchByForfeit(
   match.moveLog.unshift({
     id: `log_${crypto.randomBytes(3).toString('hex')}`,
     color: winnerColor,
-    playerName: match.players[winnerColor].displayName,
-    text:
-      reason === 'disconnect_timeout'
-        ? 'Won by opponent disconnect timeout'
-        : 'Won by opponent forfeit',
-    timestamp: Date.now(),
+    playerName: winnerName,
+    text: forfeitText,
+    timestamp: now,
   });
-  match.updatedAt = Date.now();
+  match.updatedAt = now;
   store.recordMatchSettlement(match, winnerColor);
   broadcastMatchState(match);
   broadcastLobbyState();
@@ -1576,10 +1590,15 @@ async function startServer() {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws) => {
-    const meta: ClientSocketMeta = { ws };
+    const meta: ClientSocketMeta = { ws, isAlive: true };
     clients.add(meta);
 
+    ws.on('pong', () => {
+      meta.isAlive = true;
+    });
+
     ws.on('message', (raw) => {
+      meta.isAlive = true;
       try {
         const msg = JSON.parse(raw.toString()) as { type: string; payload?: Record<string, unknown> };
         const payload = msg.payload ?? {};
@@ -1632,6 +1651,11 @@ async function startServer() {
               activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
             activeMatch.players[seatColor].connected = true;
             activeMatch.players[seatColor].disconnectedAt = null;
+            const nowMs = Date.now();
+            if (activeMatch.turnDeadline <= nowMs + 2000) {
+              activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+            }
+            activeMatch.updatedAt = nowMs;
             broadcastMatchState(activeMatch);
           }
 
@@ -1882,6 +1906,23 @@ async function startServer() {
     });
   });
 
+  // WebSocket liveness heartbeat: detects dropped internet/network sockets within 5-10 seconds
+  setInterval(() => {
+    for (const client of clients) {
+      if (client.ws.readyState !== WebSocket.OPEN) continue;
+      if (client.isAlive === false) {
+        client.ws.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      try {
+        client.ws.ping();
+      } catch {
+        client.ws.terminate();
+      }
+    }
+  }, 5_000);
+
   // Authoritative 24-hour withdrawal auto-refund scheduler (runs every 60 seconds)
   setInterval(() => {
     reconcileExpiredWithdrawals();
@@ -1908,6 +1949,13 @@ async function startServer() {
       }
 
       if (forfeited) continue;
+
+      const activeTurnSeat = match.players[match.currentTurn];
+      if (activeTurnSeat && !activeTurnSeat.isBot && !activeTurnSeat.connected) {
+        // Pause turn auto-play while waiting for disconnected player's 30s reconnect window
+        match.turnDeadline = Math.max(match.turnDeadline, now + 2_000);
+        continue;
+      }
 
       // Check turn deadline
       if (now >= match.turnDeadline) {

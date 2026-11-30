@@ -1,4 +1,16 @@
-import { Swords, Bot, UserCheck, Send, Check, X, LogIn, UserPlus } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  Lock,
+  LogIn,
+  Send,
+  Swords,
+  UserCheck,
+  UserPlus,
+  Wallet,
+  X,
+} from 'lucide-react';
 import { enCopy } from '../i18n/en';
 import type { ChallengeInvite, SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
@@ -48,6 +60,10 @@ export function LobbyView({
   const commissionETB = Math.round(poolETB * (config?.commissionRate ?? 0.1) * 100) / 100;
   const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
   const canAffordTier = user ? user.balanceETB >= activeTier : true;
+  const insufficientBalance = Boolean(user && !canAffordTier);
+  const balanceShortfallETB = user
+    ? Math.max(0, Math.round((activeTier - user.balanceETB) * 100) / 100)
+    : 0;
 
   return (
     <section className="mx-auto max-w-[1380px] space-y-8 px-6 py-8">
@@ -173,6 +189,7 @@ export function LobbyView({
             const tierPool = tier * 2;
             const tierWin = Math.round(tierPool * (1 - (config?.commissionRate ?? 0.1)));
             const onlineCount = safeTierCounts[tier] ?? 0;
+            const tierAffordable = !user || user.balanceETB >= tier;
 
             return (
               <button
@@ -181,8 +198,12 @@ export function LobbyView({
                 onClick={() => onSelectTier(tier)}
                 className={`flex flex-col items-start rounded-xl border p-4 text-left transition-colors cursor-pointer ${
                   isSelected
-                    ? 'border-[#D4AF37] bg-[#182922]'
-                    : 'border-white/10 bg-[#13201A] hover:border-white/25'
+                    ? tierAffordable
+                      ? 'border-[#D4AF37] bg-[#182922]'
+                      : 'border-[#F59E0B] bg-[#1E1C13]'
+                    : tierAffordable
+                      ? 'border-white/10 bg-[#13201A] hover:border-white/25'
+                      : 'border-white/10 bg-[#13201A]/85 hover:border-[#F59E0B]/45'
                 }`}
               >
                 <span className="font-mono text-lg font-bold text-[#F3F6F4] tabular-nums">
@@ -191,9 +212,15 @@ export function LobbyView({
                 <span className="mt-1 font-mono text-xs text-[#D4AF37] tabular-nums">
                   Win {tierWin.toLocaleString()} ETB
                 </span>
-                <span className="mt-2 text-xs text-[#8E9F96] tabular-nums">
-                  {onlineCount} online
-                </span>
+                <div className="mt-2 flex w-full items-center justify-between gap-2 text-xs tabular-nums">
+                  <span className="text-[#8E9F96]">{onlineCount} online</span>
+                  {!tierAffordable && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[#FDE68A]">
+                      <Lock className="h-3 w-3 shrink-0" />
+                      Low balance
+                    </span>
+                  )}
+                </div>
               </button>
             );
           })}
@@ -212,30 +239,72 @@ export function LobbyView({
           </div>
 
           <div className="flex items-center gap-3">
-            {user && !canAffordTier && (
+            {insufficientBalance && (
               <button
                 type="button"
                 onClick={onOpenWalletDeposit}
-                className="rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/10 px-4 py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/20 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                Top Up Balance
+                <Wallet className="h-3.5 w-3.5" />
+                Deposit
               </button>
             )}
             <button
               type="button"
-              disabled={user ? !canAffordTier : false}
+              disabled={insufficientBalance}
+              title={
+                insufficientBalance
+                  ? `Deposit at least ${balanceShortfallETB.toLocaleString()} ETB more to play at this tier`
+                  : undefined
+              }
               onClick={() => (user ? onPlayBot(activeTier) : onOpenAuth('login'))}
               className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                !user || canAffordTier
+                !insufficientBalance
                   ? 'bg-[#D4AF37] text-[#0A110E] hover:bg-[#E5C158] cursor-pointer'
-                  : 'bg-white/5 text-[#73857C] cursor-not-allowed'
+                  : 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
               }`}
             >
-              <Bot className="h-4 w-4" />
+              {insufficientBalance ? <Lock className="h-3.5 w-3.5" /> : <Bot className="h-4 w-4" />}
               {user ? enCopy.lobby.playBot : 'Login to Play'}
             </button>
           </div>
         </div>
+
+        {user && insufficientBalance && (
+          <div
+            role="alert"
+            data-testid="lobby-insufficient-balance-banner"
+            className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#F59E0B]/45 bg-[#F59E0B]/10 p-4"
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#F59E0B]" />
+              <div className="min-w-0">
+                <p className="font-display text-sm font-bold text-[#FDE68A]">
+                  {enCopy.lobby.insufficientBalance} for {activeTier.toLocaleString()} ETB Tier
+                </p>
+                <p className="mt-0.5 text-xs text-[#E5ECE8]/90 tabular-nums">
+                  Your current balance is{' '}
+                  <span className="font-mono font-semibold text-[#F3F6F4]">
+                    {user.balanceETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
+                  </span>
+                  . Deposit at least{' '}
+                  <span className="font-mono font-semibold text-[#FDE68A]">
+                    {balanceShortfallETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
+                  </span>{' '}
+                  more to send Play Requests.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenWalletDeposit}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Wallet className="h-3.5 w-3.5" />
+              Deposit
+            </button>
+          </div>
+        )}
 
         {safeOnlineInTier.length === 0 ? (
           <div className="py-10 text-center text-sm text-[#8E9F96]">
@@ -246,14 +315,16 @@ export function LobbyView({
             {safeOnlineInTier.map((opponent) => {
               const alreadySent = safeSentChallengeIds.has(opponent.id);
               const oppCanAfford = opponent.isBot || opponent.balanceETB >= activeTier;
-              const disabled = user ? !canAffordTier || !oppCanAfford || alreadySent : false;
+              const disabled = user ? insufficientBalance || !oppCanAfford || alreadySent : false;
 
               return (
                 <div
                   key={opponent.id}
-                  className="flex items-center justify-between gap-4 rounded-xl border border-white/10 bg-[#0E1814] p-4"
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-[#0E1814] p-4 ${
+                    insufficientBalance ? 'border-[#F59E0B]/25' : 'border-white/10'
+                  }`}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       {opponent.isBot ? (
                         <Bot className="h-4 w-4 text-[#D4AF37] shrink-0" />
@@ -270,40 +341,65 @@ export function LobbyView({
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => {
-                      if (!user) {
-                        onOpenAuth('login');
-                        return;
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      title={
+                        insufficientBalance
+                          ? `Insufficient balance (${user?.balanceETB.toLocaleString()} ETB) for ${activeTier.toLocaleString()} ETB stake`
+                          : !oppCanAfford
+                            ? 'Opponent balance is below this stake tier'
+                            : undefined
                       }
-                      if (opponent.isBot) {
-                        onPlayBot(activeTier);
-                      } else {
-                        onSendChallenge(opponent.id, activeTier);
-                      }
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                      alreadySent
-                        ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
-                        : disabled
-                          ? 'bg-white/5 text-[#73857C] cursor-not-allowed'
-                          : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
-                    }`}
-                  >
-                    {alreadySent ? (
-                      <>
-                        <Send className="h-3.5 w-3.5" />
-                        {enCopy.lobby.requestSent}
-                      </>
-                    ) : (
-                      <>
-                        <Swords className="h-3.5 w-3.5" />
-                        {opponent.isBot ? 'Play Now' : 'Play Request'}
-                      </>
+                      onClick={() => {
+                        if (!user) {
+                          onOpenAuth('login');
+                          return;
+                        }
+                        if (opponent.isBot) {
+                          onPlayBot(activeTier);
+                        } else {
+                          onSendChallenge(opponent.id, activeTier);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        alreadySent
+                          ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                          : disabled
+                            ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                            : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                      }`}
+                    >
+                      {alreadySent ? (
+                        <>
+                          <Send className="h-3.5 w-3.5" />
+                          {enCopy.lobby.requestSent}
+                        </>
+                      ) : insufficientBalance ? (
+                        <>
+                          <Lock className="h-3.5 w-3.5" />
+                          {opponent.isBot ? 'Play Now' : 'Play Request'}
+                        </>
+                      ) : (
+                        <>
+                          <Swords className="h-3.5 w-3.5" />
+                          {opponent.isBot ? 'Play Now' : 'Play Request'}
+                        </>
+                      )}
+                    </button>
+
+                    {insufficientBalance && !alreadySent && (
+                      <button
+                        type="button"
+                        onClick={onOpenWalletDeposit}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Wallet className="h-3.5 w-3.5" />
+                        Deposit
+                      </button>
                     )}
-                  </button>
+                  </div>
                 </div>
               );
             })}
