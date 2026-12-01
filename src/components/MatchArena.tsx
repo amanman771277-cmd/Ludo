@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, Flag, Trophy, ArrowLeft, WifiOff } from 'lucide-react';
-import { enCopy } from '../i18n/en';
+import { useI18n } from '../i18n/LanguageContext';
+import { getRealtimeServerNow } from '../services/firestoreService';
 import type { MatchMoveLogItem, MatchState, PlayerSeatColor } from '../shared/types';
 import { LudoBoard } from './LudoBoard';
 import { soundFX } from '../utils/sound';
@@ -55,8 +56,12 @@ export function MatchArena({
   onSyncMatch,
   onBackToLobby,
 }: MatchArenaProps) {
+  const { copy, tDynamic } = useI18n();
   const [presentedMatch, setPresentedMatch] = useState<MatchState | null>(propMatch);
   const [now, setNow] = useState(() => Date.now());
+  const [isLocalOnline, setIsLocalOnline] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
   const [rollingAnim, setRollingAnim] = useState(false);
   const [muted, setMuted] = useState(soundFX.muted);
   const [actionBusy, setActionBusy] = useState(false);
@@ -76,6 +81,17 @@ export function MatchArena({
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    const handleOnline = () => setIsLocalOnline(true);
+    const handleOffline = () => setIsLocalOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
 
   // Buffer newer turn states if a pawn is mid-step so animations finish smoothly before turn handoff
@@ -184,13 +200,13 @@ export function MatchArena({
 
   if (!match) {
     return (
-      <section className="mx-auto max-w-[900px] px-6 py-16 text-center">
-        <div className="rounded-2xl border border-white/10 bg-[#13201A] p-10">
+      <section className="mx-auto max-w-[900px] px-4 sm:px-6 py-12 sm:py-16 text-center">
+        <div className="rounded-2xl border border-white/10 bg-[#13201A] p-8 sm:p-10">
           <h2 className="font-display text-2xl font-bold text-[#F3F6F4]">
-            {enCopy.arena.noActiveMatch}
+            {copy.arena.noActiveMatch}
           </h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-[#A3B3AA]">
-            Challenge an online player in the Stake Lobby or start a match against the club bot to enter the live board.
+            {copy.arena.noActiveMatchHint}
           </p>
           <button
             type="button"
@@ -198,7 +214,7 @@ export function MatchArena({
             className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-5 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-4 w-4" />
-            {enCopy.arena.returnLobby}
+            {copy.arena.returnLobby}
           </button>
         </div>
       </section>
@@ -223,9 +239,11 @@ export function MatchArena({
   const opponentColor: PlayerSeatColor | null =
     myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
   const opponentSeat = opponentColor ? match.players?.[opponentColor] : null;
+  const serverSyncedNow = getRealtimeServerNow();
+  const effectiveNow = Math.max(now, serverSyncedNow);
   const disconnectSecondsLeft =
     opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
-      ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - now) / 1000))
+      ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - effectiveNow) / 1000))
       : null;
 
   const handleToggleMute = () => {
@@ -253,30 +271,40 @@ export function MatchArena({
     <section className="mx-auto max-w-[1380px] px-3 py-3 sm:px-6 sm:py-6">
       {/* Match Top Metadata Strip */}
       <div className="mb-3 sm:mb-5 flex flex-wrap items-center justify-between gap-2 sm:gap-4 border-b border-white/10 pb-3 sm:pb-4">
-        <div>
+        <div className="min-w-0">
           <h1 className="font-display text-lg sm:text-2xl font-bold text-[#F3F6F4]">
-            Live 2-Player Ludo Match
+            {copy.arena.liveMatchTitle}
           </h1>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums">
-            <span>Stake {match.stakeETB} ETB</span>
+            <span>
+              {copy.arena.stakeWord} {match.stakeETB} ETB
+            </span>
             <span aria-hidden="true">·</span>
-            <span>Pool {match.poolETB} ETB</span>
-            <span aria-hidden="true" className="hidden sm:inline">·</span>
-            <span className="hidden sm:inline">10% Fee {match.commissionETB} ETB</span>
+            <span>
+              {copy.arena.poolWord} {match.poolETB} ETB
+            </span>
+            <span aria-hidden="true" className="hidden sm:inline">
+              ·
+            </span>
+            <span className="hidden sm:inline">
+              {copy.arena.feeLabel} {match.commissionETB} ETB
+            </span>
             <span aria-hidden="true">·</span>
-            <span className="text-[#D4AF37]">Win {match.winnerPayoutETB} ETB</span>
+            <span className="text-[#D4AF37]">
+              {copy.arena.winWord} {match.winnerPayoutETB} ETB
+            </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={handleToggleMute}
-            aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+            aria-label={muted ? copy.arena.unmuteSound : copy.arena.muteSound}
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#13201A] px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs font-medium text-[#E5ECE8] hover:border-[#D4AF37]/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-            <span className="hidden sm:inline">{muted ? 'Muted' : 'Sound On'}</span>
+            <span className="hidden sm:inline">{muted ? copy.arena.muted : copy.arena.soundOn}</span>
           </button>
 
           {match.phase !== 'FINISHED' ? (
@@ -286,7 +314,7 @@ export function MatchArena({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/15 px-2.5 py-1.5 sm:px-3 sm:py-2 text-xs font-medium text-[#FCA5A5] hover:bg-[#DC2626]/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Flag className="h-3.5 w-3.5" />
-              {enCopy.arena.forfeit}
+              {copy.arena.forfeit}
             </button>
           ) : (
             <button
@@ -295,20 +323,39 @@ export function MatchArena({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-1.5 sm:px-4 sm:py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
-              {enCopy.arena.playAgain}
+              {copy.arena.playAgain}
             </button>
           )}
         </div>
       </div>
 
-      {/* Disconnect / Reconnect Grace Notice */}
+      {/* Local Offline Warning Banner */}
+      {!isLocalOnline && match.phase !== 'FINISHED' && (
+        <div
+          role="alert"
+          data-testid="arena-local-offline-warning"
+          className="mb-3 flex items-center gap-2.5 rounded-xl border border-[#DC2626]/50 bg-[#DC2626]/15 px-4 py-2.5 text-xs sm:text-sm text-[#FCA5A5]"
+        >
+          <WifiOff className="h-4 w-4 shrink-0" />
+          <span>{copy.arena.localOfflineWarning}</span>
+        </div>
+      )}
+
+      {/* Opponent Disconnect / 30s Auto-Win Countdown Notice */}
       {disconnectSecondsLeft !== null && match.phase !== 'FINISHED' && (
-        <div className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs sm:text-sm text-[#FDE68A]">
-          <div className="flex items-center gap-2.5">
+        <div
+          role="status"
+          data-testid="arena-disconnect-countdown"
+          className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-4 py-2.5 text-xs sm:text-sm text-[#FDE68A]"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
             <WifiOff className="h-4 w-4 shrink-0" />
             <span>
-              {opponentSeat?.displayName} disconnected. Auto-forfeit win triggers in{' '}
-              <strong className="font-mono tabular-nums">{disconnectSecondsLeft}s</strong> if they do not reconnect.
+              {opponentSeat?.displayName} {copy.arena.oppDisconnectedPrefix}{' '}
+              {copy.arena.oppDisconnectedMid} {match.winnerPayoutETB} ETB{' '}
+              {copy.arena.oppDisconnectedEnd}{' '}
+              <strong className="font-mono tabular-nums">{disconnectSecondsLeft}s</strong>{' '}
+              {copy.arena.oppDisconnectedSuffix}
             </span>
           </div>
         </div>
@@ -329,21 +376,21 @@ export function MatchArena({
 
         {/* Right (Directly below board on mobile): Compact Turn Timer + Dice Controls, then Player Cards & Feed */}
         <div className="space-y-3 sm:space-y-4 lg:col-span-5">
-          {/* Unified Turn Timer & Dice Roll Box (Compact, right below board on mobile & above player cards) */}
+          {/* Unified Turn Timer & Dice Roll Box */}
           <div className="rounded-xl border border-[#D4AF37]/30 bg-[#13201A] p-3.5 sm:p-4">
             <div className="flex items-center justify-between gap-3 text-xs">
               <span className="font-medium text-[#E5ECE8] truncate">
                 {match.phase === 'FINISHED'
-                  ? 'Game Complete'
+                  ? copy.arena.gameComplete
                   : isPawnAnimating
-                    ? 'Moving pawn...'
+                    ? copy.arena.movingPawn
                     : noMovesAvailable
-                      ? `Rolled ${match.diceValue ?? ''} · No valid moves — passing turn`
+                      ? `${copy.arena.rolledWord} ${match.diceValue ?? ''} · ${copy.arena.noMovesPassing}`
                       : isMyTurn
                         ? match.phase === 'MOVE'
-                          ? enCopy.arena.selectToken
-                          : enCopy.arena.yourTurn
-                        : `${match.players?.[match.currentTurn]?.displayName ?? 'Opponent'}'s Turn`}
+                          ? copy.arena.selectToken
+                          : copy.arena.yourTurn
+                        : `${match.players?.[match.currentTurn]?.displayName ?? copy.arena.opponentFallback}${copy.arena.turnSuffix}`}
               </span>
               {match.phase !== 'FINISHED' && !noMovesAvailable && (
                 <span
@@ -375,10 +422,22 @@ export function MatchArena({
                   <div className="rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3">
                     <div className="flex items-center gap-2 text-[#D4AF37] font-display font-bold text-sm">
                       <Trophy className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{match.players?.[match.winner]?.displayName ?? 'Winner'} Won!</span>
+                      <span className="truncate">
+                        {match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback}{' '}
+                        {copy.arena.wonSuffix}
+                      </span>
                     </div>
+                    {match.finishReason === 'disconnect_timeout' && (
+                      <p className="mt-1 text-[11px] text-[#FDE68A]">
+                        {match.winner === myColor
+                          ? copy.arena.wonByDisconnectSelf
+                          : copy.arena.wonByDisconnectOther}
+                      </p>
+                    )}
                     <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
-                      Credited +{match.winnerPayoutETB} ETB (10% fee: {match.commissionETB} ETB)
+                      {copy.arena.creditedPrefix}
+                      {match.winnerPayoutETB} ETB (10% {copy.arena.feeWord}: {match.commissionETB}{' '}
+                      ETB)
                     </p>
                   </div>
                 ) : (
@@ -393,14 +452,14 @@ export function MatchArena({
                     }`}
                   >
                     {isPawnAnimating
-                      ? 'Moving Pawn...'
+                      ? copy.arena.movingPawn
                       : canRoll
-                        ? enCopy.arena.rollDie
+                        ? copy.arena.rollDie
                         : noMovesAvailable
-                          ? 'No valid moves — passing turn'
+                          ? copy.arena.noMovesPassing
                           : isMyTurn && match.phase === 'MOVE'
-                            ? 'Click Highlighted Pawn'
-                            : enCopy.arena.opponentTurn}
+                            ? copy.arena.clickHighlightedPawn
+                            : copy.arena.opponentTurn}
                   </button>
                 )}
               </div>
@@ -419,6 +478,8 @@ export function MatchArena({
                 seatColor === 'red'
                   ? '/src/assets/images/crest_player_red_1795462616628.jpg'
                   : '/src/assets/images/crest_player_yellow_1795462616272.jpg';
+              const colorLabel =
+                seatColor === 'red' ? copy.arena.redLabel : copy.arena.yellowLabel;
 
               return (
                 <div
@@ -433,18 +494,18 @@ export function MatchArena({
                     <div className="h-9 w-9 sm:h-11 sm:w-11 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0A110E]">
                       <img
                         src={crestSrc}
-                        alt={`${seatColor} player crest`}
+                        alt={`${colorLabel} ${copy.arena.crestAltSuffix}`}
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover"
                       />
                     </div>
                     <div className="min-w-0">
                       <p className="truncate font-display text-xs sm:text-base font-semibold text-[#F3F6F4]">
-                        {seat.displayName} {isMe ? '(You)' : ''}
+                        {seat.displayName} {isMe ? copy.arena.youTag : ''}
                       </p>
                       <p className="text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums truncate">
-                        {seatColor === 'red' ? 'Red' : 'Yellow'} · Home {homeCount}/4
-                        {!seat.connected ? ' · Offline' : ''}
+                        {colorLabel} · {copy.arena.homeWord} {homeCount}/4
+                        {!seat.connected ? ` · ${copy.arena.offlineTag}` : ''}
                       </p>
                     </div>
                   </div>
@@ -454,7 +515,7 @@ export function MatchArena({
                         isTurn ? 'text-[#D4AF37]' : 'text-[#73857C]'
                       }`}
                     >
-                      {isTurn ? 'Active Turn' : 'Waiting'}
+                      {isTurn ? copy.arena.activeTurn : copy.arena.waiting}
                     </span>
                   </div>
                 </div>
@@ -463,9 +524,9 @@ export function MatchArena({
           </div>
 
           {/* Synchronized Move History */}
-          <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
+          <div className="rounded-xl border border-white/10 bg-[#13201A] p-4 sm:p-5">
             <h2 className="font-display text-sm font-semibold text-[#F3F6F4]">
-              Synchronized Match Feed
+              {copy.arena.matchFeedTitle}
             </h2>
             <div className="mt-3 max-h-52 space-y-2 overflow-y-auto pr-1">
               {safeMoveLog.map((entry) => (
@@ -481,7 +542,7 @@ export function MatchArena({
                     >
                       {entry.playerName}:
                     </span>{' '}
-                    <span className="text-[#CBD5CF]">{entry.text}</span>
+                    <span className="text-[#CBD5CF]">{tDynamic(entry.text)}</span>
                   </div>
                   <span className="font-mono text-[11px] text-[#73857C] tabular-nums shrink-0">
                     {new Date(entry.timestamp).toLocaleTimeString([], {

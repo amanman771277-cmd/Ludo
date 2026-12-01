@@ -609,6 +609,11 @@ async function startServer() {
           activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
         activeMatch.players[seatColor].connected = true;
         activeMatch.players[seatColor].disconnectedAt = null;
+        const nowMs = Date.now();
+        if (activeMatch.turnDeadline <= nowMs + 2000) {
+          activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+        }
+        activeMatch.updatedAt = nowMs;
         broadcastMatchState(activeMatch);
       }
 

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, X, Lock, Phone, User, ShieldCheck, ExternalLink } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { isFirebaseConfigured } from '../firebase';
+import { useI18n } from '../i18n/LanguageContext';
 import {
   canUseRedirectAuth,
   completeGoogleProfileOnboarding,
@@ -35,6 +36,7 @@ export function AuthModal({
   onAuthenticated,
   onGoogleProfileCompleted,
 }: AuthModalProps) {
+  const { copy, tDynamic } = useI18n();
   const [mode, setMode] = useState<AuthModalMode>(initialMode);
   const [username, setUsername] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -44,7 +46,7 @@ export function AuthModal({
   const [showRedirectFallback, setShowRedirectFallback] = useState(false);
 
   const allowRedirect = canUseRedirectAuth();
-  const displayError = error || externalError;
+  const displayError = error || (externalError ? tDynamic(externalError) : null);
 
   useEffect(() => {
     if (!open) return;
@@ -68,9 +70,8 @@ export function AuthModal({
     try {
       const res = await signInWithGooglePopup();
       redirected = res.redirected;
-      // App.tsx onAuthStateChanged listener handles profile hydration or opens complete-google step
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      const msg = err instanceof Error ? tDynamic(err.message) : copy.auth.errGoogleFailed;
       setError(msg);
       if (allowRedirect) {
         setShowRedirectFallback(true);
@@ -89,7 +90,7 @@ export function AuthModal({
     try {
       await signInWithGoogleRedirect();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google redirect sign-in failed.');
+      setError(err instanceof Error ? tDynamic(err.message) : copy.auth.errGoogleRedirectFailed);
       setLoading(false);
     }
   };
@@ -104,7 +105,7 @@ export function AuthModal({
       setUsername('');
       setPhoneNumber('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to sign out.');
+      setError(err instanceof Error ? tDynamic(err.message) : copy.auth.errSignOutFailed);
     } finally {
       setLoading(false);
     }
@@ -125,7 +126,7 @@ export function AuthModal({
       onGoogleProfileCompleted?.(profile);
       onClose();
     } catch (err) {
-      setError(formatFirestoreUserError(err));
+      setError(tDynamic(formatFirestoreUserError(err)));
     } finally {
       setLoading(false);
     }
@@ -157,14 +158,14 @@ export function AuthModal({
       const data = (await res.json()) as Partial<AuthResponse> & { error?: string };
 
       if (!res.ok || !data.authToken || !data.user) {
-        setError(data.error || 'Authentication failed.');
+        setError(data.error ? tDynamic(data.error) : copy.auth.errAuthFailed);
         return;
       }
 
       setPassword('');
       onAuthenticated(data as AuthResponse);
     } catch {
-      setError('Network error. Please try again.');
+      setError(copy.auth.errNetwork);
     } finally {
       setLoading(false);
     }
@@ -172,40 +173,40 @@ export function AuthModal({
 
   return (
     <div
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs overflow-y-auto"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
       <div
-        className="w-full max-w-[440px] rounded-2xl border border-[#D4AF37]/30 bg-[#13201A] p-6 shadow-2xl"
+        className="w-full max-w-[440px] rounded-2xl border border-[#D4AF37]/30 bg-[#13201A] p-5 sm:p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
-          <div>
+          <div className="min-w-0">
             <h2 id="auth-modal-title" className="font-display text-xl font-bold text-[#F3F6F4]">
               {mode === 'complete-google'
-                ? 'Complete Player Profile'
+                ? copy.auth.completeProfileTitle
                 : mode === 'login'
-                  ? 'Sign In to Addis Ludo'
-                  : 'Create Player Account'}
+                  ? copy.auth.signInTitle
+                  : copy.auth.createAccountTitle}
             </h2>
             <p className="mt-1 text-xs text-[#A3B3AA]">
               {mode === 'complete-google'
-                ? `Signed in as ${pendingGoogleUser?.email ?? 'Google account'}. Link your phone number once.`
+                ? `${copy.auth.completeProfilePrefix} ${pendingGoogleUser?.email ?? copy.auth.googleAccountFallback}. ${copy.auth.completeProfileSuffix}`
                 : isFirebaseConfigured
-                  ? 'Sign in with Google to access your persistent Firestore wallet and player profile.'
+                  ? copy.auth.googleSubtitle
                   : mode === 'login'
-                    ? 'Sign in with your registered phone number.'
-                    : 'One account per phone number. No SMS OTP required.'}
+                    ? copy.auth.phoneLoginSubtitle
+                    : copy.auth.phoneRegisterSubtitle}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close login modal"
-            className="rounded-lg border border-white/10 p-1.5 text-[#A3B3AA] hover:text-[#F3F6F4] cursor-pointer"
+            aria-label={copy.auth.closeModal}
+            className="rounded-lg border border-white/10 p-1.5 text-[#A3B3AA] hover:text-[#F3F6F4] cursor-pointer shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -218,9 +219,8 @@ export function AuthModal({
         >
           <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
           <p>
-            <strong className="font-semibold text-amber-300">Important:</strong> For smooth
-            withdrawals, please use your own phone number and enter a full name that matches your
-            Telebirr or CBE bank account.
+            <strong className="font-semibold text-amber-300">{copy.auth.importantLabel}</strong>{' '}
+            {copy.auth.withdrawalReminder}
           </p>
         </div>
 
@@ -234,7 +234,7 @@ export function AuthModal({
               className="flex w-full items-center justify-center gap-2.5 rounded-lg bg-[#D4AF37] px-4 py-3 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-50 transition-colors cursor-pointer"
             >
               <ShieldCheck className="h-4 w-4" />
-              <span>{loading ? 'Signing in...' : 'Continue with Google'}</span>
+              <span>{loading ? copy.auth.signingIn : copy.auth.continueGoogle}</span>
             </button>
             {allowRedirect && (
               <button
@@ -249,7 +249,7 @@ export function AuthModal({
                 }`}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                <span>Sign in with Redirect instead</span>
+                <span>{copy.auth.signInRedirect}</span>
               </button>
             )}
             {displayError && (
@@ -261,7 +261,7 @@ export function AuthModal({
               </p>
             )}
             <p className="text-center text-[11px] text-[#8E9F96]">
-              New players verify their full name &amp; phone number once after Google Sign-In.
+              {copy.auth.googleVerifyHint}
             </p>
           </div>
         )}
@@ -280,7 +280,7 @@ export function AuthModal({
                   : 'text-[#A3B3AA] hover:text-[#F3F6F4]'
               }`}
             >
-              Login
+              {copy.auth.loginTab}
             </button>
             <button
               type="button"
@@ -294,7 +294,7 @@ export function AuthModal({
                   : 'text-[#A3B3AA] hover:text-[#F3F6F4]'
               }`}
             >
-              Register
+              {copy.auth.registerTab}
             </button>
           </div>
         )}
@@ -304,7 +304,7 @@ export function AuthModal({
             {(mode === 'register' || mode === 'complete-google') && (
               <div>
                 <label className="block text-xs font-medium text-[#CBD5CF]">
-                  Full Name / Username
+                  {copy.auth.fullNameLabel}
                 </label>
                 <div className="relative mt-1.5">
                   <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
@@ -315,7 +315,7 @@ export function AuthModal({
                     maxLength={60}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Full name matching your Telebirr or CBE account"
+                    placeholder={copy.auth.fullNamePlaceholder}
                     className="w-full rounded-lg border border-white/15 bg-[#0E1814] py-2.5 pl-9 pr-3.5 text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
                   />
                 </div>
@@ -323,7 +323,9 @@ export function AuthModal({
             )}
 
             <div>
-              <label className="block text-xs font-medium text-[#CBD5CF]">Phone Number</label>
+              <label className="block text-xs font-medium text-[#CBD5CF]">
+                {copy.auth.phoneLabel}
+              </label>
               <div className="relative mt-1.5">
                 <Phone className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
                 <input
@@ -331,7 +333,7 @@ export function AuthModal({
                   required
                   value={phoneNumber}
                   onChange={(e) => setPhoneNumber(e.target.value)}
-                  placeholder="09XXXXXXXX"
+                  placeholder={copy.auth.phonePlaceholder}
                   className="w-full rounded-lg border border-white/15 bg-[#0E1814] py-2.5 pl-9 pr-3.5 font-mono text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
                 />
               </div>
@@ -339,7 +341,9 @@ export function AuthModal({
 
             {mode !== 'complete-google' && (
               <div>
-                <label className="block text-xs font-medium text-[#CBD5CF]">Password</label>
+                <label className="block text-xs font-medium text-[#CBD5CF]">
+                  {copy.auth.passwordLabel}
+                </label>
                 <div className="relative mt-1.5">
                   <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
                   <input
@@ -348,7 +352,7 @@ export function AuthModal({
                     minLength={6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Minimum 6 characters"
+                    placeholder={copy.auth.passwordPlaceholder}
                     className="w-full rounded-lg border border-white/15 bg-[#0E1814] py-2.5 pl-9 pr-3.5 text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
                   />
                 </div>
@@ -370,12 +374,12 @@ export function AuthModal({
               className="w-full rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-50 transition-colors cursor-pointer"
             >
               {loading
-                ? 'Please wait...'
+                ? copy.auth.pleaseWait
                 : mode === 'complete-google'
-                  ? 'Save Profile & Claim 600 ETB Starter'
+                  ? copy.auth.saveProfileClaim
                   : mode === 'login'
-                    ? 'Login'
-                    : 'Create Account (600 ETB Starter)'}
+                    ? copy.auth.loginTab
+                    : copy.auth.createAccountClaim}
             </button>
 
             {mode === 'complete-google' && (
@@ -385,7 +389,7 @@ export function AuthModal({
                 onClick={handleSwitchGoogleAccount}
                 className="w-full text-center text-[11px] text-[#A3B3AA] hover:text-[#F3F6F4] transition-colors cursor-pointer disabled:opacity-50"
               >
-                Use a different Google account
+                {copy.auth.useDifferentGoogle}
               </button>
             )}
           </form>

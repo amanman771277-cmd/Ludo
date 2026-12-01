@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Upload, ScanSearch, Clock, CheckCircle2, AlertTriangle, SendHorizontal, LogIn } from 'lucide-react';
-import { enCopy } from '../i18n/en';
+import { useI18n } from '../i18n/LanguageContext';
 import type {
   DepositRecord,
   LedgerEntry,
@@ -59,6 +59,7 @@ export function WalletView({
   onDepositQueued,
   onWithdrawalCreated,
 }: WalletViewProps) {
+  const { copy, tStatus, tChannel, tDynamic } = useI18n();
   const safeDeposits = toSafeArray<DepositRecord>(deposits);
   const safeWithdrawals = toSafeArray<WithdrawalRequest>(withdrawals);
   const safeLedger = toSafeArray<LedgerEntry>(ledger);
@@ -179,11 +180,11 @@ export function WalletView({
 
   if (!user || (!authToken && user.authProvider !== 'google')) {
     return (
-      <section className="mx-auto max-w-[600px] px-6 py-16">
-        <div className="rounded-2xl border border-white/10 bg-[#13201A] p-8 text-center">
-          <h1 className="font-display text-2xl font-bold text-[#F3F6F4]">{enCopy.wallet.title}</h1>
+      <section className="mx-auto max-w-[600px] px-4 sm:px-6 py-12 sm:py-16">
+        <div className="rounded-2xl border border-white/10 bg-[#13201A] p-6 sm:p-8 text-center">
+          <h1 className="font-display text-2xl font-bold text-[#F3F6F4]">{copy.wallet.title}</h1>
           <p className="mt-2 text-sm text-[#A3B3AA]">
-            Sign in with your phone number and password to deposit ETB, view your ledger, or request withdrawals.
+            {copy.wallet.signInPrompt}
           </p>
           <button
             type="button"
@@ -191,7 +192,7 @@ export function WalletView({
             className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-5 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer"
           >
             <LogIn className="h-4 w-4" />
-            Login or Register
+            {copy.wallet.loginOrRegister}
           </button>
         </div>
       </section>
@@ -206,7 +207,7 @@ export function WalletView({
 
   const runAnalyzeForDataUrl = async (dataUrl: string) => {
     if (!authToken) {
-      setOcrError('Session syncing — enter Transaction Reference ID below or wait a moment.');
+      setOcrError(copy.wallet.errSessionSyncing);
       return;
     }
     setAnalyzing(true);
@@ -229,7 +230,7 @@ export function WalletView({
 
       if (!res.ok || !data.extraction) {
         setOcrError(
-          data.error || 'Unable to auto-scan screenshot. Enter Transaction Reference ID below.'
+          data.error ? tDynamic(data.error) : copy.wallet.errOcrFailed
         );
         return;
       }
@@ -246,9 +247,7 @@ export function WalletView({
         setPaymentMethod(data.extraction.paymentMethod);
       }
     } catch {
-      setOcrError(
-        'Network error while scanning screenshot. You can enter the Transaction Reference ID below.'
-      );
+      setOcrError(copy.wallet.errOcrNetwork);
     } finally {
       setAnalyzing(false);
     }
@@ -343,11 +342,11 @@ export function WalletView({
     try {
       if (user.authProvider === 'google') {
         if (!Number.isFinite(amountNum) || amountNum < config.minDepositETB) {
-          setOcrError(`Minimum deposit is ${config.minDepositETB} ETB.`);
+          setOcrError(`${copy.wallet.errMinDepositPrefix} ${config.minDepositETB} ETB.`);
           return;
         }
         if (amountNum > config.maxDepositETB) {
-          setOcrError(`Maximum deposit is ${config.maxDepositETB.toLocaleString()} ETB.`);
+          setOcrError(`${copy.wallet.errMaxDepositPrefix} ${config.maxDepositETB.toLocaleString()} ETB.`);
           return;
         }
 
@@ -401,18 +400,20 @@ export function WalletView({
             screenshotProvider: finalProvider,
           });
         } catch (fsErr) {
-          const msg = fsErr instanceof Error ? fsErr.message : 'Failed to submit deposit.';
+          const msg = fsErr instanceof Error ? fsErr.message : copy.wallet.errDepositSubmit;
           if (msg.includes('already been used')) {
             setDuplicateDetected(true);
+            setOcrError(copy.wallet.duplicateTxError);
+          } else {
+            setOcrError(tDynamic(msg));
           }
-          setOcrError(msg);
           return;
         }
 
         setDepositSuccess(
           finalReceiptUrl
-            ? 'Receipt and Transaction Reference ID saved to Firestore Admin Queue. Your Available Balance will update immediately upon verification.'
-            : 'Transaction Reference ID saved to Firestore Admin Queue. Your Available Balance will update immediately upon verification.'
+            ? copy.wallet.depositSavedWithReceipt
+            : copy.wallet.depositSavedManual
         );
         setScreenshotDataUrl('');
         setUploadedUrl('');
@@ -453,7 +454,7 @@ export function WalletView({
         if (res.status === 409) {
           setDuplicateDetected(true);
         }
-        setOcrError(data.error || 'Failed to submit deposit.');
+        setOcrError(data.error ? tDynamic(data.error) : copy.wallet.errDepositSubmit);
         return;
       }
 
@@ -462,8 +463,8 @@ export function WalletView({
       }
       setDepositSuccess(
         attachedScreenshot
-          ? 'Receipt and Transaction Reference ID sent to the Admin Deposits & OCR queue. Your Available Balance will update immediately upon verification.'
-          : 'Transaction Reference ID sent directly to the Admin Deposits & OCR queue. Your Available Balance will update immediately upon verification.'
+          ? copy.wallet.depositSentWithReceipt
+          : copy.wallet.depositSentManual
       );
       setScreenshotDataUrl('');
       setUploadedUrl('');
@@ -472,7 +473,7 @@ export function WalletView({
       setManualTxCode('');
       setDuplicateDetected(false);
     } catch {
-      setOcrError('Network error while submitting deposit.');
+      setOcrError(copy.wallet.errDepositNetwork);
     } finally {
       setSubmittingDeposit(false);
     }
@@ -488,17 +489,17 @@ export function WalletView({
       if (user.authProvider === 'google') {
         const amount = Math.round(Number(withdrawAmount) * 100) / 100;
         if (!Number.isFinite(amount) || amount < config.minDepositETB) {
-          setWithdrawError(`Minimum withdrawal is ${config.minDepositETB} ETB.`);
+          setWithdrawError(`${copy.wallet.errMinWithdrawPrefix} ${config.minDepositETB} ETB.`);
           return;
         }
         const cleanAccount = payoutAccount.trim().slice(0, 40);
         const cleanHolder = (accountHolder.trim() || user.displayName).slice(0, 60);
         if (cleanAccount.length < 5) {
-          setWithdrawError('Please enter a valid payout phone number or bank account.');
+          setWithdrawError(copy.wallet.errWithdrawAccount);
           return;
         }
         if (cleanHolder.length < 2) {
-          setWithdrawError('Please enter a valid account holder full name.');
+          setWithdrawError(copy.wallet.errWithdrawHolder);
           return;
         }
 
@@ -522,7 +523,7 @@ export function WalletView({
         });
 
         setWithdrawSuccess(
-          `Withdrawal request for ${amount.toLocaleString()} ETB saved. Funds were deducted from your Available Balance and will automatically refund if not marked sent within 24 hours.`
+          `${copy.wallet.withdrawSuccessPrefix} ${amount.toLocaleString()} ETB ${copy.wallet.withdrawSuccessSuffix}`
         );
         if (!user.payoutSettings) {
           setPayoutAccount('');
@@ -551,7 +552,7 @@ export function WalletView({
       };
 
       if (!res.ok || !data.user) {
-        setWithdrawError(data.error || 'Withdrawal request failed.');
+        setWithdrawError(data.error ? tDynamic(data.error) : copy.wallet.errWithdrawFailed);
         return;
       }
 
@@ -561,14 +562,14 @@ export function WalletView({
         ledger: data.ledger ?? safeLedger,
       });
       setWithdrawSuccess(
-        `Withdrawal request for ${Number(withdrawAmount).toLocaleString()} ETB submitted. Funds were deducted from your Available Balance and will automatically refund if not marked sent within 24 hours.`
+        `${copy.wallet.withdrawSuccessPrefix} ${Number(withdrawAmount).toLocaleString()} ETB ${copy.wallet.withdrawSuccessSuffix}`
       );
       if (!user.payoutSettings) {
         setPayoutAccount('');
       }
     } catch (err) {
       setWithdrawError(
-        err instanceof Error ? err.message : 'Network error while submitting withdrawal.'
+        err instanceof Error ? tDynamic(err.message) : copy.wallet.errWithdrawNetwork
       );
     } finally {
       setSubmittingWithdraw(false);
@@ -576,33 +577,33 @@ export function WalletView({
   };
 
   return (
-    <section className="mx-auto max-w-[1200px] space-y-6 px-6 py-8">
+    <section className="mx-auto max-w-[1200px] space-y-6 px-4 sm:px-6 py-6 sm:py-8">
       {/* Wallet Header Summary */}
       <div className="flex flex-wrap items-end justify-between gap-6 border-b border-white/10 pb-6">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F6F4] sm:text-3xl">
-            {enCopy.wallet.title}
+            {copy.wallet.title}
           </h1>
           <p className="mt-1 text-sm text-[#A3B3AA]">
-            Deposit ETB via AI receipt scanning, or request payouts after the 2-hour cooldown clears.
+            {copy.wallet.subtitle}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-6 font-mono tabular-nums">
           <div>
-            <span className="block text-xs text-[#8E9F96]">Available Balance</span>
+            <span className="block text-xs text-[#8E9F96]">{copy.wallet.availableBalance}</span>
             <span className="text-2xl font-bold text-[#D4AF37]">
               {user.balanceETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
             </span>
           </div>
           <div>
-            <span className="block text-xs text-[#8E9F96]">In Match Escrow</span>
+            <span className="block text-xs text-[#8E9F96]">{copy.wallet.inMatchEscrow}</span>
             <span className="text-lg font-semibold text-[#E5ECE8]">
               {user.lockedStakeETB.toLocaleString()} ETB
             </span>
           </div>
           <div>
-            <span className="block text-xs text-[#8E9F96]">Pending Withdrawals</span>
+            <span className="block text-xs text-[#8E9F96]">{copy.wallet.pendingWithdrawals}</span>
             <span
               data-testid="wallet-pending-withdrawal-balance"
               className="text-lg font-semibold text-[#FDE047]"
@@ -617,12 +618,12 @@ export function WalletView({
       </div>
 
       {/* Segmented Wallet Tabs */}
-      <div className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-[#13201A] p-1">
+      <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#13201A] p-1">
         {(
           [
-            { id: 'deposit', label: enCopy.wallet.tabDeposit },
-            { id: 'withdraw', label: enCopy.wallet.tabWithdraw },
-            { id: 'ledger', label: enCopy.wallet.tabHistory },
+            { id: 'deposit', label: copy.wallet.tabDeposit },
+            { id: 'withdraw', label: copy.wallet.tabWithdraw },
+            { id: 'ledger', label: copy.wallet.tabHistory },
           ] as const
         ).map((item) => (
           <button
@@ -645,14 +646,14 @@ export function WalletView({
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
           <form
             onSubmit={handleSubmitDeposit}
-            className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-7"
+            className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-7"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-                Upload Payment Screenshot
+                {copy.wallet.uploadTitle}
               </h2>
               <span className="font-mono text-xs text-[#8E9F96] tabular-nums">
-                {enCopy.wallet.minMaxNote}: {config.minDepositETB} –{' '}
+                {copy.wallet.minMaxNote}: {config.minDepositETB} –{' '}
                 {config.maxDepositETB.toLocaleString()} ETB
               </span>
             </div>
@@ -660,7 +661,7 @@ export function WalletView({
             {/* Quick Amount Presets */}
             <div className="space-y-2">
               <label className="block text-xs font-medium text-[#CBD5CF]">
-                Deposit Amount (ETB)
+                {copy.wallet.depositAmountLabel}
               </label>
               <div className="flex flex-wrap gap-2">
                 {[100, 200, 500, 1000, 2500].map((amt) => (
@@ -692,24 +693,25 @@ export function WalletView({
             {/* Payment Method */}
             <div className="space-y-2">
               <label className="block text-xs font-medium text-[#CBD5CF]">
-                Payment Channel
+                {copy.wallet.paymentChannelLabel}
               </label>
               <select
                 value={paymentMethod}
                 onChange={(e) => setPaymentMethod(e.target.value)}
                 className="w-full rounded-lg border border-white/15 bg-[#0E1814] px-3.5 py-2.5 text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
               >
-                <option value="Telebirr">Telebirr (0911-240-880 · Addis Escrow)</option>
-                <option value="CBE Birr">CBE Birr (1000382910421 · Addis Escrow)</option>
-                <option value="Bank Transfer">Bank Transfer (Awash / Abyssinia)</option>
+                <option value="Telebirr">{copy.wallet.channelTelebirrDesc}</option>
+                <option value="CBE Birr">{copy.wallet.channelCbeBirrDesc}</option>
+                <option value="Bank Transfer">{copy.wallet.channelBankDesc}</option>
               </select>
             </div>
 
             {/* Upload Dropzone + Demo Receipt Triggers (Optional when entering Reference ID manually) */}
             <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-[#CBD5CF]">
-                  {enCopy.wallet.uploadLabel} <span className="text-[#8E9F96]">(Optional if entering ID below)</span>
+                  {copy.wallet.uploadLabel}{' '}
+                  <span className="text-[#8E9F96]">{copy.wallet.optionalManualHint}</span>
                 </label>
                 {screenshotDataUrl && (
                   <button
@@ -723,17 +725,17 @@ export function WalletView({
                     }}
                     className="text-xs text-[#8E9F96] hover:text-[#FCA5A5] transition-colors cursor-pointer"
                   >
-                    Remove Screenshot
+                    {copy.wallet.removeScreenshot}
                   </button>
                 )}
               </div>
               <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-white/20 bg-[#0E1814] p-5 text-center hover:border-[#D4AF37]/60 transition-colors">
                 <Upload className="h-6 w-6 text-[#D4AF37]" />
                 <span className="mt-2 text-sm font-medium text-[#E5ECE8]">
-                  Choose PNG, JPEG, or WebP payment receipt
+                  {copy.wallet.chooseFileHint}
                 </span>
                 <span className="mt-1 text-xs text-[#8E9F96]">
-                  AI OCR extracts CBE FT numbers (FT...) and Telebirr Ref IDs (CI... / R...) automatically
+                  {copy.wallet.ocrHint}
                 </span>
                 <input
                   type="file"
@@ -750,23 +752,23 @@ export function WalletView({
                   <div className="flex items-center gap-3">
                     <img
                       src={uploadedUrl || screenshotDataUrl}
-                      alt="Uploaded payment screenshot preview"
+                      alt={copy.wallet.receiptAttached}
                       className="h-16 w-12 rounded border border-white/15 object-cover"
                     />
                     <div>
                       <p className="text-xs font-semibold text-[#F3F6F4]">
                         {uploadingImage
-                          ? 'Uploading receipt screenshot...'
+                          ? copy.wallet.uploadingReceipt
                           : uploadProvider === 'cloudinary'
-                            ? 'Uploaded to Cloudinary'
-                            : 'Receipt Screenshot Attached'}
+                            ? copy.wallet.uploadedCloudinary
+                            : copy.wallet.receiptAttached}
                       </p>
                       <p className="text-xs text-[#8E9F96]">
                         {analyzing
-                          ? 'Extracting CBE / Telebirr Reference ID...'
+                          ? copy.wallet.extractingRef
                           : ocrResult
-                            ? `${ocrResult.amountETB ? `${ocrResult.amountETB} ETB` : 'Amount manual'} · ${ocrResult.paymentMethod}`
-                            : 'Click scan or verify the Reference ID below'}
+                            ? `${ocrResult.amountETB ? `${ocrResult.amountETB} ETB` : copy.wallet.amountManual} · ${tChannel(ocrResult.paymentMethod)}`
+                            : copy.wallet.clickScanHint}
                       </p>
                     </div>
                   </div>
@@ -777,7 +779,7 @@ export function WalletView({
                     className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <ScanSearch className="h-4 w-4" />
-                    {analyzing ? 'Scanning Receipt...' : enCopy.wallet.analyzeBtn}
+                    {analyzing ? copy.wallet.scanningReceipt : copy.wallet.analyzeBtn}
                   </button>
                 </div>
               </div>
@@ -789,19 +791,19 @@ export function WalletView({
                 htmlFor="cbe-telebirr-ref-input"
                 className="block text-xs font-medium text-[#CBD5CF]"
               >
-                Enter Transaction Reference ID (CBE FT Number or Telebirr Ref)
+                {copy.wallet.refInputLabel}
               </label>
               <input
                 id="cbe-telebirr-ref-input"
                 type="text"
                 required
                 minLength={5}
-                placeholder="e.g. FT231048921 (CBE) or CI26991042R (Telebirr)"
+                placeholder={copy.wallet.refInputPlaceholder}
                 value={manualTxCode}
                 onChange={(e) => {
                   setManualTxCode(e.target.value.toUpperCase());
                   setDuplicateDetected(false);
-                  if (ocrError === 'This CBE / Telebirr Transaction ID has already been used.') {
+                  if (ocrError === copy.wallet.duplicateTxError) {
                     setOcrError(null);
                   }
                 }}
@@ -812,38 +814,42 @@ export function WalletView({
                 }`}
               />
               <p className="text-[11px] text-[#8E9F96]">
-                Submit either by uploading a screenshot above OR by entering your CBE (<span className="font-mono text-[#CBD5CF]">FT...</span>) or Telebirr (<span className="font-mono text-[#CBD5CF]">CI... / R...</span>) Transaction ID directly.
+                {copy.wallet.refInputHelpPrefix}
+                <span className="font-mono text-[#CBD5CF]">FT...</span>
+                {copy.wallet.refInputHelpMid}
+                <span className="font-mono text-[#CBD5CF]">CI... / R...</span>
+                {copy.wallet.refInputHelpSuffix}
               </p>
             </div>
 
             {duplicateDetected && (
               <div className="flex items-start gap-2 rounded-xl border border-[#DC2626]/50 bg-[#DC2626]/15 p-3.5 text-xs font-medium text-[#FCA5A5]">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>This CBE / Telebirr Transaction ID has already been used.</span>
+                <span>{copy.wallet.duplicateTxError}</span>
               </div>
             )}
 
-            {ocrError &&
-              ocrError !== 'This CBE / Telebirr Transaction ID has already been used.' && (
-                <div className="rounded-xl border border-[#DC2626]/40 bg-[#DC2626]/10 p-4 text-xs text-[#FCA5A5]">
-                  <div className="flex items-start gap-2">
-                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                    <p>{ocrError}</p>
-                  </div>
+            {ocrError && ocrError !== copy.wallet.duplicateTxError && (
+              <div className="rounded-xl border border-[#DC2626]/40 bg-[#DC2626]/10 p-4 text-xs text-[#FCA5A5]">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <p>{ocrError}</p>
                 </div>
-              )}
+              </div>
+            )}
 
             {ocrResult && !duplicateDetected && (
               <div className="space-y-2 rounded-xl border border-white/15 bg-[#0E1814] p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[#D4AF37]">
-                    AI OCR Extracted Details ({ocrResult.confidence} Confidence)
+                    {copy.wallet.ocrDetailsTitle} ({tStatus(ocrResult.confidence)}{' '}
+                    {copy.wallet.confidenceWord})
                   </span>
                   <span className="text-xs font-semibold text-[#4ADE80]">
-                    Unique Code Verified
+                    {copy.wallet.uniqueVerified}
                   </span>
                 </div>
-                <p className="text-xs text-[#A3B3AA]">{ocrResult.paymentDetails}</p>
+                <p className="text-xs text-[#A3B3AA]">{tDynamic(ocrResult.paymentDetails)}</p>
               </div>
             )}
 
@@ -865,25 +871,25 @@ export function WalletView({
               className="w-full rounded-lg bg-[#D4AF37] px-5 py-3 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:cursor-not-allowed disabled:opacity-45 transition-colors cursor-pointer"
             >
               {submittingDeposit
-                ? 'Submitting to Admin Queue...'
+                ? copy.wallet.submittingDeposit
                 : uploadingImage
-                  ? 'Uploading Screenshot...'
-                  : enCopy.wallet.submitDepositBtn}
+                  ? copy.wallet.uploadingScreenshot
+                  : copy.wallet.submitDepositBtn}
             </button>
           </form>
 
           {/* Right Column: User Deposit Submissions */}
-          <div className="rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-5">
+          <div className="rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-5">
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Your Deposit Queue
+              {copy.wallet.depositQueueTitle}
             </h2>
             <p className="mt-1 text-xs text-[#8E9F96]">
-              Submitted receipts enter the Admin Deposits &amp; OCR queue and update immediately once Verified or Rejected.
+              {copy.wallet.depositQueueHint}
             </p>
             <div className="mt-4 space-y-3">
               {safeDeposits.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#8E9F96]">
-                  No deposits submitted yet.
+                  {copy.wallet.noDepositsYet}
                 </p>
               ) : (
                 safeDeposits.map((dep) => (
@@ -895,7 +901,7 @@ export function WalletView({
                       {dep.screenshotDataUrl && (
                         <img
                           src={dep.screenshotDataUrl}
-                          alt={`Receipt ${dep.transactionCode}`}
+                          alt={dep.transactionCode}
                           className="h-11 w-9 rounded border border-white/15 object-cover shrink-0"
                         />
                       )}
@@ -904,7 +910,7 @@ export function WalletView({
                           {dep.requestedAmountETB.toLocaleString()} ETB
                         </p>
                         <p className="truncate font-mono text-xs text-[#8E9F96]">
-                          {dep.transactionCode} · {dep.paymentMethod}
+                          {dep.transactionCode} · {tChannel(dep.paymentMethod)}
                         </p>
                         <p className="text-[11px] text-[#73857C] tabular-nums">
                           {new Date(dep.createdAt).toLocaleString([], {
@@ -913,7 +919,7 @@ export function WalletView({
                             hour: '2-digit',
                             minute: '2-digit',
                           })}
-                          {dep.adminNote ? ` · ${dep.adminNote}` : ''}
+                          {dep.adminNote ? ` · ${tDynamic(dep.adminNote)}` : ''}
                         </p>
                       </div>
                     </div>
@@ -926,7 +932,7 @@ export function WalletView({
                             : 'text-[#FDE047]'
                       }`}
                     >
-                      {dep.status}
+                      {tStatus(dep.status)}
                     </span>
                   </div>
                 ))
@@ -939,27 +945,29 @@ export function WalletView({
       {/* TAB 2: WITHDRAWAL WITH 2-HOUR COOLDOWN */}
       {tab === 'withdraw' && (
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-          <div className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-7">
-            <div className="flex items-center justify-between">
+          <div className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-                Request ETB Withdrawal
+                {copy.wallet.requestWithdrawalTitle}
               </h2>
               <span className="font-mono text-xs text-[#8E9F96] tabular-nums">
-                Available: {user.balanceETB.toLocaleString()} ETB
+                {copy.wallet.availableShort} {user.balanceETB.toLocaleString()} ETB
               </span>
             </div>
 
             {isCooldownActive ? (
               <div className="rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/10 p-6">
                 <div className="flex items-center gap-2.5 text-[#FDE047]">
-                  <Clock className="h-5 w-5" />
+                  <Clock className="h-5 w-5 shrink-0" />
                   <h3 className="font-display text-base font-semibold">
-                    {enCopy.wallet.cooldownTitle}
+                    {copy.wallet.cooldownTitle}
                   </h3>
                 </div>
-                <p className="mt-2 text-sm text-[#CBD5CF]">{enCopy.wallet.cooldownHint}</p>
+                <p className="mt-2 text-sm text-[#CBD5CF]">{copy.wallet.cooldownHint}</p>
                 <div className="mt-4 rounded-lg border border-[#F59E0B]/30 bg-[#0A110E] p-4 text-center">
-                  <span className="block text-xs text-[#8E9F96]">Time Remaining Until Unlock</span>
+                  <span className="block text-xs text-[#8E9F96]">
+                    {copy.wallet.timeRemainingUnlock}
+                  </span>
                   <span className="mt-1 block font-mono text-3xl font-bold text-[#FDE047] tabular-nums">
                     {formatCountdown(cooldownRemainingMs)}
                   </span>
@@ -968,7 +976,9 @@ export function WalletView({
             ) : (
               <div className="flex items-center gap-2 rounded-xl border border-[#16A34A]/35 bg-[#16A34A]/10 px-4 py-3 text-xs font-medium text-[#86EFAC]">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{enCopy.wallet.withdrawReady} — 2-hour post-deposit rule satisfied.</span>
+                <span>
+                  {copy.wallet.withdrawReady} — {copy.wallet.withdrawReadyRule}
+                </span>
               </div>
             )}
 
@@ -976,7 +986,7 @@ export function WalletView({
               {(user.payoutSettings?.telebirr || user.payoutSettings?.cbe) && (
                 <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-[#0E1814] p-3">
                   <span className="text-[11px] font-medium text-[#8E9F96]">
-                    Saved Payout Accounts:
+                    {copy.wallet.savedPayoutAccounts}
                   </span>
                   {user.payoutSettings?.telebirr && (
                     <button
@@ -1012,7 +1022,7 @@ export function WalletView({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-medium text-[#CBD5CF]">
-                    Amount (ETB)
+                    {copy.wallet.amountLabel}
                   </label>
                   <input
                     type="number"
@@ -1027,7 +1037,7 @@ export function WalletView({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#CBD5CF]">
-                    Payout Channel
+                    {copy.wallet.payoutChannelLabel}
                   </label>
                   <select
                     value={payoutMethod}
@@ -1037,8 +1047,8 @@ export function WalletView({
                   >
                     <option value="Telebirr">Telebirr</option>
                     <option value="CBE Birr">CBE Birr</option>
-                    <option value="CBE Bank">Commercial Bank of Ethiopia (CBE)</option>
-                    <option value="Awash Bank">Awash Bank</option>
+                    <option value="CBE Bank">{copy.wallet.channelCbeBankLabel}</option>
+                    <option value="Awash Bank">{copy.wallet.channelAwashLabel}</option>
                   </select>
                 </div>
               </div>
@@ -1046,11 +1056,11 @@ export function WalletView({
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-medium text-[#CBD5CF]">
-                    Phone / Account Number
+                    {copy.wallet.phoneOrAccountLabel}
                   </label>
                   <input
                     type="text"
-                    placeholder="09XXXXXXXX or CBE 1000..."
+                    placeholder={copy.wallet.phoneOrAccountPlaceholder}
                     value={payoutAccount}
                     onChange={(e) => setPayoutAccount(e.target.value)}
                     disabled={isCooldownActive}
@@ -1060,7 +1070,7 @@ export function WalletView({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#CBD5CF]">
-                    Account Holder Full Name
+                    {copy.wallet.accountHolderLabel}
                   </label>
                   <input
                     type="text"
@@ -1074,8 +1084,7 @@ export function WalletView({
               </div>
 
               <p className="text-[11px] text-amber-300/90">
-                Reminder: Enter an account holder full name that matches your Telebirr or CBE bank
-                account for smooth payout processing.
+                {copy.wallet.accountHolderReminder}
               </p>
 
               {withdrawError && (
@@ -1096,25 +1105,25 @@ export function WalletView({
               >
                 <SendHorizontal className="h-4 w-4" />
                 {isCooldownActive
-                  ? `Locked (${formatCountdown(cooldownRemainingMs)})`
+                  ? `${copy.wallet.lockedPrefix} (${formatCountdown(cooldownRemainingMs)})`
                   : submittingWithdraw
-                    ? 'Submitting...'
-                    : enCopy.wallet.submitWithdrawBtn}
+                    ? copy.wallet.submittingWithdraw
+                    : copy.wallet.submitWithdrawBtn}
               </button>
             </form>
           </div>
 
-          <div className="rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-5">
+          <div className="rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-5">
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Withdrawal Requests
+              {copy.wallet.withdrawalRequestsTitle}
             </h2>
             <p className="mt-1 text-xs text-[#8E9F96]">
-              Amounts are held immediately upon submission and auto-refund to Available Balance if not sent within 24 hours.
+              {copy.wallet.withdrawalRequestsHint}
             </p>
             <div className="mt-4 space-y-3">
               {safeWithdrawals.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#8E9F96]">
-                  No withdrawal requests submitted yet.
+                  {copy.wallet.noWithdrawalsYet}
                 </p>
               ) : (
                 safeWithdrawals.map((wd) => {
@@ -1123,10 +1132,10 @@ export function WalletView({
                   const remainingRefundMs = Math.max(0, refundDeadline - now);
                   const statusLabel =
                     wd.status === 'Approved'
-                      ? 'Sent'
+                      ? copy.wallet.sentStatus
                       : wd.status === 'Rejected'
-                        ? 'Rejected · Refunded'
-                        : wd.status;
+                        ? copy.wallet.rejectedRefundedStatus
+                        : tStatus(wd.status);
 
                   return (
                     <div
@@ -1138,7 +1147,7 @@ export function WalletView({
                           {wd.amountETB.toLocaleString()} ETB
                         </p>
                         <p className="truncate font-mono text-xs text-[#8E9F96]">
-                          {wd.payoutMethod} · {wd.payoutAccount}
+                          {tChannel(wd.payoutMethod)} · {wd.payoutAccount}
                         </p>
                         <p className="text-[11px] text-[#73857C] tabular-nums">
                           {new Date(wd.createdAt).toLocaleString([], {
@@ -1150,17 +1159,18 @@ export function WalletView({
                         </p>
                         {wd.status === 'Pending' && (
                           <p className="font-mono text-[11px] text-[#FDE047] tabular-nums">
-                            Auto-refunds in {formatCountdown(remainingRefundMs)} if not sent
+                            {copy.wallet.autoRefundsInPrefix} {formatCountdown(remainingRefundMs)}{' '}
+                            {copy.wallet.autoRefundsInSuffix}
                           </p>
                         )}
                         {wd.status === 'Expired / Refunded' && (
                           <p className="text-[11px] text-[#4ADE80]">
-                            24h window expired · Returned to Available Balance
+                            {copy.wallet.expiredReturnedNote}
                           </p>
                         )}
                         {wd.status === 'Rejected' && (
                           <p className="text-[11px] text-[#FCA5A5]">
-                            Returned to Available Balance
+                            {copy.wallet.rejectedReturnedNote}
                           </p>
                         )}
                       </div>
@@ -1194,30 +1204,30 @@ export function WalletView({
 
       {/* TAB 3: LEDGER */}
       {tab === 'ledger' && (
-        <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#13201A]">
+        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A]">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
               <tr>
-                <th className="px-4 py-3 font-medium">Description</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium text-right">Amount</th>
-                <th className="px-4 py-3 font-medium text-right">Time</th>
+                <th className="px-4 py-3 font-medium">{copy.wallet.ledgerColDesc}</th>
+                <th className="px-4 py-3 font-medium">{copy.wallet.ledgerColStatus}</th>
+                <th className="px-4 py-3 font-medium text-right">{copy.wallet.ledgerColAmount}</th>
+                <th className="px-4 py-3 font-medium text-right">{copy.wallet.ledgerColTime}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5">
               {safeLedger.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="px-4 py-8 text-center text-[#8E9F96]">
-                    No wallet transactions recorded yet.
+                    {copy.wallet.noLedgerYet}
                   </td>
                 </tr>
               ) : (
                 safeLedger.map((item) => (
                   <tr key={item.id} className="hover:bg-white/[0.02]">
-                    <td className="px-4 py-3 text-[#E5ECE8]">{item.description}</td>
-                    <td className="px-4 py-3 text-[#A3B3AA]">{item.status}</td>
+                    <td className="px-4 py-3 text-[#E5ECE8]">{tDynamic(item.description)}</td>
+                    <td className="px-4 py-3 text-[#A3B3AA]">{tStatus(item.status)}</td>
                     <td
-                      className={`px-4 py-3 text-right font-mono font-semibold tabular-nums ${
+                      className={`px-4 py-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
                         item.amountETB > 0
                           ? 'text-[#4ADE80]'
                           : item.amountETB < 0
@@ -1227,7 +1237,7 @@ export function WalletView({
                     >
                       {item.amountETB > 0 ? `+${item.amountETB}` : item.amountETB} ETB
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-[#8E9F96] tabular-nums">
+                    <td className="px-4 py-3 text-right font-mono text-[#8E9F96] tabular-nums whitespace-nowrap">
                       {new Date(item.createdAt).toLocaleTimeString([], {
                         hour: '2-digit',
                         minute: '2-digit',

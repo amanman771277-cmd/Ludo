@@ -11,7 +11,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { enCopy } from '../i18n/en';
+import { useI18n } from '../i18n/LanguageContext';
 import type { ChallengeInvite, SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
 import { toSafeArray } from '../services/dbMappers';
@@ -47,7 +47,7 @@ export function LobbyView({
   onRespondChallenge,
   onOpenWalletDeposit,
 }: LobbyViewProps) {
-
+  const { copy } = useI18n();
   const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
   const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier);
   const safeIncomingChallenges = toSafeArray<ChallengeInvite>(incomingChallenges);
@@ -66,29 +66,30 @@ export function LobbyView({
     : 0;
 
   return (
-    <section className="mx-auto max-w-[1380px] space-y-8 px-6 py-8">
+    <section className="mx-auto max-w-[1380px] space-y-6 sm:space-y-8 px-4 sm:px-6 py-6 sm:py-8">
       {safeIncomingChallenges.map((chg) => (
         <div
           key={chg.id}
           className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D4AF37] bg-[#182922] p-5"
         >
-          <div>
+          <div className="min-w-0">
             <p className="font-display text-base font-bold text-[#F3F6F4]">
-              {enCopy.lobby.incomingTitle}: {chg.fromUserName}
+              {copy.lobby.incomingTitle}: {chg.fromUserName}
             </p>
             <p className="mt-1 font-mono text-xs text-[#D4AF37] tabular-nums">
-              Stake {chg.stakeETB} ETB · Pool {chg.stakeETB * 2} ETB · Winner Receives{' '}
+              {copy.lobby.stakeWord} {chg.stakeETB} ETB · {copy.lobby.poolWord}{' '}
+              {chg.stakeETB * 2} ETB · {copy.lobby.payoutLabel}{' '}
               {Math.round(chg.stakeETB * 2 * (1 - config.commissionRate))} ETB
             </p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => onRespondChallenge(chg.id, false)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-[#E5ECE8] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <X className="h-3.5 w-3.5" />
-              {enCopy.lobby.decline}
+              {copy.lobby.decline}
             </button>
             <button
               type="button"
@@ -96,7 +97,7 @@ export function LobbyView({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Check className="h-3.5 w-3.5" />
-              {enCopy.lobby.accept}
+              {copy.lobby.accept}
             </button>
           </div>
         </div>
@@ -105,37 +106,43 @@ export function LobbyView({
       <div className="relative overflow-hidden rounded-2xl border border-[#D4AF37]/25 bg-[#111D17]">
         <img
           src="/src/assets/images/lounge_emerald_felt_1795462615902.jpg"
-          alt="Luxury emerald felt Ludo lounge table"
+          alt={copy.lobby.loungeImageAlt}
           referrerPolicy="no-referrer"
           className="absolute inset-0 h-full w-full object-cover opacity-35"
         />
-        <div className="relative bg-gradient-to-r from-[#0A110E]/95 via-[#0A110E]/85 to-[#0A110E]/65 p-6 sm:p-8">
+        <div className="relative bg-gradient-to-r from-[#0A110E]/95 via-[#0A110E]/85 to-[#0A110E]/65 p-5 sm:p-8">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-center">
             <div className={user ? 'lg:col-span-12' : 'lg:col-span-7'}>
-              <h1 className="font-display text-3xl font-bold tracking-tight text-[#F3F6F4] sm:text-4xl text-balance">
-                {enCopy.lobby.title}
+              <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight text-[#F3F6F4] text-balance">
+                {copy.lobby.title}
               </h1>
               <p className="mt-2.5 max-w-2xl text-sm leading-relaxed text-[#CBD5CF]">
-                {enCopy.lobby.subtitle}
+                {copy.lobby.subtitle}
               </p>
-              <div className="mt-4 flex flex-wrap items-center gap-3 text-xs text-[#A3B3AA] font-mono tabular-nums">
-                <span>Min Deposit {config.minDepositETB} ETB</span>
+              <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[#A3B3AA] font-mono tabular-nums">
+                <span>
+                  {copy.lobby.minDeposit} {config.minDepositETB} ETB
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>Max Deposit {config.maxDepositETB.toLocaleString()} ETB</span>
+                <span>
+                  {copy.lobby.maxDeposit} {config.maxDepositETB.toLocaleString()} ETB
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>Platform Commission {Math.round(config.commissionRate * 100)}%</span>
+                <span>
+                  {copy.lobby.platformCommission} {Math.round(config.commissionRate * 100)}%
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>2h Withdrawal Cooldown</span>
+                <span>{copy.lobby.cooldownBadge}</span>
               </div>
             </div>
 
             {!user && (
               <div className="rounded-xl border border-[#D4AF37]/25 bg-[#0A110E]/90 p-5 lg:col-span-5">
                 <p className="font-display text-base font-bold text-[#F3F6F4]">
-                  Sign In to Join Matches
+                  {copy.lobby.signInToJoin}
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-[#A3B3AA]">
-                  Sign in to link your player profile, play real ETB stake matches, and receive a 600 ETB starter balance.
+                  {copy.lobby.signInToJoinHint}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <button
@@ -144,7 +151,7 @@ export function LobbyView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <LogIn className="h-3.5 w-3.5" />
-                    Sign In
+                    {copy.lobby.signIn}
                   </button>
                   <button
                     type="button"
@@ -152,7 +159,7 @@ export function LobbyView({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-[#F3F6F4] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <UserPlus className="h-3.5 w-3.5" />
-                    Register Account
+                    {copy.lobby.registerAccount}
                   </button>
                 </div>
               </div>
@@ -164,20 +171,20 @@ export function LobbyView({
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-            {enCopy.lobby.stakeTiersTitle}
+            {copy.lobby.stakeTiersTitle}
           </h2>
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#A3B3AA] tabular-nums">
             <span>
-              {enCopy.lobby.poolLabel}: <strong className="text-[#F3F6F4]">{poolETB} ETB</strong>
+              {copy.lobby.poolLabel}: <strong className="text-[#F3F6F4]">{poolETB} ETB</strong>
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              {enCopy.lobby.commissionLabel} ({Math.round(config.commissionRate * 100)}%):{' '}
+              {copy.lobby.commissionLabel} ({Math.round(config.commissionRate * 100)}%):{' '}
               <strong className="text-[#F3F6F4]">{commissionETB} ETB</strong>
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              {enCopy.lobby.payoutLabel}:{' '}
+              {copy.lobby.payoutLabel}:{' '}
               <strong className="text-[#D4AF37]">{winnerPayoutETB} ETB</strong>
             </span>
           </div>
@@ -196,7 +203,7 @@ export function LobbyView({
                 key={tier}
                 type="button"
                 onClick={() => onSelectTier(tier)}
-                className={`flex flex-col items-start rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+                className={`flex flex-col items-start rounded-xl border p-3.5 sm:p-4 text-left transition-colors cursor-pointer ${
                   isSelected
                     ? tierAffordable
                       ? 'border-[#D4AF37] bg-[#182922]'
@@ -206,18 +213,20 @@ export function LobbyView({
                       : 'border-white/10 bg-[#13201A]/85 hover:border-[#F59E0B]/45'
                 }`}
               >
-                <span className="font-mono text-lg font-bold text-[#F3F6F4] tabular-nums">
+                <span className="font-mono text-base sm:text-lg font-bold text-[#F3F6F4] tabular-nums">
                   {tier.toLocaleString()} ETB
                 </span>
                 <span className="mt-1 font-mono text-xs text-[#D4AF37] tabular-nums">
-                  Win {tierWin.toLocaleString()} ETB
+                  {copy.lobby.winPrefix} {tierWin.toLocaleString()} ETB
                 </span>
-                <div className="mt-2 flex w-full items-center justify-between gap-2 text-xs tabular-nums">
-                  <span className="text-[#8E9F96]">{onlineCount} online</span>
+                <div className="mt-2 flex w-full flex-wrap items-center justify-between gap-1 text-xs tabular-nums">
+                  <span className="text-[#8E9F96]">
+                    {onlineCount} {copy.lobby.onlineSuffix}
+                  </span>
                   {!tierAffordable && (
                     <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-[#FDE68A]">
                       <Lock className="h-3 w-3 shrink-0" />
-                      Low balance
+                      {copy.lobby.lowBalance}
                     </span>
                   )}
                 </div>
@@ -227,18 +236,16 @@ export function LobbyView({
         </div>
       </div>
 
-      <div className="rounded-2xl border border-white/10 bg-[#13201A] p-6">
+      <div className="rounded-2xl border border-white/10 bg-[#13201A] p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
           <div>
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              {activeTier.toLocaleString()} ETB Players Online
+              {activeTier.toLocaleString()} ETB · {copy.lobby.playersOnlineTitle}
             </h2>
-            <p className="mt-0.5 text-xs text-[#A3B3AA]">
-              Tap any player to send a head-to-head Play Request, or start immediately with the Club Bot.
-            </p>
+            <p className="mt-0.5 text-xs text-[#A3B3AA]">{copy.lobby.tierSubtitle}</p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             {insufficientBalance && (
               <button
                 type="button"
@@ -246,7 +253,7 @@ export function LobbyView({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Wallet className="h-3.5 w-3.5" />
-                Deposit
+                {copy.lobby.depositCta}
               </button>
             )}
             <button
@@ -254,7 +261,7 @@ export function LobbyView({
               disabled={insufficientBalance}
               title={
                 insufficientBalance
-                  ? `Deposit at least ${balanceShortfallETB.toLocaleString()} ETB more to play at this tier`
+                  ? `${copy.lobby.insufficientShortfallTitle} ${balanceShortfallETB.toLocaleString()} ETB ${copy.lobby.insufficientShortfallEnd}`
                   : undefined
               }
               onClick={() => (user ? onPlayBot(activeTier) : onOpenAuth('login'))}
@@ -265,7 +272,7 @@ export function LobbyView({
               }`}
             >
               {insufficientBalance ? <Lock className="h-3.5 w-3.5" /> : <Bot className="h-4 w-4" />}
-              {user ? enCopy.lobby.playBot : 'Login to Play'}
+              {user ? copy.lobby.playBot : copy.lobby.loginToPlay}
             </button>
           </div>
         </div>
@@ -280,18 +287,19 @@ export function LobbyView({
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#F59E0B]" />
               <div className="min-w-0">
                 <p className="font-display text-sm font-bold text-[#FDE68A]">
-                  {enCopy.lobby.insufficientBalance} for {activeTier.toLocaleString()} ETB Tier
+                  {copy.lobby.insufficientBalance} · {activeTier.toLocaleString()} ETB{' '}
+                  {copy.lobby.insufficientForTierSuffix}
                 </p>
                 <p className="mt-0.5 text-xs text-[#E5ECE8]/90 tabular-nums">
-                  Your current balance is{' '}
+                  {copy.lobby.yourBalanceIs}{' '}
                   <span className="font-mono font-semibold text-[#F3F6F4]">
                     {user.balanceETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
                   </span>
-                  . Deposit at least{' '}
+                  . {copy.lobby.insufficientShortfallTitle}{' '}
                   <span className="font-mono font-semibold text-[#FDE68A]">
                     {balanceShortfallETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
                   </span>{' '}
-                  more to send Play Requests.
+                  {copy.lobby.depositMoreToSend}
                 </p>
               </div>
             </div>
@@ -301,14 +309,15 @@ export function LobbyView({
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Wallet className="h-3.5 w-3.5" />
-              Deposit
+              {copy.lobby.depositCta}
             </button>
           </div>
         )}
 
         {safeOnlineInTier.length === 0 ? (
           <div className="py-10 text-center text-sm text-[#8E9F96]">
-            No other online players in this tier with ≥ {activeTier.toLocaleString()} ETB yet — challenge Addis Club Bot or invite a friend!
+            {copy.lobby.emptyTierPrefix} {activeTier.toLocaleString()} ETB{' '}
+            {copy.lobby.emptyTierSuffix}
           </div>
         ) : (
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
@@ -336,20 +345,22 @@ export function LobbyView({
                       </p>
                     </div>
                     <p className="mt-1 truncate font-mono text-xs text-[#8E9F96] tabular-nums">
-                      {opponent.handle} · {opponent.wins} wins ·{' '}
-                      {opponent.isBot ? 'Instant Sparring' : `${opponent.balanceETB.toLocaleString()} ETB`}
+                      {opponent.handle} · {opponent.wins} {copy.lobby.winsWord} ·{' '}
+                      {opponent.isBot
+                        ? copy.lobby.instantSparring
+                        : `${opponent.balanceETB.toLocaleString()} ETB`}
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       disabled={disabled}
                       title={
                         insufficientBalance
-                          ? `Insufficient balance (${user?.balanceETB.toLocaleString()} ETB) for ${activeTier.toLocaleString()} ETB stake`
+                          ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
                           : !oppCanAfford
-                            ? 'Opponent balance is below this stake tier'
+                            ? copy.lobby.opponentBelowTier
                             : undefined
                       }
                       onClick={() => {
@@ -374,17 +385,17 @@ export function LobbyView({
                       {alreadySent ? (
                         <>
                           <Send className="h-3.5 w-3.5" />
-                          {enCopy.lobby.requestSent}
+                          {copy.lobby.requestSent}
                         </>
                       ) : insufficientBalance ? (
                         <>
                           <Lock className="h-3.5 w-3.5" />
-                          {opponent.isBot ? 'Play Now' : 'Play Request'}
+                          {opponent.isBot ? copy.lobby.playNow : copy.lobby.playRequest}
                         </>
                       ) : (
                         <>
                           <Swords className="h-3.5 w-3.5" />
-                          {opponent.isBot ? 'Play Now' : 'Play Request'}
+                          {opponent.isBot ? copy.lobby.playNow : copy.lobby.playRequest}
                         </>
                       )}
                     </button>
@@ -396,7 +407,7 @@ export function LobbyView({
                         className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Wallet className="h-3.5 w-3.5" />
-                        Deposit
+                        {copy.lobby.depositCta}
                       </button>
                     )}
                   </div>

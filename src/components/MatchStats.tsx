@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useI18n } from '../i18n/LanguageContext';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
 import { toSafeArray } from '../services/dbMappers';
 
@@ -15,6 +16,7 @@ interface MatchStatsApiPayload {
 }
 
 export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsProps) {
+  const { copy } = useI18n();
   const [fetchedStats, setFetchedStats] = useState<UserMatchStats | null>(null);
   const [fetchedHistory, setFetchedHistory] = useState<UserMatchRecord[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -49,11 +51,13 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
   }, [authToken, user.id, user.matchesPlayed, user.authProvider]);
 
   const metrics = useMemo(() => {
-    const history = toSafeArray<UserMatchRecord>(fetchedHistory ?? user.matchHistory);
+    const history = toSafeArray<UserMatchRecord>(fetchedHistory ?? user.matchHistory).filter(
+      (item): item is UserMatchRecord => Boolean(item && typeof item === 'object')
+    );
     const baseStats = fetchedStats ?? user.matchStats;
 
-    const historyWins = history.filter((m) => m.result === 'win').length;
-    const historyLosses = history.filter((m) => m.result === 'loss').length;
+    const historyWins = history.filter((m) => m?.result === 'win').length;
+    const historyLosses = history.filter((m) => m?.result === 'loss').length;
 
     const totalGames =
       history.length > 0
@@ -98,15 +102,17 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
         className="mt-3.5 border-t border-white/10 pt-3.5"
       >
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold text-[#E5ECE8]">Match Statistics</h3>
+          <h3 className="text-xs font-semibold text-[#E5ECE8]">{copy.stats.title}</h3>
           <span className="font-mono text-[11px] text-[#8E9F96] tabular-nums">
-            {loading ? 'Updating...' : `${metrics.wins}W · ${metrics.losses}L`}
+            {loading
+              ? copy.stats.updating
+              : `${metrics.wins}${copy.stats.winShort} · ${metrics.losses}${copy.stats.lossShort}`}
           </span>
         </div>
 
         <dl className="mt-2.5 grid grid-cols-4 gap-2">
           <div>
-            <dt className="text-[11px] text-[#8E9F96]">Games</dt>
+            <dt className="text-[11px] text-[#8E9F96]">{copy.stats.games}</dt>
             <dd
               data-testid="match-stats-total"
               className="mt-0.5 font-mono text-sm font-bold text-[#F3F6F4] tabular-nums"
@@ -116,7 +122,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div>
-            <dt className="text-[11px] text-[#8E9F96]">Wins</dt>
+            <dt className="text-[11px] text-[#8E9F96]">{copy.stats.wins}</dt>
             <dd
               data-testid="match-stats-wins"
               className="mt-0.5 font-mono text-sm font-bold text-[#4ADE80] tabular-nums"
@@ -126,7 +132,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div>
-            <dt className="text-[11px] text-[#8E9F96]">Losses</dt>
+            <dt className="text-[11px] text-[#8E9F96]">{copy.stats.losses}</dt>
             <dd
               data-testid="match-stats-losses"
               className="mt-0.5 font-mono text-sm font-bold text-[#FCA5A5] tabular-nums"
@@ -136,7 +142,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div>
-            <dt className="text-[11px] text-[#8E9F96]">Win Rate</dt>
+            <dt className="text-[11px] text-[#8E9F96]">{copy.stats.winRate}</dt>
             <dd
               data-testid="match-stats-winrate"
               className="mt-0.5 font-mono text-sm font-bold text-[#D4AF37] tabular-nums"
@@ -148,13 +154,13 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
 
         {metrics.latestMatch ? (
           <p className="mt-2.5 truncate text-[11px] text-[#8E9F96] tabular-nums">
-            Last match: {metrics.latestMatch.result === 'win' ? 'Won' : 'Lost'} vs{' '}
-            {metrics.latestMatch.opponentName} · {metrics.latestMatch.stakeETB} ETB stake
+            {copy.stats.lastMatch}{' '}
+            {metrics.latestMatch.result === 'win' ? copy.stats.wonWord : copy.stats.lostWord}{' '}
+            {copy.stats.vsWord} {metrics.latestMatch.opponentName || copy.arena.opponentFallback} ·{' '}
+            {(metrics.latestMatch.stakeETB ?? 0).toLocaleString()} {copy.stats.stakeSuffix}
           </p>
         ) : (
-          <p className="mt-2.5 text-[11px] text-[#8E9F96]">
-            Play a match in the lobby to start tracking your win rate.
-          </p>
+          <p className="mt-2.5 text-[11px] text-[#8E9F96]">{copy.stats.emptyCompactHint}</p>
         )}
       </div>
     );
@@ -162,24 +168,24 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
 
   return (
     <div data-testid="match-statistics" className="space-y-6">
-      <div className="animate-stat-enter rounded-2xl border border-white/10 bg-[#13201A] p-6">
+      <div className="animate-stat-enter rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-4">
           <div>
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Match Statistics
+              {copy.stats.title}
             </h2>
-            <p className="mt-0.5 text-xs text-[#8E9F96]">
-              Head-to-head performance metrics calculated from your completed match records.
-            </p>
+            <p className="mt-0.5 text-xs text-[#8E9F96]">{copy.stats.subtitle}</p>
           </div>
           <span className="font-mono text-xs text-[#A3B3AA] tabular-nums">
-            {loading ? 'Refreshing stats...' : `${metrics.wins}W · ${metrics.losses}L`}
+            {loading
+              ? copy.stats.refreshingStats
+              : `${metrics.wins}${copy.stats.winShort} · ${metrics.losses}${copy.stats.lossShort}`}
           </span>
         </div>
 
         <dl className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div className="animate-stat-enter rounded-xl border border-white/10 bg-[#0E1814]/85 p-4 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:border-[#D4AF37]/40 hover:bg-[#0E1814]">
-            <dt className="text-xs text-[#8E9F96]">Total Games</dt>
+            <dt className="text-xs text-[#8E9F96]">{copy.stats.totalGames}</dt>
             <dd
               data-testid="match-stats-total"
               className="mt-1 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums"
@@ -189,7 +195,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div className="animate-stat-enter [animation-delay:45ms] rounded-xl border border-white/10 bg-[#0E1814]/85 p-4 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:border-[#4ADE80]/40 hover:bg-[#0E1814]">
-            <dt className="text-xs text-[#8E9F96]">Wins</dt>
+            <dt className="text-xs text-[#8E9F96]">{copy.stats.wins}</dt>
             <dd
               data-testid="match-stats-wins"
               className="mt-1 font-mono text-2xl font-bold text-[#4ADE80] tabular-nums"
@@ -199,7 +205,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div className="animate-stat-enter [animation-delay:90ms] rounded-xl border border-white/10 bg-[#0E1814]/85 p-4 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:border-[#FCA5A5]/40 hover:bg-[#0E1814]">
-            <dt className="text-xs text-[#8E9F96]">Losses</dt>
+            <dt className="text-xs text-[#8E9F96]">{copy.stats.losses}</dt>
             <dd
               data-testid="match-stats-losses"
               className="mt-1 font-mono text-2xl font-bold text-[#FCA5A5] tabular-nums"
@@ -209,7 +215,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
           </div>
 
           <div className="animate-stat-enter [animation-delay:135ms] rounded-xl border border-white/10 bg-[#0E1814]/85 p-4 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:border-[#D4AF37]/50 hover:bg-[#0E1814]">
-            <dt className="text-xs text-[#8E9F96]">Win Percentage</dt>
+            <dt className="text-xs text-[#8E9F96]">{copy.stats.winPercentage}</dt>
             <dd
               data-testid="match-stats-winrate"
               className="mt-1 font-mono text-2xl font-bold text-[#D4AF37] tabular-nums"
@@ -221,8 +227,10 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
 
         <div className="mt-5 space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-[#8E9F96] font-mono tabular-nums">
-            <span>Win / Loss Ratio</span>
-            <span>{metrics.formattedWinRate} Win Rate</span>
+            <span>{copy.stats.winLossRatio}</span>
+            <span>
+              {metrics.formattedWinRate} {copy.stats.winRateSuffix}
+            </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-[#0E1814]">
             <div
@@ -234,64 +242,73 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
       </div>
 
       <div className="animate-stat-enter [animation-delay:120ms] overflow-hidden rounded-2xl border border-white/10 bg-[#13201A]">
-        <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
+        <div className="flex items-center justify-between border-b border-white/10 px-5 sm:px-6 py-4">
           <h3 className="font-display text-base font-semibold text-[#F3F6F4]">
-            Historical Match Records
+            {copy.stats.historicalRecords}
           </h3>
           <span className="font-mono text-xs text-[#8E9F96] tabular-nums">
-            {metrics.history.length} {metrics.history.length === 1 ? 'record' : 'records'}
+            {metrics.history.length}{' '}
+            {metrics.history.length === 1 ? copy.stats.recordSingular : copy.stats.recordPlural}
           </span>
         </div>
 
         {metrics.history.length === 0 ? (
           <p className="px-6 py-10 text-center text-xs text-[#8E9F96]">
-            No completed matches recorded yet. Start a match from the lobby to build your history.
+            {copy.stats.noHistoryYet}
           </p>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
                 <tr>
-                  <th className="px-6 py-3 font-medium">Opponent</th>
-                  <th className="px-6 py-3 font-medium text-right">Stake</th>
-                  <th className="px-6 py-3 font-medium">Outcome</th>
-                  <th className="px-6 py-3 font-medium text-right">Payout</th>
-                  <th className="px-6 py-3 font-medium text-right">Ended</th>
+                  <th className="px-4 sm:px-6 py-3 font-medium">{copy.stats.colOpponent}</th>
+                  <th className="px-4 sm:px-6 py-3 font-medium text-right">{copy.stats.colStake}</th>
+                  <th className="px-4 sm:px-6 py-3 font-medium">{copy.stats.colOutcome}</th>
+                  <th className="px-4 sm:px-6 py-3 font-medium text-right">{copy.stats.colPayout}</th>
+                  <th className="px-4 sm:px-6 py-3 font-medium text-right">{copy.stats.colEnded}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5 font-mono tabular-nums">
-                {metrics.history.slice(0, 25).map((rec) => (
-                  <tr key={rec.id} className="transition-colors duration-150 hover:bg-white/[0.04]">
-                    <td className="px-6 py-3 font-sans font-medium text-[#F3F6F4]">
-                      {rec.opponentName}
-                    </td>
-                    <td className="px-6 py-3 text-right text-[#CBD5CF]">
-                      {rec.stakeETB.toLocaleString()} ETB
-                    </td>
-                    <td
-                      className={`px-6 py-3 font-semibold ${
-                        rec.result === 'win' ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'
-                      }`}
+                {metrics.history.slice(0, 25).map((rec, idx) => {
+                  const stakeETB = typeof rec?.stakeETB === 'number' ? rec.stakeETB : 0;
+                  const payoutETB = typeof rec?.payoutETB === 'number' ? rec.payoutETB : 0;
+                  const endedAt = typeof rec?.endedAt === 'number' ? rec.endedAt : Date.now();
+                  return (
+                    <tr
+                      key={rec?.id ?? `match-rec-${idx}`}
+                      className="transition-colors duration-150 hover:bg-white/[0.04]"
                     >
-                      {rec.result === 'win' ? 'Win' : 'Loss'}
-                    </td>
-                    <td
-                      className={`px-6 py-3 text-right font-semibold ${
-                        rec.payoutETB > 0 ? 'text-[#D4AF37]' : 'text-[#73857C]'
-                      }`}
-                    >
-                      {rec.payoutETB > 0 ? `+${rec.payoutETB.toLocaleString()} ETB` : '0 ETB'}
-                    </td>
-                    <td className="px-6 py-3 text-right text-[#8E9F96] whitespace-nowrap">
-                      {new Date(rec.endedAt).toLocaleString([], {
-                        month: 'short',
-                        day: 'numeric',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="px-4 sm:px-6 py-3 font-sans font-medium text-[#F3F6F4]">
+                        {rec?.opponentName || copy.arena.opponentFallback}
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 text-right text-[#CBD5CF]">
+                        {stakeETB.toLocaleString()} ETB
+                      </td>
+                      <td
+                        className={`px-4 sm:px-6 py-3 font-semibold ${
+                          rec?.result === 'win' ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'
+                        }`}
+                      >
+                        {rec?.result === 'win' ? copy.stats.winLabel : copy.stats.lossLabel}
+                      </td>
+                      <td
+                        className={`px-4 sm:px-6 py-3 text-right font-semibold ${
+                          payoutETB > 0 ? 'text-[#D4AF37]' : 'text-[#73857C]'
+                        }`}
+                      >
+                        {payoutETB > 0 ? `+${payoutETB.toLocaleString()} ETB` : '0 ETB'}
+                      </td>
+                      <td className="px-4 sm:px-6 py-3 text-right text-[#8E9F96] whitespace-nowrap">
+                        {new Date(endedAt).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

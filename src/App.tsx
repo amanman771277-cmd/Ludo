@@ -9,14 +9,20 @@ import { ProfileView } from './components/ProfileView';
 import { AdminView, type AdminLoginPayload } from './components/AdminView';
 import { AuthModal, type AuthModalMode } from './components/AuthModal';
 import { auth, databaseBackend, isFirebaseConfigured } from './firebase';
+import { useI18n } from './i18n/LanguageContext';
 import {
+  bindRealtimeMatchSeatPresence,
+  claimRealtimeDisconnectTimeoutWin,
   clearUserActiveMatch,
   ensureDefaultSystemSettingsIfAdmin,
   formatFirestoreUserError,
+  getRealtimeServerNow,
   ingestAndMatchSmsLogInFirestore,
   isBootstrapAdminEmail,
+  isDesignatedAdminAccount,
   LOBBY_PRESENCE_TTL_MS,
   markLobbyPresenceOffline,
+  markRealtimeMatchSeatOffline,
   normalizeMatchState,
   reconcileExpiredWithdrawalsInFirestore,
   resolveGoogleRedirectResult,
@@ -83,6 +89,12 @@ function markSessionMatchFlag(prefix: string, matchId: string): void {
 }
 
 export default function App() {
+  const { copy, tDynamic } = useI18n();
+  const copyRef = useRef(copy);
+  copyRef.current = copy;
+  const tDynamicRef = useRef(tDynamic);
+  tDynamicRef.current = tDynamic;
+
   const [activeView, setActiveView] = useState<AppView>(() =>
     window.location.pathname.startsWith('/admin') ? 'admin' : 'lobby'
   );
@@ -155,6 +167,7 @@ export default function App() {
   const hasFirestoreConfigRef = useRef(false);
   const lastSyncedFirebaseKeyRef = useRef<string | null>(null);
   const lastServerResyncAtRef = useRef<number>(0);
+  const adminAutoRedirectedUidRef = useRef<string | null>(null);
   const lockPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const lockedMatchIdsRef = useRef<Set<string>>(new Set());
   const settledMatchIdsRef = useRef<Set<string>>(new Set());
@@ -177,7 +190,7 @@ export default function App() {
   const isAdminSession = Boolean((user?.isAdmin && adminToken) || isFirebaseAdmin);
 
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
-    setToast({ text, tone });
+    setToast({ text: tDynamicRef.current(text), tone });
   }, []);
 
   const openAuthModal = useCallback((mode: AuthModalMode = 'login') => {
@@ -401,20 +414,15 @@ export default function App() {
     };
   }, [showToast]);
 
-  // Firebase Auth & real-time user/admin Firestore subscriptions
+  // Firebase Auth & real-time user/admin subscriptions
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) return;
 
     let unsubUserListeners: Array<() => void> = [];
-    let unsubAdminListeners: (() => void) | null = null;
 
     const cleanupDataListeners = () => {
       for (const unsub of unsubUserListeners) unsub();
       unsubUserListeners = [];
-      if (unsubAdminListeners) {
-        unsubAdminListeners();
-        unsubAdminListeners = null;
-      }
     };
 
     const syncFirebaseProfileToServer = async (profile: UserProfile, adminFlag: boolean) => {
@@ -480,6 +488,7 @@ export default function App() {
       cleanupDataListeners();
 
       if (!fbUser) {
+        adminAutoRedirectedUidRef.current = null;
         setFirebaseUser(null);
         setPendingGoogleUser(null);
         setIsFirebaseAdmin(false);
@@ -505,19 +514,8 @@ export default function App() {
 
       setFirebaseUser(fbUser);
       setAuthFlowError(null);
-      const adminFlag = isBootstrapAdminEmail(fbUser.email);
-      setIsFirebaseAdmin(adminFlag);
-
-      if (adminFlag) {
-        void ensureDefaultSystemSettingsIfAdmin(true);
-        unsubAdminListeners = subscribeAdminDashboardCollections({
-          onDeposits: setAdminDeposits,
-          onWithdrawals: setAdminWithdrawals,
-          onUsers: setAdminAllUsers,
-          onSmsLogs: setAdminSmsLogs,
-          onRecentMatches: setAdminRecentMatches,
-        });
-      }
+      const emailAdminFlag = isBootstrapAdminEmail(fbUser.email);
+      setIsFirebaseAdmin(emailAdminFlag);
 
       const unsubProfile = subscribeUserProfile(
         fbUser.uid,
@@ -534,8 +532,13 @@ export default function App() {
             return;
           }
 
+          const effectiveAdmin = Boolean(
+            emailAdminFlag || isDesignatedAdminAccount(fsProfile) || fsProfile.isAdmin
+          );
+          setIsFirebaseAdmin(effectiveAdmin);
+
           const effectiveProfile: UserProfile =
-            adminFlag && !fsProfile.isAdmin ? { ...fsProfile, isAdmin: true } : fsProfile;
+            effectiveAdmin && !fsProfile.isAdmin ? { ...fsProfile, isAdmin: true } : fsProfile;
 
           setPendingGoogleUser(null);
           setAuthFlowError(null);
@@ -543,10 +546,23 @@ export default function App() {
           if (authModalOpenRef.current) {
             setAuthModalOpen(false);
             if (authModalModeRef.current !== 'complete-google') {
-              showToast(`Welcome, ${effectiveProfile.displayName}!`);
+              showToast(
+                effectiveAdmin
+                  ? copyRef.current.app.signedInAdmin
+                  : `${copyRef.current.app.welcomePrefix} ${effectiveProfile.displayName}!`
+              );
             }
           }
-          void syncFirebaseProfileToServer(effectiveProfile, adminFlag);
+
+          if (effectiveAdmin && adminAutoRedirectedUidRef.current !== fbUser.uid) {
+            adminAutoRedirectedUidRef.current = fbUser.uid;
+            setActiveView('admin');
+            if (window.location.pathname !== '/admin') {
+              window.history.pushState({}, '', '/admin');
+            }
+          }
+
+          void syncFirebaseProfileToServer(effectiveProfile, effectiveAdmin);
         },
         (err) => {
           if (!mountedRef.current) return;
@@ -577,6 +593,19 @@ export default function App() {
       cleanupDataListeners();
     };
   }, [applyIncomingMatchState, showToast]);
+
+  // Live Admin dashboard collections subscription (supports both designated email & designated phone admins)
+  useEffect(() => {
+    if (!isFirebaseConfigured || !firebaseUser || !isFirebaseAdmin) return;
+    void ensureDefaultSystemSettingsIfAdmin(true);
+    return subscribeAdminDashboardCollections({
+      onDeposits: setAdminDeposits,
+      onWithdrawals: setAdminWithdrawals,
+      onUsers: setAdminAllUsers,
+      onSmsLogs: setAdminSmsLogs,
+      onRecentMatches: setAdminRecentMatches,
+    });
+  }, [firebaseUser?.uid, isFirebaseAdmin]);
 
   const freshLivePlayers = useMemo(
     () =>
@@ -754,7 +783,7 @@ export default function App() {
         }).catch(() => {});
       })();
     }
-  }, [activeMatch]);
+  }, [activeMatch, user?.id, user?.authProvider]);
 
   // Serverless RTDB challenges & match listeners (for static deployments without WS server)
   useEffect(() => {
@@ -783,6 +812,85 @@ export default function App() {
       applyIncomingMatchState(match);
     });
   }, [rtdbActiveMatchId, applyIncomingMatchState]);
+
+  // RTDB live seat presence & onDisconnect tracking for 30s auto-win when playing serverless
+  useEffect(() => {
+    if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
+    if (activeMatch.players.yellow.isBot || !user?.id) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+
+    const myColor: PlayerSeatColor | null =
+      activeMatch.players.red.userId === user.id
+        ? 'red'
+        : activeMatch.players.yellow.userId === user.id
+          ? 'yellow'
+          : null;
+    if (!myColor) return;
+
+    const unbind = bindRealtimeMatchSeatPresence(activeMatch.id, myColor);
+    const handleBrowserOffline = () => {
+      void markRealtimeMatchSeatOffline(activeMatch.id, myColor);
+    };
+    window.addEventListener('offline', handleBrowserOffline);
+    return () => {
+      window.removeEventListener('offline', handleBrowserOffline);
+      unbind();
+    };
+  }, [activeMatch?.id, activeMatch?.phase, activeMatch?.players?.yellow?.isBot, user?.id]);
+
+  // RTDB 30-second disconnect timeout claim for waiting online player
+  useEffect(() => {
+    if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
+    if (activeMatch.players.yellow.isBot || !user?.id) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+
+    const myColor: PlayerSeatColor | null =
+      activeMatch.players.red.userId === user.id
+        ? 'red'
+        : activeMatch.players.yellow.userId === user.id
+          ? 'yellow'
+          : null;
+    if (!myColor) return;
+
+    const opponentColor: PlayerSeatColor = myColor === 'red' ? 'yellow' : 'red';
+    const opponentSeat = activeMatch.players[opponentColor];
+    if (!opponentSeat || opponentSeat.connected || !opponentSeat.disconnectedAt) return;
+
+    let claiming = false;
+    const checkAndClaim = async () => {
+      if (claiming || !opponentSeat.disconnectedAt) return;
+      if (getRealtimeServerNow() - opponentSeat.disconnectedAt < 30_000) return;
+      claiming = true;
+      try {
+        const settled = await claimRealtimeDisconnectTimeoutWin(activeMatch.id, myColor);
+        if (settled && mountedRef.current) {
+          applyIncomingMatchState(settled);
+          showToast(copyRef.current.app.autoWinTimeoutToast);
+        }
+      } catch {
+        // Retry on next tick if transient error
+      } finally {
+        claiming = false;
+      }
+    };
+
+    void checkAndClaim();
+    const timer = setInterval(() => {
+      void checkAndClaim();
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [
+    activeMatch?.id,
+    activeMatch?.phase,
+    activeMatch?.players?.red?.connected,
+    activeMatch?.players?.red?.disconnectedAt,
+    activeMatch?.players?.yellow?.connected,
+    activeMatch?.players?.yellow?.disconnectedAt,
+    activeMatch?.players?.yellow?.isBot,
+    user?.id,
+    applyIncomingMatchState,
+    showToast,
+  ]);
 
   // Serverless client-side bot & auto-pass loop (only active when WS server is disconnected)
   useEffect(() => {
@@ -868,6 +976,21 @@ export default function App() {
     },
     [applyIncomingMatchState, fetchBootstrap]
   );
+
+  useEffect(() => {
+    const handleOnline = () => {
+      if (wsRef.current?.readyState === WebSocket.OPEN && authTokenRef.current) {
+        wsRef.current.send(
+          JSON.stringify({ type: 'session:hello', payload: { token: authTokenRef.current } })
+        );
+      }
+      if (activeMatch?.id && activeMatch.phase !== 'FINISHED') {
+        void syncMatchState(activeMatch.id);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [activeMatch?.id, activeMatch?.phase, syncMatchState]);
 
   useEffect(() => {
     if (activeView !== 'arena' || !authTokenRef.current) return;
@@ -1006,7 +1129,9 @@ export default function App() {
             setIncomingChallenges((prev) =>
               prev.some((c) => c.id === invite.id) ? prev : [invite, ...prev]
             );
-            showToast(`${invite.fromUserName} challenged you for ${invite.stakeETB} ETB!`);
+            showToast(
+              `${invite.fromUserName} ${copyRef.current.app.challengedYouMid} ${invite.stakeETB} ETB!`
+            );
           } else if (msg.type === 'challenge:sent') {
             const invite = msg.payload as ChallengeInvite;
             setSentChallengeIds((prev) => new Set(prev).add(invite.toUserId));
@@ -1017,7 +1142,10 @@ export default function App() {
               next.delete(invite.toUserId);
               return next;
             });
-            showToast(`${invite.toUserName} declined your Play Request.`, 'error');
+            showToast(
+              `${invite.toUserName} ${copyRef.current.app.declinedPlayRequestSuffix}`,
+              'error'
+            );
           } else if (msg.type === 'challenge:accepted') {
             const invite = msg.payload as ChallengeInvite;
             setSentChallengeIds((prev) => {
@@ -1121,7 +1249,7 @@ export default function App() {
         if (window.location.pathname !== '/admin') {
           window.history.pushState({}, '', '/admin');
         }
-        showToast('Signed in to Admin Panel.');
+        showToast(copyRef.current.app.signedInAdmin);
       } else {
         setAdminToken(null);
         adminTokenRef.current = null;
@@ -1136,7 +1264,7 @@ export default function App() {
         if (safeAuthNotifications.length > 0) {
           showToast(safeAuthNotifications[safeAuthNotifications.length - 1]);
         } else {
-          showToast(`Welcome, ${auth.user.displayName}!`);
+          showToast(`${copyRef.current.app.welcomePrefix} ${auth.user.displayName}!`);
         }
       }
 
@@ -1159,7 +1287,7 @@ export default function App() {
       setActiveMatch(payload.activeMatch ?? null);
       sendWs('session:hello', { token: payload.authToken });
       sendWs('admin:subscribe', { token: payload.adminToken });
-      showToast('Admin access verified.');
+      showToast(copyRef.current.app.adminVerified);
     },
     [sendWs, showToast]
   );
@@ -1195,6 +1323,7 @@ export default function App() {
       }
     }
     sendWs('session:logout', {});
+    adminAutoRedirectedUidRef.current = null;
     setAuthToken(null);
     authTokenRef.current = null;
     setAdminToken(null);
@@ -1219,7 +1348,7 @@ export default function App() {
         window.history.pushState({}, '', '/');
       }
     }
-    showToast('Signed out.');
+    showToast(copyRef.current.app.signedOut);
     void fetchBootstrap(null, publicTier);
   }, [
     activeView,
@@ -1405,7 +1534,7 @@ export default function App() {
 
     const cleanName = name.trim().slice(0, 60);
     if (cleanName.length < 2) {
-      showToast('Username must be at least 2 characters.', 'error');
+      showToast(copyRef.current.app.usernameMinError, 'error');
       return;
     }
 
@@ -1422,9 +1551,12 @@ export default function App() {
             body: JSON.stringify({ username: cleanName }),
           }).catch(() => {});
         }
-        showToast(`Username updated to ${cleanName}.`);
+        showToast(`${copyRef.current.app.usernameUpdatedPrefix} ${cleanName}.`);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to update username.', 'error');
+        showToast(
+          err instanceof Error ? err.message : copyRef.current.app.usernameFailed,
+          'error'
+        );
       }
       return;
     }
@@ -1444,7 +1576,7 @@ export default function App() {
     const data = (await res.json()) as { user?: UserProfile; error?: string };
     if (res.ok && data.user) {
       setUser(data.user);
-      showToast(`Username updated to ${data.user.displayName}.`);
+      showToast(`${copyRef.current.app.usernameUpdatedPrefix} ${data.user.displayName}.`);
     } else if (data.error) {
       showToast(data.error, 'error');
     }
@@ -1453,7 +1585,7 @@ export default function App() {
   if (!bootstrapReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
-        Loading Addis Ludo Club...
+        {copy.app.loading}
       </div>
     );
   }
@@ -1480,7 +1612,7 @@ export default function App() {
       />
 
       {toast && (
-        <div className="mx-auto mt-4 max-w-[1380px] px-6">
+        <div className="mx-auto mt-4 max-w-[1380px] px-4 sm:px-6">
           <div
             role="status"
             className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-xs font-medium ${
@@ -1493,9 +1625,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setToast(null)}
-              className="text-current opacity-75 hover:opacity-100 cursor-pointer"
+              className="text-current opacity-75 hover:opacity-100 cursor-pointer shrink-0"
             >
-              Dismiss
+              {copy.app.dismiss}
             </button>
           </div>
         </div>
@@ -1527,11 +1659,14 @@ export default function App() {
               if (sendWs('challenge:send', { toUserId, stakeETB })) return;
 
               if (databaseBackend !== 'rtdb') {
-                showToast('Live match server is disconnected. Try playing Addis Club Bot or reload.', 'error');
+                showToast(copyRef.current.app.wsDisconnectedBot, 'error');
                 return;
               }
               if (user.balanceETB < stakeETB) {
-                showToast(`Insufficient balance for ${stakeETB} ETB stake.`, 'error');
+                showToast(
+                  `${copyRef.current.app.insufficientBalanceStakePrefix} ${stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+                  'error'
+                );
                 return;
               }
               const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
@@ -1584,7 +1719,10 @@ export default function App() {
                           next.delete(toUserId);
                           return next;
                         });
-                        showToast(`${invite.toUserName} declined your Play Request.`, 'error');
+                        showToast(
+                          `${invite.toUserName} ${copyRef.current.app.declinedPlayRequestSuffix}`,
+                          'error'
+                        );
                         cleanupWatcher();
                       }
                     }
@@ -1622,7 +1760,10 @@ export default function App() {
                 return;
               }
               if (user.balanceETB < stakeETB) {
-                showToast(`Insufficient balance for ${stakeETB} ETB stake.`, 'error');
+                showToast(
+                  `${copyRef.current.app.insufficientBalanceStakePrefix} ${stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+                  'error'
+                );
                 return;
               }
               const botMatch = createClientBotMatch(user, stakeETB, config.commissionRate);
@@ -1645,7 +1786,10 @@ export default function App() {
                 return;
               }
               if (user.balanceETB < targetInvite.stakeETB) {
-                showToast(`Insufficient balance for ${targetInvite.stakeETB} ETB stake.`, 'error');
+                showToast(
+                  `${copyRef.current.app.insufficientBalanceStakePrefix} ${targetInvite.stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+                  'error'
+                );
                 void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(
                   () => {}
                 );
@@ -1721,7 +1865,7 @@ export default function App() {
             onRequireAuth={() => openAuthModal('login')}
             onUserUpdated={(nextUser) => {
               setUser(nextUser);
-              showToast('Saved payout account details updated.');
+              showToast(copyRef.current.app.payoutUpdated);
             }}
             onDepositQueued={({ deposits: nextDeps, ledger: nextLedger }) => {
               setDeposits(nextDeps);
@@ -1750,7 +1894,7 @@ export default function App() {
             }}
             onUserUpdated={(nextUser) => {
               setUser(nextUser);
-              showToast('Saved payout account details updated.');
+              showToast(copyRef.current.app.payoutUpdated);
             }}
             onLogout={() => {
               void handleLogout();
@@ -1766,12 +1910,16 @@ export default function App() {
             isFirebaseAdmin={isFirebaseAdmin}
             externalAuthError={authFlowError}
             dashboard={adminDashboard}
+            hasActiveMatch={Boolean(activeMatch && activeMatch.phase !== 'FINISHED')}
+            onReturnToLobby={() => navigate('lobby')}
+            onReturnToArena={() => navigate('arena')}
             onAdminAuthenticated={handleAdminAuthenticated}
             onAdminDashboardUpdate={setAdminDashboard}
             onAdminLogout={() => {
               if (isFirebaseAdmin) {
                 void signOutFirebase();
               }
+              adminAutoRedirectedUidRef.current = null;
               setAdminToken(null);
               adminTokenRef.current = null;
               setIsFirebaseAdmin(false);
@@ -1793,8 +1941,23 @@ export default function App() {
         onGoogleProfileCompleted={(profile) => {
           setPendingGoogleUser(null);
           setAuthFlowError(null);
-          setUser(profile);
-          showToast(`Welcome, ${profile.displayName}! 600 ETB starter balance credited.`);
+          const effectiveAdmin = Boolean(
+            isDesignatedAdminAccount(profile) || profile.isAdmin
+          );
+          const normalizedProfile = effectiveAdmin && !profile.isAdmin ? { ...profile, isAdmin: true } : profile;
+          setUser(normalizedProfile);
+          if (effectiveAdmin) {
+            setIsFirebaseAdmin(true);
+            setActiveView('admin');
+            if (window.location.pathname !== '/admin') {
+              window.history.pushState({}, '', '/admin');
+            }
+            showToast(copyRef.current.app.signedInAdmin);
+          } else {
+            showToast(
+              `${copyRef.current.app.welcomePrefix} ${normalizedProfile.displayName}! ${copyRef.current.app.welcomeStarterSuffix}`
+            );
+          }
         }}
       />
     </div>

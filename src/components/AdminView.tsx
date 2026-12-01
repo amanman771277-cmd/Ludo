@@ -17,8 +17,10 @@ import {
   ArrowDown,
   BellRing,
   MessageSquareText,
+  ArrowLeft,
+  Gamepad2,
 } from 'lucide-react';
-import { enCopy } from '../i18n/en';
+import { useI18n } from '../i18n/LanguageContext';
 import { isFirebaseConfigured } from '../firebase';
 import {
   adminReviewDepositInFirestore,
@@ -57,6 +59,9 @@ interface AdminViewProps {
   isFirebaseAdmin?: boolean;
   externalAuthError?: string | null;
   dashboard: AdminDashboardPayload | null;
+  hasActiveMatch?: boolean;
+  onReturnToLobby?: () => void;
+  onReturnToArena?: () => void;
   onAdminAuthenticated: (payload: AdminLoginPayload) => void;
   onAdminDashboardUpdate: (dashboard: AdminDashboardPayload) => void;
   onAdminLogout: () => void;
@@ -80,10 +85,14 @@ export function AdminView({
   isFirebaseAdmin = false,
   externalAuthError = null,
   dashboard,
+  hasActiveMatch = false,
+  onReturnToLobby,
+  onReturnToArena,
   onAdminAuthenticated,
   onAdminDashboardUpdate,
   onAdminLogout,
 }: AdminViewProps) {
+  const { copy, tStatus, tChannel, tDynamic } = useI18n();
   const [phoneNumber, setPhoneNumber] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -234,14 +243,14 @@ export function AdminView({
       });
       const authData = (await authRes.json()) as Partial<AdminLoginPayload> & { error?: string };
       if (!authRes.ok || !authData.adminToken || !authData.authToken || !authData.user || !authData.dashboard) {
-        setAuthError(authData.error || 'Admin authentication failed.');
+        setAuthError(authData.error ? tDynamic(authData.error) : copy.admin.errAuthFailed);
         return;
       }
 
       setPassword('');
       onAdminAuthenticated(authData as AdminLoginPayload);
     } catch {
-      setAuthError('Network error during admin authentication.');
+      setAuthError(copy.admin.errNetwork);
     } finally {
       setAuthLoading(false);
     }
@@ -256,7 +265,7 @@ export function AdminView({
       redirected = res.redirected;
       // App.tsx handles Firebase admin detection and populates dashboard
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google Admin sign-in failed.';
+      const msg = err instanceof Error ? tDynamic(err.message) : copy.admin.errGoogleFailed;
       setAuthError(msg);
     } finally {
       if (!redirected) {
@@ -271,7 +280,9 @@ export function AdminView({
     try {
       await signInWithGoogleRedirect();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google Admin redirect sign-in failed.');
+      setAuthError(
+        err instanceof Error ? tDynamic(err.message) : copy.admin.errGoogleRedirectFailed
+      );
       setAuthLoading(false);
     }
   };
@@ -290,11 +301,11 @@ export function AdminView({
         setRejectNoteDraft('');
         setActionMessage(
           action === 'approve'
-            ? 'Deposit verified in Firestore, Available Balance credited instantly, and 2-hour withdrawal timer started.'
-            : 'Deposit rejected in Firestore and user notified.'
+            ? copy.admin.depositApprovedMsg
+            : copy.admin.depositRejectedMsg
         );
       } catch (err) {
-        setActionMessage(err instanceof Error ? err.message : 'Failed to update deposit.');
+        setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.depositFailedMsg);
       }
       return;
     }
@@ -318,11 +329,11 @@ export function AdminView({
       setRejectNoteDraft('');
       setActionMessage(
         action === 'approve'
-          ? 'Deposit verified, Available Balance credited instantly, and 2-hour withdrawal timer started.'
-          : 'Deposit rejected and user notified.'
+          ? copy.admin.depositApprovedMsg
+          : copy.admin.depositRejectedMsg
       );
     } else {
-      setActionMessage(data.error || 'Failed to update deposit.');
+      setActionMessage(data.error ? tDynamic(data.error) : copy.admin.depositFailedMsg);
     }
   };
 
@@ -334,11 +345,13 @@ export function AdminView({
         await adminReviewWithdrawalInFirestore(id, action);
         setActionMessage(
           action === 'approve'
-            ? 'Withdrawal marked as Sent in Firestore.'
-            : 'Withdrawal rejected and balance refunded to user in Firestore.'
+            ? copy.admin.withdrawalSentMsg
+            : copy.admin.withdrawalRejectedMsg
         );
       } catch (err) {
-        setActionMessage(err instanceof Error ? err.message : 'Failed to process withdrawal.');
+        setActionMessage(
+          err instanceof Error ? tDynamic(err.message) : copy.admin.withdrawalFailedMsg
+        );
       }
       return;
     }
@@ -356,11 +369,11 @@ export function AdminView({
       onAdminDashboardUpdate(data.dashboard);
       setActionMessage(
         action === 'approve'
-          ? 'Withdrawal marked as Sent.'
-          : 'Withdrawal rejected and balance refunded to user.'
+          ? copy.admin.withdrawalSentMsg
+          : copy.admin.withdrawalRejectedMsg
       );
     } else {
-      setActionMessage(data.error || 'Failed to process withdrawal.');
+      setActionMessage(data.error ? tDynamic(data.error) : copy.admin.withdrawalFailedMsg);
     }
   };
 
@@ -384,7 +397,7 @@ export function AdminView({
         maxDepositETB: maxDep,
         commissionRate: comm,
       });
-      setActionMessage('Platform stake & limit settings saved to Firestore.');
+      setActionMessage(copy.admin.configSavedMsg);
       return;
     }
 
@@ -404,7 +417,7 @@ export function AdminView({
     const data = (await res.json()) as { dashboard?: AdminDashboardPayload; error?: string };
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
-      setActionMessage('Platform stake & limit settings updated.');
+      setActionMessage(copy.admin.configSavedMsg);
     }
   };
 
@@ -415,7 +428,7 @@ export function AdminView({
     if (!adminToken && !isFirebaseAdmin) return;
     if (isFirebaseAdmin) {
       await adminUpdateUserInFirestore(userId, payload);
-      setActionMessage('Player account updated in Firestore.');
+      setActionMessage(copy.admin.userUpdatedMsg);
       return;
     }
 
@@ -430,7 +443,7 @@ export function AdminView({
     const data = (await res.json()) as { dashboard?: AdminDashboardPayload };
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
-      setActionMessage('Player account updated.');
+      setActionMessage(copy.admin.userUpdatedMsg);
     }
   };
 
@@ -457,8 +470,8 @@ export function AdminView({
         setSmsRawInput('');
         setActionMessage(
           res.matchedDepositId
-            ? `SMS logged in Firestore and auto-approved pending deposit (${res.smsLog.referenceId}).`
-            : `SMS logged in Firestore (${res.smsLog.referenceId}) — no matching pending deposit found yet.`
+            ? `${copy.admin.smsMatchSuccess} (${res.smsLog.referenceId}).`
+            : `${copy.admin.smsLoggedNoMatch} (${res.smsLog.referenceId})`
         );
         return;
       }
@@ -489,14 +502,14 @@ export function AdminView({
         setSmsRawInput('');
         setActionMessage(
           data.matchedDepositId
-            ? `SMS webhook logged and auto-approved pending deposit (${refId}).`
-            : `SMS webhook logged (${refId}) — awaiting matching user deposit submission.`
+            ? `${copy.admin.smsMatchSuccess} (${refId}).`
+            : `${copy.admin.smsLoggedNoMatch} (${refId})`
         );
       } else {
-        setActionMessage(data.error || 'Failed to log SMS payload.');
+        setActionMessage(data.error ? tDynamic(data.error) : copy.admin.smsFailedMsg);
       }
     } catch (err) {
-      setActionMessage(err instanceof Error ? err.message : 'Failed to log SMS payload.');
+      setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.smsFailedMsg);
     } finally {
       setSubmittingSms(false);
     }
@@ -504,16 +517,28 @@ export function AdminView({
 
   if ((!adminToken && !isFirebaseAdmin) || !dashboard) {
     return (
-      <section className="mx-auto max-w-[480px] px-6 py-16">
-        <div className="rounded-2xl border border-[#D4AF37]/30 bg-[#13201A] p-8">
-          <div className="flex items-center gap-2.5 text-[#D4AF37]">
-            <ShieldCheck className="h-5 w-5" />
-            <h1 className="font-display text-xl font-bold text-[#F3F6F4]">
-              {enCopy.admin.loginTitle}
-            </h1>
+      <section className="mx-auto max-w-[480px] px-4 sm:px-6 py-12 sm:py-16">
+        <div className="rounded-2xl border border-[#D4AF37]/30 bg-[#13201A] p-6 sm:p-8">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 text-[#D4AF37]">
+              <ShieldCheck className="h-5 w-5 shrink-0" />
+              <h1 className="font-display text-xl font-bold text-[#F3F6F4]">
+                {copy.admin.loginTitle}
+              </h1>
+            </div>
+            {onReturnToLobby && (
+              <button
+                type="button"
+                onClick={onReturnToLobby}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1 text-xs text-[#CBD5CF] hover:text-white transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>{copy.admin.returnLobby}</span>
+              </button>
+            )}
           </div>
           <p className="mt-2 text-xs leading-relaxed text-[#A3B3AA]">
-            Sign in with your authorized Google Admin account or operator phone &amp; password.
+            {copy.admin.loginSubtitle}
           </p>
 
           {isFirebaseConfigured && (
@@ -525,7 +550,7 @@ export function AdminView({
                 className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#D4AF37]/40 bg-[#182922] px-4 py-2.5 text-xs font-semibold text-[#F8E7A6] hover:bg-[#1E352B] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
-                <span>{authLoading ? 'Signing in...' : 'Sign in with Google (Firestore Admin)'}</span>
+                <span>{authLoading ? copy.admin.signingIn : copy.admin.signInGoogleAdmin}</span>
               </button>
               {canUseRedirectAuth() && (
                 <button
@@ -534,12 +559,12 @@ export function AdminView({
                   onClick={handleGoogleAdminRedirectSignIn}
                   className="flex w-full items-center justify-center rounded-lg border border-white/15 bg-[#0E1814] px-4 py-2 text-xs font-medium text-[#CBD5CF] hover:border-white/30 hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
                 >
-                  Sign in with Redirect instead
+                  {copy.admin.signInRedirect}
                 </button>
               )}
               <div className="flex items-center gap-3 text-[11px] text-[#73857C]">
                 <span className="h-px flex-1 bg-white/10" />
-                <span>or operator phone login</span>
+                <span>{copy.admin.orOperatorLogin}</span>
                 <span className="h-px flex-1 bg-white/10" />
               </div>
             </div>
@@ -548,21 +573,21 @@ export function AdminView({
           <form onSubmit={handleAuthSubmit} className="mt-4 space-y-4">
             <div>
               <label className="block text-xs font-medium text-[#CBD5CF]">
-                Admin Phone Number
+                {copy.admin.phoneLabel}
               </label>
               <input
                 type="tel"
                 required
                 value={phoneNumber}
                 onChange={(e) => setPhoneNumber(e.target.value)}
-                placeholder="09XXXXXXXX"
+                placeholder={copy.admin.phonePlaceholder}
                 className="mt-1.5 w-full rounded-lg border border-white/15 bg-[#0E1814] px-3.5 py-2.5 font-mono text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-[#CBD5CF]">
-                Password
+                {copy.admin.passwordLabel}
               </label>
               <input
                 type="password"
@@ -570,14 +595,14 @@ export function AdminView({
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter admin password"
+                placeholder={copy.admin.passwordPlaceholder}
                 className="mt-1.5 w-full rounded-lg border border-white/15 bg-[#0E1814] px-3.5 py-2.5 text-sm text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
               />
             </div>
 
             {(authError || externalAuthError) && (
               <p role="alert" className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 px-3 py-2 text-xs text-[#FCA5A5]">
-                {authError || externalAuthError}
+                {authError || (externalAuthError ? tDynamic(externalAuthError) : '')}
               </p>
             )}
 
@@ -586,7 +611,7 @@ export function AdminView({
               disabled={authLoading}
               className="w-full rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-50 transition-colors cursor-pointer"
             >
-              {authLoading ? 'Verifying...' : 'Sign In to Admin Panel'}
+              {authLoading ? copy.admin.verifying : copy.admin.signInBtn}
             </button>
           </form>
         </div>
@@ -597,25 +622,53 @@ export function AdminView({
   const { metrics } = dashboard;
 
   return (
-    <section className="mx-auto max-w-[1380px] space-y-6 px-6 py-8">
+    <section className="mx-auto max-w-[1380px] space-y-6 px-4 sm:px-6 py-6 sm:py-8">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F3F6F4] sm:text-3xl">
-            {enCopy.admin.title}
+            {copy.admin.title}
           </h1>
           <p className="mt-1 text-xs text-[#A3B3AA]">
-            Live oversight of OCR deposit reviews, 2-hour cooldown payouts, and 10% commission revenue.
+            {copy.admin.subtitle}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onAdminLogout}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#13201A] px-3.5 py-2 text-xs font-medium text-[#CBD5CF] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <LogOut className="h-3.5 w-3.5" />
-          Lock Console
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onReturnToLobby && (
+            <button
+              type="button"
+              data-testid="admin-return-lobby"
+              onClick={onReturnToLobby}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#13201A] px-3.5 py-2 text-xs font-medium text-[#CBD5CF] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {copy.admin.returnLobby}
+            </button>
+          )}
+          {onReturnToArena && (
+            <button
+              type="button"
+              data-testid="admin-return-arena"
+              onClick={onReturnToArena}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                hasActiveMatch
+                  ? 'border-[#D4AF37]/50 bg-[#182922] text-[#D4AF37] hover:bg-[#1E352B]'
+                  : 'border-white/15 bg-[#13201A] text-[#CBD5CF] hover:text-white'
+              }`}
+            >
+              <Gamepad2 className="h-3.5 w-3.5" />
+              {copy.admin.returnArena}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onAdminLogout}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#13201A] px-3.5 py-2 text-xs font-medium text-[#CBD5CF] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            {copy.admin.lockConsole}
+          </button>
+        </div>
       </div>
 
       {actionMessage && (
@@ -625,23 +678,23 @@ export function AdminView({
       )}
 
       {/* Segmented Admin Tabs */}
-      <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#13201A] p-1">
+      <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-[#13201A] p-1">
         {(
           [
-            { id: 'overview', label: enCopy.admin.overviewTab },
+            { id: 'overview', label: copy.admin.overviewTab },
             {
               id: 'deposits',
-              label: `${enCopy.admin.depositsTab} (${metrics.pendingDepositsCount})`,
+              label: `${copy.admin.depositsTab} (${metrics.pendingDepositsCount})`,
             },
             {
               id: 'withdrawals',
-              label: `${enCopy.admin.withdrawalsTab} (${metrics.pendingWithdrawalsCount})`,
+              label: `${copy.admin.withdrawalsTab} (${metrics.pendingWithdrawalsCount})`,
             },
             {
               id: 'sms',
-              label: `SMS Logs (${safeDashboardSmsLogs.length})`,
+              label: `${copy.admin.smsTab} (${safeDashboardSmsLogs.length})`,
             },
-            { id: 'controls', label: enCopy.admin.controlsTab },
+            { id: 'controls', label: copy.admin.controlsTab },
           ] as const
         ).map((item) => (
           <button
@@ -665,82 +718,82 @@ export function AdminView({
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
-                <span>Total Users</span>
+                <span>{copy.admin.totalUsers}</span>
                 <Users className="h-4 w-4 text-[#A3B3AA]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
                 {metrics.totalUsers}
               </p>
               <p className="mt-1 text-xs text-[#4ADE80] tabular-nums">
-                {metrics.onlinePlayers} online now
+                {metrics.onlinePlayers} {copy.admin.onlineNowSuffix}
               </p>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
-                <span>Verified Deposits</span>
+                <span>{copy.admin.verifiedDeposits}</span>
                 <Wallet className="h-4 w-4 text-[#A3B3AA]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
                 {metrics.totalApprovedDepositsETB.toLocaleString()} ETB
               </p>
               <p className="mt-1 text-xs text-[#FDE047] tabular-nums">
-                {metrics.pendingDepositsCount} pending OCR review
+                {metrics.pendingDepositsCount} {copy.admin.pendingOcrSuffix}
               </p>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
-                <span>Pending Withdrawals</span>
+                <span>{copy.admin.pendingWithdrawals}</span>
                 <Clock className="h-4 w-4 text-[#A3B3AA]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
                 {metrics.pendingWithdrawalsETB.toLocaleString()} ETB
               </p>
               <p className="mt-1 text-xs text-[#A3B3AA] tabular-nums">
-                {metrics.pendingWithdrawalsCount} requests in queue
+                {metrics.pendingWithdrawalsCount} {copy.admin.requestsInQueueSuffix}
               </p>
             </div>
 
             <div className="rounded-xl border border-[#D4AF37]/30 bg-[#182922] p-5">
               <div className="flex items-center justify-between text-xs text-[#D4AF37]">
-                <span>10% Commission Earned</span>
+                <span>{copy.admin.commissionEarned}</span>
                 <TrendingUp className="h-4 w-4 text-[#D4AF37]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#D4AF37] tabular-nums">
                 {metrics.totalCommissionEarnedETB.toLocaleString()} ETB
               </p>
               <p className="mt-1 text-xs text-[#CBD5CF] tabular-nums">
-                {metrics.completedMatchesCount} settled matches
+                {metrics.completedMatchesCount} {copy.admin.settledMatchesSuffix}
               </p>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
-                <span>Live Matches</span>
+                <span>{copy.admin.liveMatches}</span>
                 <ShieldCheck className="h-4 w-4 text-[#A3B3AA]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
                 {metrics.activeMatchesCount}
               </p>
-              <p className="mt-1 text-xs text-[#8E9F96]">Active tables on board</p>
+              <p className="mt-1 text-xs text-[#8E9F96]">{copy.admin.activeTables}</p>
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#13201A]">
+          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A]">
             <div className="border-b border-white/10 px-5 py-4">
               <h2 className="font-display text-base font-semibold text-[#F3F6F4]">
-                Recent Match Commission Settlements
+                {copy.admin.recentSettlements}
               </h2>
             </div>
             <table className="w-full text-left text-xs">
               <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
                 <tr>
-                  <th className="px-5 py-3 font-medium">Winner</th>
-                  <th className="px-5 py-3 font-medium text-right">Stake / Player</th>
-                  <th className="px-5 py-3 font-medium text-right">Total Pool</th>
-                  <th className="px-5 py-3 font-medium text-right">10% Fee Earned</th>
-                  <th className="px-5 py-3 font-medium text-right">Winner Payout</th>
+                  <th className="px-5 py-3 font-medium">{copy.admin.colWinner}</th>
+                  <th className="px-5 py-3 font-medium text-right">{copy.admin.colStakePerPlayer}</th>
+                  <th className="px-5 py-3 font-medium text-right">{copy.admin.colTotalPool}</th>
+                  <th className="px-5 py-3 font-medium text-right">{copy.admin.colFeeEarned}</th>
+                  <th className="px-5 py-3 font-medium text-right">{copy.admin.colWinnerPayout}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5 font-mono tabular-nums">
@@ -749,12 +802,12 @@ export function AdminView({
                     <td className="px-5 py-3 font-sans font-medium text-[#F3F6F4]">
                       {m.winnerName}
                     </td>
-                    <td className="px-5 py-3 text-right text-[#CBD5CF]">{m.stakeETB} ETB</td>
-                    <td className="px-5 py-3 text-right text-[#CBD5CF]">{m.poolETB} ETB</td>
-                    <td className="px-5 py-3 text-right text-[#D4AF37]">
+                    <td className="px-5 py-3 text-right text-[#CBD5CF] whitespace-nowrap">{m.stakeETB} ETB</td>
+                    <td className="px-5 py-3 text-right text-[#CBD5CF] whitespace-nowrap">{m.poolETB} ETB</td>
+                    <td className="px-5 py-3 text-right text-[#D4AF37] whitespace-nowrap">
                       +{m.commissionETB} ETB
                     </td>
-                    <td className="px-5 py-3 text-right text-[#4ADE80]">
+                    <td className="px-5 py-3 text-right text-[#4ADE80] whitespace-nowrap">
                       {m.poolETB - m.commissionETB} ETB
                     </td>
                   </tr>
@@ -770,21 +823,21 @@ export function AdminView({
         <div className="space-y-4">
           {/* Search & Count Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#13201A] p-4">
-            <div className="relative flex-1 min-w-[240px] max-w-md">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
               <input
                 type="text"
                 value={depositSearch}
                 onChange={(e) => setDepositSearch(e.target.value)}
-                placeholder="Search by phone number or reference ID..."
-                aria-label="Search deposits by phone number or reference ID"
+                placeholder={copy.admin.searchPlaceholder}
+                aria-label={copy.admin.searchPlaceholder}
                 className="w-full rounded-lg border border-white/15 bg-[#0E1814] py-2 pl-9 pr-9 text-xs text-[#F3F6F4] placeholder:text-[#73857C] focus:border-[#D4AF37] focus:outline-none"
               />
               {depositSearch && (
                 <button
                   type="button"
                   onClick={() => setDepositSearch('')}
-                  aria-label="Clear deposit search"
+                  aria-label={copy.admin.clearFilter}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#8E9F96] hover:text-[#F3F6F4] cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -794,7 +847,8 @@ export function AdminView({
 
             <div className="flex items-center gap-3 text-xs text-[#A3B3AA] font-mono tabular-nums">
               <span>
-                Showing {filteredSortedDeposits.length} of {safeDashboardDeposits.length} deposits
+                {copy.admin.showingPrefix} {filteredSortedDeposits.length} {copy.admin.showingMid}{' '}
+                {safeDashboardDeposits.length} {copy.admin.showingSuffix}
               </span>
             </div>
           </div>
@@ -803,9 +857,9 @@ export function AdminView({
             <table className="w-full text-left text-xs">
               <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
                 <tr>
-                  <th className="px-4 py-3 font-medium">Player &amp; Phone</th>
-                  <th className="px-4 py-3 font-medium">Transaction Ref ID</th>
-                  <th className="px-4 py-3 font-medium">Method &amp; OCR</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colPlayerPhone}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colTxRefId}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colMethodOcr}</th>
                   <th
                     className="px-4 py-3 font-medium text-right"
                     aria-sort={
@@ -825,7 +879,7 @@ export function AdminView({
                           : 'text-[#8E9F96] hover:text-[#F3F6F4]'
                       }`}
                     >
-                      <span>Amount</span>
+                      <span>{copy.admin.colAmount}</span>
                       {depositSortField === 'amount' ? (
                         depositSortDir === 'asc' ? (
                           <ArrowUp className="h-3.5 w-3.5" />
@@ -856,7 +910,7 @@ export function AdminView({
                           : 'text-[#8E9F96] hover:text-[#F3F6F4]'
                       }`}
                     >
-                      <span>Submitted</span>
+                      <span>{copy.admin.colSubmitted}</span>
                       {depositSortField === 'createdAt' ? (
                         depositSortDir === 'asc' ? (
                           <ArrowUp className="h-3.5 w-3.5" />
@@ -868,22 +922,22 @@ export function AdminView({
                       )}
                     </button>
                   </th>
-                  <th className="px-4 py-3 font-medium">Screenshot</th>
-                  <th className="px-4 py-3 font-medium">Status</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colScreenshot}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colStatus}</th>
+                  <th className="px-4 py-3 font-medium text-right">{copy.admin.colActions}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
                 {filteredSortedDeposits.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-4 py-10 text-center text-xs text-[#8E9F96]">
-                      No deposits match &ldquo;{depositSearch.trim()}&rdquo;.{' '}
+                      {copy.admin.noDepositsMatch} &ldquo;{depositSearch.trim()}&rdquo;.{' '}
                       <button
                         type="button"
                         onClick={() => setDepositSearch('')}
                         className="text-[#D4AF37] hover:underline cursor-pointer"
                       >
-                        Clear filter
+                        {copy.admin.clearFilter}
                       </button>
                     </td>
                   </tr>
@@ -893,22 +947,22 @@ export function AdminView({
                       <td className="px-4 py-3">
                         <p className="font-medium text-[#F3F6F4]">{dep.userName}</p>
                         <p className="font-mono text-[11px] text-[#8E9F96]">
-                          {dep.userPhone || 'N/A'}
+                          {dep.userPhone || '-'}
                         </p>
                       </td>
                       <td className="px-4 py-3 font-mono text-[#D4AF37]">{dep.transactionCode}</td>
                       <td className="px-4 py-3 text-[#A3B3AA]">
                         <span>
-                          {dep.paymentMethod} · {dep.confidence}
+                          {tChannel(dep.paymentMethod)} · {tStatus(dep.confidence)}
                         </span>
                         {dep.extractedAmountETB ? (
                           <span className="block text-[11px] text-[#8E9F96] tabular-nums">
-                            OCR: {dep.extractedAmountETB.toLocaleString()} ETB
-                            {dep.mismatchFlag ? ' · Mismatch' : ''}
+                            {copy.admin.ocrLabel} {dep.extractedAmountETB.toLocaleString()} ETB
+                            {dep.mismatchFlag ? ` · ${copy.admin.mismatchTag}` : ''}
                           </span>
                         ) : null}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono font-semibold text-[#F3F6F4] tabular-nums">
+                      <td className="px-4 py-3 text-right font-mono font-semibold text-[#F3F6F4] tabular-nums whitespace-nowrap">
                         {dep.requestedAmountETB.toLocaleString()} ETB
                       </td>
                       <td className="px-4 py-3 font-mono text-[11px] text-[#A3B3AA] tabular-nums whitespace-nowrap">
@@ -941,14 +995,14 @@ export function AdminView({
                           >
                             <img
                               src={dep.screenshotDataUrl}
-                              alt={`Preview ${dep.transactionCode}`}
+                              alt={dep.transactionCode}
                               className="h-9 w-7 rounded border border-white/15 object-cover"
                             />
                             <Eye className="h-3.5 w-3.5" />
-                            <span>Inspect</span>
+                            <span>{copy.admin.inspect}</span>
                           </button>
                         ) : (
-                          <span className="text-[#73857C]">Manual Ref Entry</span>
+                          <span className="text-[#73857C]">{copy.admin.manualRefEntry}</span>
                         )}
                       </td>
                       <td className="px-4 py-3">
@@ -961,7 +1015,7 @@ export function AdminView({
                                 : 'text-[#FDE047]'
                           }`}
                         >
-                          {dep.status}
+                          {tStatus(dep.status)}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -973,7 +1027,7 @@ export function AdminView({
                               className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] cursor-pointer whitespace-nowrap"
                             >
                               <Check className="h-3 w-3" />
-                              Approve / Confirm Deposit
+                              {copy.admin.approveDeposit}
                             </button>
                             <button
                               type="button"
@@ -981,12 +1035,14 @@ export function AdminView({
                               className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer whitespace-nowrap"
                             >
                               <X className="h-3 w-3" />
-                              Reject
+                              {copy.admin.reject}
                             </button>
                           </div>
                         ) : (
                           <span className="text-[#73857C]">
-                            {dep.status === 'Verified' ? 'Verified' : 'Rejected'}
+                            {dep.status === 'Verified'
+                              ? copy.admin.verifiedLabel
+                              : copy.admin.rejectedLabel}
                           </span>
                         )}
                       </td>
@@ -1005,12 +1061,12 @@ export function AdminView({
           <table className="w-full text-left text-xs">
             <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
               <tr>
-                <th className="px-4 py-3 font-medium">Player</th>
-                <th className="px-4 py-3 font-medium">Payout Destination</th>
-                <th className="px-4 py-3 font-medium">Submitted &amp; 24h Window</th>
-                <th className="px-4 py-3 font-medium text-right">Amount</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium text-right">Actions</th>
+                <th className="px-4 py-3 font-medium">{copy.admin.colPlayer}</th>
+                <th className="px-4 py-3 font-medium">{copy.admin.colPayoutDest}</th>
+                <th className="px-4 py-3 font-medium">{copy.admin.colSubmittedWindow}</th>
+                <th className="px-4 py-3 font-medium text-right">{copy.admin.colAmount}</th>
+                <th className="px-4 py-3 font-medium">{copy.admin.colStatus}</th>
+                <th className="px-4 py-3 font-medium text-right">{copy.admin.colActions}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5">
@@ -1025,7 +1081,7 @@ export function AdminView({
                   <tr key={wd.id} className="hover:bg-white/[0.02]">
                     <td className="px-4 py-3 font-medium text-[#F3F6F4]">{wd.userName}</td>
                     <td className="px-4 py-3 font-mono text-[#CBD5CF]">
-                      {wd.payoutMethod} · {wd.payoutAccount} ({wd.accountHolder})
+                      {tChannel(wd.payoutMethod)} · {wd.payoutAccount} ({wd.accountHolder})
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] tabular-nums">
                       <span className="block text-[#A3B3AA]">
@@ -1038,11 +1094,12 @@ export function AdminView({
                       </span>
                       {wd.status === 'Pending' ? (
                         <span className="text-[#FDE047]">
-                          Auto-refund in {hrsRemaining}h {String(minsRemaining).padStart(2, '0')}m
+                          {copy.admin.autoRefundInPrefix} {hrsRemaining}:
+                          {String(minsRemaining).padStart(2, '0')}
                         </span>
                       ) : wd.processedAt ? (
                         <span className="text-[#73857C]">
-                          Closed{' '}
+                          {copy.admin.closedPrefix}{' '}
                           {new Date(wd.processedAt).toLocaleTimeString([], {
                             hour: '2-digit',
                             minute: '2-digit',
@@ -1050,7 +1107,7 @@ export function AdminView({
                         </span>
                       ) : null}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-[#F3F6F4] tabular-nums">
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-[#F3F6F4] tabular-nums whitespace-nowrap">
                       {wd.amountETB.toLocaleString()} ETB
                     </td>
                     <td className="px-4 py-3">
@@ -1063,7 +1120,7 @@ export function AdminView({
                               : 'text-[#FDE047]'
                         }`}
                       >
-                        {wd.status === 'Approved' ? 'Sent' : wd.status}
+                        {wd.status === 'Approved' ? copy.admin.sentLabel : tStatus(wd.status)}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right">
@@ -1075,7 +1132,7 @@ export function AdminView({
                             className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] cursor-pointer whitespace-nowrap"
                           >
                             <Check className="h-3 w-3" />
-                            Mark Sent
+                            {copy.admin.markSent}
                           </button>
                           <button
                             type="button"
@@ -1083,16 +1140,16 @@ export function AdminView({
                             className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer whitespace-nowrap"
                           >
                             <X className="h-3 w-3" />
-                            Reject &amp; Refund
+                            {copy.admin.rejectRefund}
                           </button>
                         </div>
                       ) : (
                         <span className="text-[#73857C]">
                           {wd.status === 'Expired / Refunded'
-                            ? 'Auto-Refunded'
+                            ? copy.admin.autoRefunded
                             : wd.status === 'Rejected'
-                              ? 'Refunded'
-                              : 'Processed'}
+                              ? copy.admin.refunded
+                              : copy.admin.processed}
                         </span>
                       )}
                     </td>
@@ -1109,23 +1166,25 @@ export function AdminView({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleIngestSms}
-            className="space-y-4 rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-5"
+            className="space-y-4 rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-5"
           >
             <div className="flex items-center gap-2 text-[#D4AF37]">
-              <MessageSquareText className="h-4 w-4" />
+              <MessageSquareText className="h-4 w-4 shrink-0" />
               <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-                Bank SMS Auto-Match Webhook
+                {copy.admin.smsWebhookTitle}
               </h2>
             </div>
             <p className="text-xs leading-relaxed text-[#A3B3AA]">
-              Forward Telebirr or CBE SMS notifications to{' '}
-              <span className="font-mono text-[#E5ECE8]">POST /api/webhooks/sms</span> or submit a
-              verification SMS below to auto-approve matching pending deposits.
+              {copy.admin.smsWebhookPrefix}{' '}
+              <span className="font-mono text-[#E5ECE8]">POST /api/webhooks/sms</span>{' '}
+              {copy.admin.smsWebhookSuffix}
             </p>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-[11px] text-[#8E9F96]">Channel</label>
+                <label className="block text-[11px] text-[#8E9F96]">
+                  {copy.admin.channelLabel}
+                </label>
                 <select
                   value={smsChannel}
                   onChange={(e) => setSmsChannel(e.target.value)}
@@ -1137,7 +1196,9 @@ export function AdminView({
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] text-[#8E9F96]">Amount (ETB)</label>
+                <label className="block text-[11px] text-[#8E9F96]">
+                  {copy.admin.amountLabel}
+                </label>
                 <input
                   type="number"
                   min={1}
@@ -1152,7 +1213,7 @@ export function AdminView({
 
             <div>
               <label className="block text-[11px] text-[#8E9F96]">
-                Transaction Reference ID
+                {copy.admin.txRefLabel}
               </label>
               <input
                 type="text"
@@ -1160,20 +1221,20 @@ export function AdminView({
                 minLength={4}
                 value={smsRefInput}
                 onChange={(e) => setSmsRefInput(e.target.value.toUpperCase())}
-                placeholder="e.g. TB-2026-441820 or FT231048921"
+                placeholder={copy.admin.txRefPlaceholder}
                 className="mt-1 w-full rounded-lg border border-white/15 bg-[#0E1814] px-3 py-2 font-mono text-xs text-[#F3F6F4]"
               />
             </div>
 
             <div>
               <label className="block text-[11px] text-[#8E9F96]">
-                Raw SMS Body (optional)
+                {copy.admin.rawSmsLabel}
               </label>
               <textarea
                 rows={3}
                 value={smsRawInput}
                 onChange={(e) => setSmsRawInput(e.target.value)}
-                placeholder="You have received 500 ETB from ... Ref TB-2026-441820"
+                placeholder={copy.admin.rawSmsPlaceholder}
                 className="mt-1 w-full rounded-lg border border-white/15 bg-[#0E1814] px-3 py-2 text-xs text-[#F3F6F4]"
               />
             </div>
@@ -1183,18 +1244,18 @@ export function AdminView({
               disabled={submittingSms}
               className="w-full rounded-lg bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-50 transition-colors cursor-pointer"
             >
-              {submittingSms ? 'Matching SMS...' : 'Log SMS & Auto-Match Deposit'}
+              {submittingSms ? copy.admin.matchingSms : copy.admin.logSmsBtn}
             </button>
           </form>
 
-          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-7">
+          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-7">
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Received Bank SMS Logs (receivedBankSMS)
+              {copy.admin.receivedSmsTitle}
             </h2>
             <div className="mt-4 space-y-3">
               {safeDashboardSmsLogs.length === 0 ? (
                 <p className="py-10 text-center text-xs text-[#8E9F96]">
-                  No incoming Telebirr/CBE SMS webhook logs recorded yet.
+                  {copy.admin.noSmsYet}
                 </p>
               ) : (
                 safeDashboardSmsLogs.map((sms) => (
@@ -1209,9 +1270,9 @@ export function AdminView({
                         <span className="text-[#F3F6F4] tabular-nums">
                           {sms.amount.toLocaleString()} ETB
                         </span>
-                        <span className="text-[#8E9F96]">· {sms.channel}</span>
+                        <span className="text-[#8E9F96]">· {tChannel(sms.channel)}</span>
                       </div>
-                      <p className="break-words text-xs text-[#A3B3AA]">{sms.rawText}</p>
+                      <p className="break-words text-xs text-[#A3B3AA]">{tDynamic(sms.rawText)}</p>
                       <p className="font-mono text-[11px] text-[#73857C] tabular-nums">
                         {new Date(sms.receivedAt).toLocaleString()}
                       </p>
@@ -1221,7 +1282,7 @@ export function AdminView({
                         sms.matched ? 'text-[#4ADE80]' : 'text-[#FDE047]'
                       }`}
                     >
-                      {sms.matched ? 'Auto-Matched & Credited' : 'Unmatched'}
+                      {sms.matched ? copy.admin.autoMatchedCredited : copy.admin.unmatched}
                     </span>
                   </div>
                 ))
@@ -1234,14 +1295,14 @@ export function AdminView({
       {/* STAKE & SYSTEM CONTROLS */}
       {tab === 'controls' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-5">
+          <div className="space-y-5 rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-5">
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Stake Tiers &amp; Limits
+              {copy.admin.stakesLimitsTitle}
             </h2>
 
             <div>
               <span className="block text-xs font-medium text-[#CBD5CF]">
-                Active Stake Tiers (ETB)
+                {copy.admin.activeStakeTiers}
               </span>
               <div className="mt-2 flex flex-wrap gap-2">
                 {safeStakeTiers.map((tier) => (
@@ -1253,7 +1314,7 @@ export function AdminView({
                     {safeStakeTiers.length > 1 && (
                       <button
                         type="button"
-                        aria-label={`Remove ${tier} ETB tier`}
+                        aria-label={`${tier} ETB`}
                         onClick={() =>
                           saveSystemConfig(
                             safeStakeTiers.filter((t) => t !== tier)
@@ -1288,14 +1349,16 @@ export function AdminView({
                   className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Add Tier
+                  {copy.admin.addTier}
                 </button>
               </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div>
-                <label className="block text-[11px] text-[#8E9F96]">Min Deposit (ETB)</label>
+                <label className="block text-[11px] text-[#8E9F96]">
+                  {copy.admin.minDepositLabel}
+                </label>
                 <input
                   type="number"
                   value={minDepositDraft}
@@ -1304,7 +1367,9 @@ export function AdminView({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#8E9F96]">Max Deposit (ETB)</label>
+                <label className="block text-[11px] text-[#8E9F96]">
+                  {copy.admin.maxDepositLabel}
+                </label>
                 <input
                   type="number"
                   value={maxDepositDraft}
@@ -1313,7 +1378,9 @@ export function AdminView({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#8E9F96]">Commission (%)</label>
+                <label className="block text-[11px] text-[#8E9F96]">
+                  {copy.admin.commissionLabel}
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -1330,21 +1397,21 @@ export function AdminView({
               onClick={() => saveSystemConfig()}
               className="w-full rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/15 px-4 py-2.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/25 transition-colors cursor-pointer"
             >
-              Save Platform Parameters
+              {copy.admin.saveParamsBtn}
             </button>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A] p-6 lg:col-span-7">
+          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A] p-5 sm:p-6 lg:col-span-7">
             <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-              Player Accounts &amp; Balances
+              {copy.admin.playerAccountsTitle}
             </h2>
             <table className="mt-4 w-full text-left text-xs">
               <thead className="border-b border-white/10 text-[#8E9F96]">
                 <tr>
-                  <th className="py-2 font-medium">Player</th>
-                  <th className="py-2 font-medium text-right">Balance</th>
-                  <th className="py-2 font-medium">Status</th>
-                  <th className="py-2 font-medium text-right">Controls</th>
+                  <th className="py-2 font-medium">{copy.admin.colPlayer}</th>
+                  <th className="py-2 font-medium text-right">{copy.admin.colAmount}</th>
+                  <th className="py-2 font-medium">{copy.admin.colStatus}</th>
+                  <th className="py-2 font-medium text-right">{copy.admin.colControls}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
@@ -1354,16 +1421,16 @@ export function AdminView({
                       {u.displayName}{' '}
                       <span className="font-mono text-[11px] text-[#8E9F96]">{u.handle}</span>
                     </td>
-                    <td className="py-3 text-right font-mono font-semibold text-[#D4AF37] tabular-nums">
+                    <td className="py-3 text-right font-mono font-semibold text-[#D4AF37] tabular-nums whitespace-nowrap">
                       {u.balanceETB.toLocaleString()} ETB
                     </td>
-                    <td className="py-3">
+                    <td className="py-3 whitespace-nowrap">
                       <span
                         className={
                           u.status === 'active' ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'
                         }
                       >
-                        {u.status}
+                        {tStatus(u.status)}
                       </span>
                     </td>
                     <td className="py-3 text-right">
@@ -1380,7 +1447,7 @@ export function AdminView({
                           onClick={() => updateUser(u.id, { clearCooldown: true })}
                           className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] cursor-pointer whitespace-nowrap"
                         >
-                          Clear 2h Lock
+                          {copy.admin.clear2hLock}
                         </button>
                         <button
                           type="button"
@@ -1389,9 +1456,9 @@ export function AdminView({
                               status: u.status === 'active' ? 'suspended' : 'active',
                             })
                           }
-                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#DC2626] cursor-pointer"
+                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#DC2626] cursor-pointer whitespace-nowrap"
                         >
-                          {u.status === 'active' ? 'Suspend' : 'Activate'}
+                          {u.status === 'active' ? copy.admin.suspend : copy.admin.activate}
                         </button>
                       </div>
                     </td>
@@ -1406,7 +1473,7 @@ export function AdminView({
       {/* Screenshot Inspection Lightbox */}
       {inspectScreenshot && (
         <div
-          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 p-6"
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 p-4 sm:p-6"
           onClick={() => setInspectScreenshot(null)}
         >
           <div
@@ -1423,7 +1490,7 @@ export function AdminView({
                   {inspectScreenshot.userPhone ? ` · ${inspectScreenshot.userPhone}` : ''}
                 </p>
                 <p className="mt-0.5 text-[11px] text-[#8E9F96] tabular-nums">
-                  Submitted {new Date(inspectScreenshot.createdAt).toLocaleString()}
+                  {copy.admin.submittedPrefix} {new Date(inspectScreenshot.createdAt).toLocaleString()}
                   {inspectScreenshot.provider === 'cloudinary' ? ' · Cloudinary CDN' : ''}
                 </p>
               </div>
@@ -1432,12 +1499,12 @@ export function AdminView({
                 onClick={() => setInspectScreenshot(null)}
                 className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-[#CBD5CF] hover:text-white cursor-pointer"
               >
-                Close
+                {copy.admin.closeBtn}
               </button>
             </div>
             <img
               src={inspectScreenshot.url}
-              alt={`Receipt for ${inspectScreenshot.txCode}`}
+              alt={inspectScreenshot.txCode}
               className="w-full rounded-lg border border-white/10"
             />
             {inspectScreenshot.status === 'Pending Review' && (
@@ -1446,7 +1513,7 @@ export function AdminView({
                   type="text"
                   value={rejectNoteDraft}
                   onChange={(e) => setRejectNoteDraft(e.target.value)}
-                  placeholder="Optional rejection note for user (if rejecting)"
+                  placeholder={copy.admin.rejectNotePlaceholder}
                   className="w-full rounded-lg border border-white/15 bg-[#0E1814] px-3 py-2 text-xs text-[#F3F6F4] focus:border-[#D4AF37] focus:outline-none"
                 />
                 <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1456,7 +1523,7 @@ export function AdminView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#DC2626]/20 px-4 py-2 text-xs font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
-                    Reject
+                    {copy.admin.reject}
                   </button>
                   <button
                     type="button"
@@ -1464,7 +1531,7 @@ export function AdminView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#15803D] cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    Approve / Confirm Deposit
+                    {copy.admin.approveDeposit}
                   </button>
                 </div>
               </div>
@@ -1477,7 +1544,7 @@ export function AdminView({
       {depositToasts.length > 0 && (
         <div
           aria-live="polite"
-          aria-label="New Deposit Notifications"
+          aria-label={copy.admin.newDepositToastTitle}
           className="fixed bottom-5 right-5 z-[120] flex w-full max-w-sm flex-col gap-2.5 px-4 sm:px-0"
         >
           {depositToasts.map((item) => (
@@ -1493,14 +1560,14 @@ export function AdminView({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <p className="font-display text-xs font-bold text-[#F3F6F4]">
-                      New Deposit Screenshot Uploaded
+                      {copy.admin.newDepositToastTitle}
                     </p>
                     <button
                       type="button"
                       onClick={() =>
                         setDepositToasts((prev) => prev.filter((t) => t.id !== item.id))
                       }
-                      aria-label="Dismiss deposit alert"
+                      aria-label={copy.admin.closeBtn}
                       className="text-[#8E9F96] hover:text-[#F3F6F4] cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1511,14 +1578,14 @@ export function AdminView({
                     {item.userPhone ? (
                       <span className="font-mono text-[#A3B3AA]"> ({item.userPhone})</span>
                     ) : null}{' '}
-                    submitted{' '}
+                    {copy.admin.submittedWord}{' '}
                     <span className="font-mono font-semibold text-[#D4AF37] tabular-nums">
                       {item.amountETB.toLocaleString()} ETB
                     </span>
                   </p>
                   <div className="mt-2 flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] text-[#8E9F96]">
-                      Ref: {item.transactionCode}
+                      {copy.admin.refWord} {item.transactionCode}
                     </span>
                     <button
                       type="button"
@@ -1528,7 +1595,7 @@ export function AdminView({
                       }}
                       className="rounded-md bg-[#D4AF37] px-2.5 py-1 text-[11px] font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      Review Deposit
+                      {copy.admin.reviewDepositBtn}
                     </button>
                   </div>
                 </div>

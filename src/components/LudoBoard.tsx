@@ -6,6 +6,7 @@ import {
   STAR_OUTER_INDICES,
 } from '../shared/ludoEngine';
 import type { MatchState, PlayerSeatColor } from '../shared/types';
+import { useI18n } from '../i18n/LanguageContext';
 import { soundFX } from '../utils/sound';
 import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 
@@ -259,6 +260,7 @@ export function LudoBoard({
   onAnimatingChange,
   onSelectToken,
 }: LudoBoardProps) {
+  const { copy } = useI18n();
   const safeTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
     red: normalizeTokenTuple(match?.tokens?.red),
     yellow: normalizeTokenTuple(match?.tokens?.yellow),
@@ -553,7 +555,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
             </div>
             <span className="pointer-events-none absolute bottom-1 left-2 text-[10px] font-bold text-white/85">
-              Green
+              {copy.arena.greenLabel}
             </span>
           </div>
 
@@ -573,7 +575,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
             </div>
             <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-[#451A03]">
-              {match.players?.yellow?.displayName ?? 'Yellow'}
+              {match.players?.yellow?.displayName ?? copy.arena.yellowLabel}
             </span>
           </div>
 
@@ -593,7 +595,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
             </div>
             <span className="pointer-events-none absolute bottom-1 left-2 right-2 truncate text-[10px] font-bold text-white">
-              {match.players?.red?.displayName ?? 'Red'}
+              {match.players?.red?.displayName ?? copy.arena.redLabel}
             </span>
           </div>
 
@@ -609,7 +611,7 @@ export function LudoBoard({
               <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
             </div>
             <span className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-bold text-white/85">
-              Blue
+              {copy.arena.blueLabel}
             </span>
           </div>
 
@@ -634,11 +636,11 @@ export function LudoBoard({
                 y="53.5"
                 textAnchor="middle"
                 fill="#0F172A"
-                fontSize="8.5"
+                fontSize="8.2"
                 fontWeight="800"
-                fontFamily="Outfit, sans-serif"
+                fontFamily="Outfit, 'Noto Sans Ethiopic', sans-serif"
               >
-                HOME
+                {copy.arena.homeLabel}
               </text>
             </svg>
           </div>
@@ -728,7 +730,7 @@ export function LudoBoard({
                       onSelectToken(tok.index);
                     }
                   }}
-                  aria-label={`${tok.color} pawn ${tok.index + 1}${tok.isLegal ? ' (movable)' : ''}`}
+                  aria-label={`${tok.color === 'red' ? copy.arena.redLabel : copy.arena.yellowLabel} ${copy.arena.pawnWord} ${tok.index + 1}${tok.isLegal ? ` ${copy.arena.movableTag}` : ''}`}
                   className={`absolute flex items-center justify-center rounded-full touch-manipulation select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
                     tok.isLegal
                       ? 'pointer-events-auto -inset-[20%] p-[18%] cursor-pointer'
