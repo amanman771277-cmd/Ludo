@@ -468,11 +468,15 @@ export function AdminView({
         setSmsRefInput('');
         setSmsAmountInput('');
         setSmsRawInput('');
-        setActionMessage(
-          res.matchedDepositId
-            ? `${copy.admin.smsMatchSuccess} (${res.smsLog.referenceId}).`
-            : `${copy.admin.smsLoggedNoMatch} (${res.smsLog.referenceId})`
-        );
+        if (res.duplicate) {
+          setActionMessage(`${copy.admin.smsDuplicateBlocked} (${res.smsLog.referenceId}).`);
+        } else if (res.matchedDepositId) {
+          setActionMessage(`${copy.admin.smsMatchSuccess} (${res.smsLog.referenceId}).`);
+        } else if (res.mismatchReason) {
+          setActionMessage(`${copy.admin.smsMismatchPrefix} ${tDynamic(res.mismatchReason)}`);
+        } else {
+          setActionMessage(`${copy.admin.smsLoggedNoMatch} (${res.smsLog.referenceId})`);
+        }
         return;
       }
 
@@ -493,6 +497,8 @@ export function AdminView({
       const data = (await res.json()) as {
         dashboard?: AdminDashboardPayload;
         matchedDepositId?: string | null;
+        duplicate?: boolean;
+        mismatchReason?: string;
         error?: string;
       };
       if (res.ok && data.dashboard) {
@@ -500,11 +506,15 @@ export function AdminView({
         setSmsRefInput('');
         setSmsAmountInput('');
         setSmsRawInput('');
-        setActionMessage(
-          data.matchedDepositId
-            ? `${copy.admin.smsMatchSuccess} (${refId}).`
-            : `${copy.admin.smsLoggedNoMatch} (${refId})`
-        );
+        if (data.duplicate) {
+          setActionMessage(`${copy.admin.smsDuplicateBlocked} (${refId}).`);
+        } else if (data.matchedDepositId) {
+          setActionMessage(`${copy.admin.smsMatchSuccess} (${refId}).`);
+        } else if (data.mismatchReason) {
+          setActionMessage(`${copy.admin.smsMismatchPrefix} ${tDynamic(data.mismatchReason)}`);
+        } else {
+          setActionMessage(`${copy.admin.smsLoggedNoMatch} (${refId})`);
+        }
       } else {
         setActionMessage(data.error ? tDynamic(data.error) : copy.admin.smsFailedMsg);
       }

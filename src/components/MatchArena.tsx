@@ -10,6 +10,7 @@ import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 interface MatchArenaProps {
   match: MatchState | null;
   currentUserId: string;
+  isRtdbMatch?: boolean;
   onRoll: (matchId: string) => void;
   onMoveToken: (matchId: string, tokenIndex: number) => void;
   onForfeit: (matchId: string) => void;
@@ -50,6 +51,7 @@ function DieFace({ value, rolling }: { value: number | null; rolling: boolean })
 export function MatchArena({
   match: propMatch,
   currentUserId,
+  isRtdbMatch = false,
   onRoll,
   onMoveToken,
   onForfeit,
@@ -115,7 +117,7 @@ export function MatchArena({
       return;
     }
 
-    if (isPawnAnimatingRef.current && propMatch.updatedAt > currentPresented.updatedAt) {
+    if (isPawnAnimatingRef.current && propMatch.updatedAt >= currentPresented.updatedAt) {
       queuedMatchRef.current = propMatch;
       return;
     }
@@ -161,18 +163,31 @@ export function MatchArena({
     }
   }, [propMatch?.id, onSyncMatch]);
 
-  // Safety-net resync if a no-valid-move 1.2s auto-pass or turn deadline passes without a WS push
+  // Safety-net resync if a no-valid-move auto-pass, forced single-move, or turn deadline passes without a push
   useEffect(() => {
     if (!match || match.phase === 'FINISHED' || isPawnAnimating) return;
+    const referenceNow = isRtdbMatch ? getRealtimeServerNow() : Date.now();
     const isAutoPassing = match.phase === 'MOVE' && safeLegalTokenIndices.length === 0;
+    const isAutoMovingSingle = match.phase === 'MOVE' && safeLegalTokenIndices.length === 1;
+    const rawDelayMs = Math.max(400, match.turnDeadline - referenceNow + 500);
     const delayMs = isAutoPassing
       ? 1350
-      : Math.max(400, match.turnDeadline - Date.now() + 500);
+      : isAutoMovingSingle
+        ? Math.min(rawDelayMs, 1150)
+        : rawDelayMs;
 
-    const t = setTimeout(() => {
+    let repeatTimer: ReturnType<typeof setInterval> | null = null;
+    const initialTimer = setTimeout(() => {
       onSyncMatch(match.id);
+      repeatTimer = setInterval(() => {
+        onSyncMatch(match.id);
+      }, 1200);
     }, delayMs);
-    return () => clearTimeout(t);
+
+    return () => {
+      clearTimeout(initialTimer);
+      if (repeatTimer) clearInterval(repeatTimer);
+    };
   }, [
     match?.id,
     match?.phase,
@@ -181,6 +196,7 @@ export function MatchArena({
     match?.turnDeadline,
     safeLegalTokenIndices.length,
     isPawnAnimating,
+    isRtdbMatch,
     onSyncMatch,
   ]);
 
@@ -228,9 +244,13 @@ export function MatchArena({
         ? 'yellow'
         : null;
 
+  const serverSyncedNow = getRealtimeServerNow();
+  const effectiveNow = Math.max(now, serverSyncedNow);
+  const turnClockNow = isRtdbMatch ? now + (serverSyncedNow - Date.now()) : now;
+
   const isMyTurn = myColor !== null && match.currentTurn === myColor;
   const canRoll = isMyTurn && match.phase === 'ROLL' && !actionBusy && !isPawnAnimating;
-  const secondsLeft = Math.max(0, Math.ceil((match.turnDeadline - now) / 1000));
+  const secondsLeft = Math.max(0, Math.ceil((match.turnDeadline - turnClockNow) / 1000));
   const timerPct = Math.min(100, (secondsLeft / 25) * 100);
 
   const redHomeCount = safeRedTokens.filter((p) => p === 56).length;
@@ -239,8 +259,6 @@ export function MatchArena({
   const opponentColor: PlayerSeatColor | null =
     myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
   const opponentSeat = opponentColor ? match.players?.[opponentColor] : null;
-  const serverSyncedNow = getRealtimeServerNow();
-  const effectiveNow = Math.max(now, serverSyncedNow);
   const disconnectSecondsLeft =
     opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
       ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - effectiveNow) / 1000))
@@ -388,7 +406,9 @@ export function MatchArena({
                       ? `${copy.arena.rolledWord} ${match.diceValue ?? ''} · ${copy.arena.noMovesPassing}`
                       : isMyTurn
                         ? match.phase === 'MOVE'
-                          ? copy.arena.selectToken
+                          ? safeLegalTokenIndices.length === 1
+                            ? copy.arena.movingPawn
+                            : copy.arena.selectToken
                           : copy.arena.yourTurn
                         : `${match.players?.[match.currentTurn]?.displayName ?? copy.arena.opponentFallback}${copy.arena.turnSuffix}`}
               </span>
@@ -458,7 +478,9 @@ export function MatchArena({
                         : noMovesAvailable
                           ? copy.arena.noMovesPassing
                           : isMyTurn && match.phase === 'MOVE'
-                            ? copy.arena.clickHighlightedPawn
+                            ? safeLegalTokenIndices.length === 1
+                              ? copy.arena.movingPawn
+                              : copy.arena.clickHighlightedPawn
                             : copy.arena.opponentTurn}
                   </button>
                 )}

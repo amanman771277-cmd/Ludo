@@ -11,10 +11,13 @@ import { AuthModal, type AuthModalMode } from './components/AuthModal';
 import { auth, databaseBackend, isFirebaseConfigured } from './firebase';
 import { useI18n } from './i18n/LanguageContext';
 import {
+  advanceExpiredRealtimeMatchTurn,
   bindRealtimeMatchSeatPresence,
   claimRealtimeDisconnectTimeoutWin,
   clearUserActiveMatch,
   ensureDefaultSystemSettingsIfAdmin,
+  fetchRealtimeMatchState,
+  forfeitRealtimeMatch,
   formatFirestoreUserError,
   getRealtimeServerNow,
   ingestAndMatchSmsLogInFirestore,
@@ -24,7 +27,11 @@ import {
   markLobbyPresenceOffline,
   markRealtimeMatchSeatOffline,
   normalizeMatchState,
+  passRealtimeMatchTurn,
+  performRealtimeMatchMove,
+  performRealtimeMatchRoll,
   reconcileExpiredWithdrawalsInFirestore,
+  reconcilePendingDepositWithSmsInFirestore,
   resolveGoogleRedirectResult,
   saveRealtimeMatchState,
   sendChallengeRealtime,
@@ -71,6 +78,7 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from './shared/types';
+import { compactTransactionRef } from './shared/smsParser';
 
 function hasSessionMatchFlag(prefix: string, matchId: string): boolean {
   try {
@@ -173,6 +181,17 @@ export default function App() {
   const settledMatchIdsRef = useRef<Set<string>>(new Set());
   const autoOpenedMatchIdRef = useRef<string | null>(null);
   const sentChallengeUnsubsRef = useRef<Map<string, () => void>>(new Map());
+  const globalSeenDepositsRef = useRef<Map<string, DepositRecord['status']>>(new Map());
+  const globalSeenDepsInitUserRef = useRef<string | null>(null);
+  const reconciledPairsAttemptedRef = useRef<Set<string>>(new Set());
+  const rtdbMatchIdsRef = useRef<Set<string>>(new Set());
+  const rtdbActiveMatchIdRef = useRef<string | null>(null);
+  rtdbActiveMatchIdRef.current = rtdbActiveMatchId;
+
+  const isRtdbMatchId = useCallback((matchId?: string | null) => {
+    if (!matchId || databaseBackend !== 'rtdb') return false;
+    return rtdbMatchIdsRef.current.has(matchId) || rtdbActiveMatchIdRef.current === matchId;
+  }, []);
 
   const clearAllSentChallengeWatchers = useCallback(() => {
     for (const unsub of sentChallengeUnsubsRef.current.values()) {
@@ -436,6 +455,7 @@ export default function App() {
     };
 
     const syncFirebaseProfileToServer = async (profile: UserProfile, adminFlag: boolean) => {
+      const isAdminSessionFlag = Boolean(profile.isAdmin || adminFlag);
       const syncKey = [
         profile.id,
         profile.displayName,
@@ -444,7 +464,7 @@ export default function App() {
         profile.lockedWithdrawalETB ?? 0,
         profile.currentTier,
         profile.status,
-        Boolean(profile.isAdmin || adminFlag),
+        isAdminSessionFlag,
       ].join('|');
 
       if (lastSyncedFirebaseKeyRef.current === syncKey && authTokenRef.current) {
@@ -453,12 +473,17 @@ export default function App() {
       lastSyncedFirebaseKeyRef.current = syncKey;
 
       try {
+        const firebaseIdToken =
+          isAdminSessionFlag && auth?.currentUser
+            ? await auth.currentUser.getIdToken().catch(() => undefined)
+            : undefined;
         const res = await fetch('/api/auth/firebase-sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             user: profile,
-            isAdminSession: Boolean(profile.isAdmin || adminFlag),
+            isAdminSession: isAdminSessionFlag,
+            ...(firebaseIdToken ? { firebaseIdToken } : {}),
           }),
         });
         if (!res.ok || !mountedRef.current) return;
@@ -466,6 +491,7 @@ export default function App() {
           authToken: string;
           adminToken?: string;
           activeMatch?: MatchState | null;
+          pendingSmsLogs?: SmsLogRecord[];
         };
         if (!mountedRef.current) return;
 
@@ -477,6 +503,18 @@ export default function App() {
         }
         if (syncData.activeMatch) {
           applyIncomingMatchState(syncData.activeMatch);
+        }
+        if (isAdminSessionFlag && Array.isArray(syncData.pendingSmsLogs)) {
+          for (const sms of syncData.pendingSmsLogs) {
+            void ingestAndMatchSmsLogInFirestore({
+              id: sms.id,
+              channel: sms.channel,
+              referenceId: sms.referenceId,
+              amount: sms.amount,
+              rawText: sms.rawText,
+              receivedAt: sms.receivedAt,
+            }).catch(() => {});
+          }
         }
         if (wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(
@@ -745,6 +783,66 @@ export default function App() {
     freshLivePlayers,
   ]);
 
+  // Global notification toast when a Firebase user's pending deposit becomes Verified & credited
+  useEffect(() => {
+    if (!user || user.authProvider !== 'google') {
+      globalSeenDepositsRef.current.clear();
+      globalSeenDepsInitUserRef.current = null;
+      return;
+    }
+
+    const safeDeps = toSafeArray<DepositRecord>(deposits);
+    if (globalSeenDepsInitUserRef.current !== user.id) {
+      globalSeenDepositsRef.current.clear();
+      for (const dep of safeDeps) {
+        globalSeenDepositsRef.current.set(dep.id, dep.status);
+      }
+      globalSeenDepsInitUserRef.current = user.id;
+      return;
+    }
+
+    for (const dep of safeDeps) {
+      const prevStatus = globalSeenDepositsRef.current.get(dep.id);
+      if (prevStatus === 'Pending Review' && dep.status === 'Verified') {
+        showToast(
+          `${copyRef.current.app.depositConfirmedToastPrefix} ${dep.requestedAmountETB.toLocaleString()} ${copyRef.current.app.depositConfirmedToastSuffix}`
+        );
+      }
+      globalSeenDepositsRef.current.set(dep.id, dep.status);
+    }
+  }, [user?.id, user?.authProvider, deposits, showToast]);
+
+  // Admin live auto-reconciler for reverse-order SMS + pending deposit matching in Firebase/RTDB
+  useEffect(() => {
+    if (!isFirebaseAdmin) return;
+    const safeDeps = toSafeArray<DepositRecord>(adminDeposits);
+    const safeSms = toSafeArray<SmsLogRecord>(adminSmsLogs);
+    if (safeDeps.length === 0 || safeSms.length === 0) return;
+
+    const unmatchedSmsByCompactRef = new Map<string, SmsLogRecord>();
+    for (const sms of safeSms) {
+      if (sms.matched) continue;
+      const compact = compactTransactionRef(sms.referenceId);
+      if (compact.length >= 4 && !unmatchedSmsByCompactRef.has(compact)) {
+        unmatchedSmsByCompactRef.set(compact, sms);
+      }
+    }
+    if (unmatchedSmsByCompactRef.size === 0) return;
+
+    for (const dep of safeDeps) {
+      if (dep.status !== 'Pending Review') continue;
+      const depCompact = compactTransactionRef(dep.transactionCode);
+      const matchingSms = unmatchedSmsByCompactRef.get(depCompact);
+      if (!matchingSms) continue;
+
+      const pairKey = `${dep.id}|${matchingSms.id}`;
+      if (reconciledPairsAttemptedRef.current.has(pairKey)) continue;
+      reconciledPairsAttemptedRef.current.add(pairKey);
+
+      void reconcilePendingDepositWithSmsInFirestore(dep, [matchingSms]).catch(() => {});
+    }
+  }, [isFirebaseAdmin, adminDeposits, adminSmsLogs]);
+
   // Client-side 24h withdrawal auto-refund reconciliation in Firestore (on change + every 60s)
   useEffect(() => {
     if (!user || user.authProvider !== 'google') return;
@@ -835,17 +933,27 @@ export default function App() {
     }
   }, [activeMatch, user?.id, user?.authProvider]);
 
-  // Serverless RTDB challenges & match listeners (for static deployments without WS server)
+  // Live RTDB challenges & active match listeners (works seamlessly alongside or without Express WS)
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !user?.id || user.authProvider !== 'google') return;
 
     const unsubChallenges = subscribeIncomingChallengesRealtime(user.id, (invites) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) return;
-      setIncomingChallenges(invites);
+      setIncomingChallenges((prev) => {
+        const wsOnly = toSafeArray<ChallengeInvite>(prev).filter((c) => !c.id.startsWith('chal_'));
+        const merged = [...invites];
+        for (const wsInv of wsOnly) {
+          if (!merged.some((m) => m.id === wsInv.id)) {
+            merged.push(wsInv);
+          }
+        }
+        return merged.sort((a, b) => b.createdAt - a.createdAt);
+      });
     });
 
     const unsubActiveId = subscribeUserActiveMatchId(user.id, (matchId) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      if (matchId) {
+        rtdbMatchIdsRef.current.add(matchId);
+      }
       setRtdbActiveMatchId(matchId);
     });
 
@@ -857,17 +965,20 @@ export default function App() {
 
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !rtdbActiveMatchId) return;
+    rtdbMatchIdsRef.current.add(rtdbActiveMatchId);
     return subscribeRealtimeMatchState(rtdbActiveMatchId, (match) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      rtdbMatchIdsRef.current.add(match.id);
       applyIncomingMatchState(match);
     });
   }, [rtdbActiveMatchId, applyIncomingMatchState]);
 
-  // RTDB live seat presence & onDisconnect tracking for 30s auto-win when playing serverless
+  // RTDB live seat presence & onDisconnect tracking for 30s auto-win on RTDB matches
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
     if (activeMatch.players.yellow.isBot || !user?.id) return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    const isRtdbMatch =
+      rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id);
+    if (!isRtdbMatch && wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const myColor: PlayerSeatColor | null =
       activeMatch.players.red.userId === user.id
@@ -886,13 +997,21 @@ export default function App() {
       window.removeEventListener('offline', handleBrowserOffline);
       unbind();
     };
-  }, [activeMatch?.id, activeMatch?.phase, activeMatch?.players?.yellow?.isBot, user?.id]);
+  }, [
+    activeMatch?.id,
+    activeMatch?.phase,
+    activeMatch?.players?.yellow?.isBot,
+    user?.id,
+    rtdbActiveMatchId,
+  ]);
 
-  // RTDB 30-second disconnect timeout claim for waiting online player
+  // RTDB 30-second disconnect timeout claim for waiting online player on RTDB matches
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
     if (activeMatch.players.yellow.isBot || !user?.id) return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    const isRtdbMatch =
+      rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id);
+    if (!isRtdbMatch && wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const myColor: PlayerSeatColor | null =
       activeMatch.players.red.userId === user.id
@@ -938,57 +1057,195 @@ export default function App() {
     activeMatch?.players?.yellow?.disconnectedAt,
     activeMatch?.players?.yellow?.isBot,
     user?.id,
+    rtdbActiveMatchId,
     applyIncomingMatchState,
     showToast,
   ]);
 
-  // Serverless client-side bot & auto-pass loop (only active when WS server is disconnected)
+  // Atomic RTDB & local bot automation: forced single-pawn auto-move, no-move auto-pass, & 0s turn-deadline fallback
   useEffect(() => {
     if (!activeMatch || activeMatch.phase === 'FINISHED') return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+
+    const isRtdbMatch =
+      databaseBackend === 'rtdb' &&
+      !activeMatch.players.yellow.isBot &&
+      (rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id));
+    const isLocalBotMatch =
+      Boolean(activeMatch.players.yellow.isBot) &&
+      !isRtdbMatch &&
+      wsRef.current?.readyState !== WebSocket.OPEN;
+
+    if (!isRtdbMatch && !isLocalBotMatch) return;
 
     const currentSeat = activeMatch.players[activeMatch.currentTurn];
     const legalIndices = toSafeArray<number>(activeMatch.legalTokenIndices);
+    const currentUid = user?.id ?? '';
+    const myColor: PlayerSeatColor | null =
+      activeMatch.players.red.userId === currentUid
+        ? 'red'
+        : activeMatch.players.yellow.userId === currentUid
+          ? 'yellow'
+          : null;
+    const isMyTurn = myColor !== null && activeMatch.currentTurn === myColor;
 
-    if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
-      const timer = setTimeout(() => {
-        const next = applyClientPassTurn(activeMatch);
-        setActiveMatch(next);
-        if (!next.players.yellow.isBot) {
-          void saveRealtimeMatchState(next).catch((err) => {
-            showToast(formatFirestoreUserError(err), 'error');
-          });
-        }
-      }, 1050);
-      return () => clearTimeout(timer);
+    if (isRtdbMatch) {
+      const cleanups: Array<() => void> = [];
+
+      // 1. No valid moves -> auto-pass turn atomically
+      if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
+        const delay = isMyTurn ? 950 : 1850;
+        const passTimer = setTimeout(() => {
+          void passRealtimeMatchTurn(activeMatch.id, activeMatch.updatedAt)
+            .then((next) => {
+              if (next && mountedRef.current) applyIncomingMatchState(next);
+            })
+            .catch(() => {});
+        }, delay);
+        cleanups.push(() => clearTimeout(passTimer));
+      }
+
+      // 2. Forced single legal token -> automatically move without requiring tap
+      if (
+        activeMatch.phase === 'MOVE' &&
+        legalIndices.length === 1 &&
+        isMyTurn &&
+        myColor
+      ) {
+        const onlyToken = legalIndices[0];
+        const autoMoveTimer = setTimeout(() => {
+          void performRealtimeMatchMove(activeMatch.id, myColor, onlyToken)
+            .then((next) => {
+              if (next && mountedRef.current) applyIncomingMatchState(next);
+            })
+            .catch(() => {});
+        }, 500);
+        cleanups.push(() => clearTimeout(autoMoveTimer));
+      }
+
+      // 3. Turn-deadline 0s fallback (paused if active seat is disconnected in 30s reconnect window)
+      const activeSeatDisconnected = Boolean(
+        currentSeat && !currentSeat.isBot && !currentSeat.connected
+      );
+      if (!activeSeatDisconnected) {
+        const serverNow = getRealtimeServerNow();
+        const staggerMs = isMyTurn ? 300 : 950;
+        const waitMs = Math.max(250, activeMatch.turnDeadline - serverNow + staggerMs);
+        let retryInterval: ReturnType<typeof setInterval> | null = null;
+        const deadlineTimer = setTimeout(() => {
+          const runDeadlineAdvance = () => {
+            void advanceExpiredRealtimeMatchTurn(activeMatch.id)
+              .then((next) => {
+                if (next && mountedRef.current) applyIncomingMatchState(next);
+              })
+              .catch(() => {});
+          };
+          runDeadlineAdvance();
+          retryInterval = setInterval(runDeadlineAdvance, 1500);
+        }, waitMs);
+        cleanups.push(() => {
+          clearTimeout(deadlineTimer);
+          if (retryInterval) clearInterval(retryInterval);
+        });
+      }
+
+      return () => {
+        for (const fn of cleanups) fn();
+      };
     }
 
-    if (currentSeat?.isBot) {
+    // Local Bot Match automation
+    const cleanups: Array<() => void> = [];
+    if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
+      const t = setTimeout(() => {
+        setActiveMatch(applyClientPassTurn(activeMatch));
+      }, 1000);
+      cleanups.push(() => clearTimeout(t));
+    } else if (
+      activeMatch.phase === 'MOVE' &&
+      legalIndices.length === 1 &&
+      !currentSeat?.isBot
+    ) {
+      const onlyToken = legalIndices[0];
+      const t = setTimeout(() => {
+        const next = applyClientMove(activeMatch, activeMatch.currentTurn, onlyToken);
+        if (next) setActiveMatch(next);
+      }, 500);
+      cleanups.push(() => clearTimeout(t));
+    } else if (currentSeat?.isBot) {
       if (activeMatch.phase === 'ROLL') {
-        const timer = setTimeout(() => {
+        const t = setTimeout(() => {
           const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
           if (next) setActiveMatch(next);
         }, 550);
-        return () => clearTimeout(timer);
-      }
-
-      if (activeMatch.phase === 'MOVE' && legalIndices.length > 0) {
-        const timer = setTimeout(() => {
+        cleanups.push(() => clearTimeout(t));
+      } else if (activeMatch.phase === 'MOVE' && legalIndices.length > 0) {
+        const t = setTimeout(() => {
           const tokenIdx = pickClientBotToken(activeMatch, activeMatch.currentTurn);
           if (tokenIdx >= 0) {
             const next = applyClientMove(activeMatch, activeMatch.currentTurn, tokenIdx);
             if (next) setActiveMatch(next);
           }
         }, 650);
-        return () => clearTimeout(timer);
+        cleanups.push(() => clearTimeout(t));
       }
+    } else {
+      // Human turn deadline fallback in local bot match
+      const waitMs = Math.max(250, activeMatch.turnDeadline - Date.now() + 250);
+      const t = setTimeout(() => {
+        if (activeMatch.phase === 'ROLL') {
+          const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
+          if (next) setActiveMatch(next);
+        } else if (activeMatch.phase === 'MOVE') {
+          const firstLegal = legalIndices[0];
+          const next =
+            typeof firstLegal === 'number'
+              ? applyClientMove(activeMatch, activeMatch.currentTurn, firstLegal)
+              : applyClientPassTurn(activeMatch);
+          if (next) setActiveMatch(next);
+        }
+      }, waitMs);
+      cleanups.push(() => clearTimeout(t));
     }
-  }, [activeMatch, showToast]);
+
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [activeMatch, rtdbActiveMatchId, user?.id, applyIncomingMatchState]);
 
   const syncMatchState = useCallback(
     async (matchId: string, isRetry = false) => {
+      if (!matchId) return;
+
+      if (isRtdbMatchId(matchId)) {
+        const now = Date.now();
+        const lastSync = lastSyncAtRef.current.get(matchId) ?? 0;
+        if (!isRetry && (syncInFlightRef.current.has(matchId) || now - lastSync < 250)) {
+          return;
+        }
+        syncInFlightRef.current.add(matchId);
+        lastSyncAtRef.current.set(matchId, now);
+        try {
+          const fetched = await fetchRealtimeMatchState(matchId);
+          if (fetched && mountedRef.current) {
+            applyIncomingMatchState(fetched);
+            if (
+              fetched.phase !== 'FINISHED' &&
+              getRealtimeServerNow() >= fetched.turnDeadline
+            ) {
+              const advanced = await advanceExpiredRealtimeMatchTurn(matchId).catch(() => null);
+              if (advanced && mountedRef.current) {
+                applyIncomingMatchState(advanced);
+              }
+            }
+          }
+        } finally {
+          syncInFlightRef.current.delete(matchId);
+        }
+        return;
+      }
+
       const token = authTokenRef.current;
-      if (!token || !matchId) return;
+      if (!token) return;
 
       const now = Date.now();
       const lastSync = lastSyncAtRef.current.get(matchId) ?? 0;
@@ -1003,6 +1260,15 @@ export default function App() {
         const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
+        if (res.status === 404 && databaseBackend === 'rtdb') {
+          const rtdbMatch = await fetchRealtimeMatchState(matchId);
+          if (rtdbMatch && mountedRef.current) {
+            rtdbMatchIdsRef.current.add(matchId);
+            setRtdbActiveMatchId(matchId);
+            applyIncomingMatchState(rtdbMatch);
+          }
+          return;
+        }
         if (!res.ok || !mountedRef.current) return;
         const data = (await res.json()) as { match?: MatchState };
         if (data.match && mountedRef.current) {
@@ -1024,7 +1290,7 @@ export default function App() {
         syncInFlightRef.current.delete(matchId);
       }
     },
-    [applyIncomingMatchState, fetchBootstrap]
+    [applyIncomingMatchState, fetchBootstrap, isRtdbMatchId]
   );
 
   useEffect(() => {
@@ -1137,41 +1403,65 @@ export default function App() {
               const now = Date.now();
               if (now - lastServerResyncAtRef.current > 2000) {
                 lastServerResyncAtRef.current = now;
-                void fetch('/api/auth/firebase-sync', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    user: activeFbProfile,
-                    isAdminSession: Boolean(activeFbProfile.isAdmin || isFirebaseAdminRef.current),
-                  }),
-                })
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((syncData: { authToken?: string; adminToken?: string } | null) => {
-                    if (!syncData?.authToken || !mountedRef.current) return;
-                    setAuthToken(syncData.authToken);
-                    authTokenRef.current = syncData.authToken;
-                    if (syncData.adminToken) {
-                      setAdminToken(syncData.adminToken);
-                      adminTokenRef.current = syncData.adminToken;
+                const isAdminSessionFlag = Boolean(
+                  activeFbProfile.isAdmin || isFirebaseAdminRef.current
+                );
+                void (async () => {
+                  const firebaseIdToken =
+                    isAdminSessionFlag && auth?.currentUser
+                      ? await auth.currentUser.getIdToken().catch(() => undefined)
+                      : undefined;
+                  const r = await fetch('/api/auth/firebase-sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      user: activeFbProfile,
+                      isAdminSession: isAdminSessionFlag,
+                      ...(firebaseIdToken ? { firebaseIdToken } : {}),
+                    }),
+                  });
+                  if (!r.ok) return;
+                  const syncData = (await r.json()) as {
+                    authToken?: string;
+                    adminToken?: string;
+                    pendingSmsLogs?: SmsLogRecord[];
+                  } | null;
+                  if (!syncData?.authToken || !mountedRef.current) return;
+                  setAuthToken(syncData.authToken);
+                  authTokenRef.current = syncData.authToken;
+                  if (syncData.adminToken) {
+                    setAdminToken(syncData.adminToken);
+                    adminTokenRef.current = syncData.adminToken;
+                  }
+                  if (isAdminSessionFlag && Array.isArray(syncData.pendingSmsLogs)) {
+                    for (const sms of syncData.pendingSmsLogs) {
+                      void ingestAndMatchSmsLogInFirestore({
+                        id: sms.id,
+                        channel: sms.channel,
+                        referenceId: sms.referenceId,
+                        amount: sms.amount,
+                        rawText: sms.rawText,
+                        receivedAt: sms.receivedAt,
+                      }).catch(() => {});
                     }
-                    if (wsRef.current?.readyState === WebSocket.OPEN) {
+                  }
+                  if (wsRef.current?.readyState === WebSocket.OPEN) {
+                    wsRef.current.send(
+                      JSON.stringify({
+                        type: 'session:hello',
+                        payload: { token: syncData.authToken },
+                      })
+                    );
+                    if (syncData.adminToken) {
                       wsRef.current.send(
                         JSON.stringify({
-                          type: 'session:hello',
-                          payload: { token: syncData.authToken },
+                          type: 'admin:subscribe',
+                          payload: { token: syncData.adminToken },
                         })
                       );
-                      if (syncData.adminToken) {
-                        wsRef.current.send(
-                          JSON.stringify({
-                            type: 'admin:subscribe',
-                            payload: { token: syncData.adminToken },
-                          })
-                        );
-                      }
                     }
-                  })
-                  .catch(() => {});
+                  }
+                })().catch(() => {});
               }
             }
           } else if (msg.type === 'challenge:incoming') {
@@ -1222,8 +1512,10 @@ export default function App() {
               if (p.deposits) setDeposits(toSafeArray<DepositRecord>(p.deposits));
               if (p.withdrawals) setWithdrawals(toSafeArray<WithdrawalRequest>(p.withdrawals));
               if (p.ledger) setLedger(toSafeArray<LedgerEntry>(p.ledger));
+              if (p.notice) showToast(p.notice);
+            } else if (p.notice && !p.notice.startsWith('Deposit of ')) {
+              showToast(p.notice);
             }
-            if (p.notice) showToast(p.notice);
           } else if (msg.type === 'admin:dashboard') {
             const dash = msg.payload as AdminDashboardPayload;
             setLiveActiveMatchesCount(dash.metrics?.activeMatchesCount ?? 0);
@@ -1412,10 +1704,42 @@ export default function App() {
 
   const handleRollDie = useCallback(
     async (matchId: string) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+
+      const executeRtdbRoll = async () => {
+        if (!activeMatch || activeMatch.id !== matchId) return;
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        try {
+          const committed = await performRealtimeMatchRoll(matchId, myColor);
+          if (committed && mountedRef.current) {
+            applyIncomingMatchState(committed);
+          }
+        } catch (err) {
+          if (mountedRef.current) {
+            showToast(formatFirestoreUserError(err), 'error');
+          }
+        }
+      };
+
+      if (isRtdbMatchId(matchId)) {
+        await executeRtdbRoll();
+        return;
+      }
+
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
 
-      if (token && wsOpen) {
+      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
             method: 'POST',
@@ -1432,17 +1756,24 @@ export default function App() {
             }
             return;
           }
+          if (res.status === 404) {
+            if (databaseBackend === 'rtdb') {
+              const rtdbMatch = await fetchRealtimeMatchState(matchId);
+              if (rtdbMatch) {
+                rtdbMatchIdsRef.current.add(matchId);
+                setRtdbActiveMatchId(matchId);
+                await executeRtdbRoll();
+              }
+            }
+            return;
+          }
         } catch {
-          // Fall back to WebSocket or client engine
+          if (sendWs('match:roll', { matchId })) return;
         }
+      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
         if (sendWs('match:roll', { matchId })) return;
       }
 
-      const currentUser = userRef.current;
-      if (!currentUser) {
-        openAuthModal('login');
-        return;
-      }
       if (activeMatch && activeMatch.id === matchId) {
         const myColor: PlayerSeatColor | null =
           activeMatch.players.red.userId === currentUser.id
@@ -1454,23 +1785,54 @@ export default function App() {
         const next = applyClientRoll(activeMatch, myColor);
         if (next) {
           setActiveMatch(next);
-          if (!next.players.yellow.isBot) {
-            void saveRealtimeMatchState(next).catch((err) => {
-              showToast(formatFirestoreUserError(err), 'error');
-            });
+          if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+            rtdbMatchIdsRef.current.add(matchId);
+            await executeRtdbRoll();
           }
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, openAuthModal, sendWs, showToast]
+    [activeMatch, applyIncomingMatchState, isRtdbMatchId, openAuthModal, sendWs, showToast]
   );
 
   const handleMoveToken = useCallback(
     async (matchId: string, tokenIndex: number) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+
+      const executeRtdbMove = async () => {
+        if (!activeMatch || activeMatch.id !== matchId) return;
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        try {
+          const committed = await performRealtimeMatchMove(matchId, myColor, tokenIndex);
+          if (committed && mountedRef.current) {
+            applyIncomingMatchState(committed);
+          }
+        } catch (err) {
+          if (mountedRef.current) {
+            showToast(formatFirestoreUserError(err), 'error');
+          }
+        }
+      };
+
+      if (isRtdbMatchId(matchId)) {
+        await executeRtdbMove();
+        return;
+      }
+
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
 
-      if (token && wsOpen) {
+      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
             method: 'POST',
@@ -1490,17 +1852,24 @@ export default function App() {
             }
             return;
           }
+          if (res.status === 404) {
+            if (databaseBackend === 'rtdb') {
+              const rtdbMatch = await fetchRealtimeMatchState(matchId);
+              if (rtdbMatch) {
+                rtdbMatchIdsRef.current.add(matchId);
+                setRtdbActiveMatchId(matchId);
+                await executeRtdbMove();
+              }
+            }
+            return;
+          }
         } catch {
-          // Fall back to WebSocket or client engine
+          if (sendWs('match:move', { matchId, tokenIndex })) return;
         }
+      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
         if (sendWs('match:move', { matchId, tokenIndex })) return;
       }
 
-      const currentUser = userRef.current;
-      if (!currentUser) {
-        openAuthModal('login');
-        return;
-      }
       if (activeMatch && activeMatch.id === matchId) {
         const myColor: PlayerSeatColor | null =
           activeMatch.players.red.userId === currentUser.id
@@ -1512,23 +1881,59 @@ export default function App() {
         const next = applyClientMove(activeMatch, myColor, tokenIndex);
         if (next) {
           setActiveMatch(next);
-          if (!next.players.yellow.isBot) {
-            void saveRealtimeMatchState(next).catch((err) => {
-              showToast(formatFirestoreUserError(err), 'error');
-            });
+          if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+            rtdbMatchIdsRef.current.add(matchId);
+            await executeRtdbMove();
           }
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, fetchBootstrap, openAuthModal, sendWs, showToast]
+    [
+      activeMatch,
+      applyIncomingMatchState,
+      fetchBootstrap,
+      isRtdbMatchId,
+      openAuthModal,
+      sendWs,
+      showToast,
+    ]
   );
 
   const handleForfeitMatch = useCallback(
     async (matchId: string) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+
+      const executeRtdbForfeit = async () => {
+        if (!activeMatch || activeMatch.id !== matchId) return;
+        const myColor: PlayerSeatColor | null =
+          activeMatch.players.red.userId === currentUser.id
+            ? 'red'
+            : activeMatch.players.yellow.userId === currentUser.id
+              ? 'yellow'
+              : null;
+        if (!myColor) return;
+        try {
+          const committed = await forfeitRealtimeMatch(matchId, myColor);
+          if (committed && mountedRef.current) {
+            applyIncomingMatchState(committed);
+          }
+        } catch (err) {
+          if (mountedRef.current) {
+            showToast(formatFirestoreUserError(err), 'error');
+          }
+        }
+      };
+
+      if (isRtdbMatchId(matchId)) {
+        await executeRtdbForfeit();
+        return;
+      }
+
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
 
-      if (token && wsOpen) {
+      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
             method: 'POST',
@@ -1546,14 +1951,24 @@ export default function App() {
             }
             return;
           }
+          if (res.status === 404) {
+            if (databaseBackend === 'rtdb') {
+              const rtdbMatch = await fetchRealtimeMatchState(matchId);
+              if (rtdbMatch) {
+                rtdbMatchIdsRef.current.add(matchId);
+                setRtdbActiveMatchId(matchId);
+                await executeRtdbForfeit();
+              }
+            }
+            return;
+          }
         } catch {
-          // Fall back to WebSocket or client engine
+          if (sendWs('match:forfeit', { matchId })) return;
         }
+      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
         if (sendWs('match:forfeit', { matchId })) return;
       }
 
-      const currentUser = userRef.current;
-      if (!currentUser) return;
       if (activeMatch && activeMatch.id === matchId) {
         const myColor: PlayerSeatColor | null =
           activeMatch.players.red.userId === currentUser.id
@@ -1564,14 +1979,13 @@ export default function App() {
         if (!myColor) return;
         const next = applyClientForfeit(activeMatch, myColor);
         setActiveMatch(next);
-        if (!next.players.yellow.isBot) {
-          void saveRealtimeMatchState(next).catch((err) => {
-            showToast(formatFirestoreUserError(err), 'error');
-          });
+        if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+          rtdbMatchIdsRef.current.add(matchId);
+          await executeRtdbForfeit();
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, fetchBootstrap, sendWs, showToast]
+    [activeMatch, applyIncomingMatchState, fetchBootstrap, isRtdbMatchId, sendWs, showToast]
   );
 
   const handleUpdateProfileName = async (name: string) => {
@@ -1710,7 +2124,13 @@ export default function App() {
                 openAuthModal('login');
                 return;
               }
-              if (sendWs('challenge:send', { toUserId, stakeETB })) return;
+              const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
+              const preferRtdbMatch =
+                databaseBackend === 'rtdb' &&
+                user.authProvider === 'google' &&
+                (targetPlayer?.authProvider === 'google' || !toUserId.startsWith('usr_'));
+
+              if (!preferRtdbMatch && sendWs('challenge:send', { toUserId, stakeETB })) return;
 
               if (databaseBackend !== 'rtdb') {
                 showToast(copyRef.current.app.wsDisconnectedBot, 'error');
@@ -1723,7 +2143,6 @@ export default function App() {
                 );
                 return;
               }
-              const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
               const invite: ChallengeInvite = {
                 id: `chal_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
                 fromUserId: user.id,
@@ -1765,6 +2184,7 @@ export default function App() {
                           next.delete(toUserId);
                           return next;
                         });
+                        rtdbMatchIdsRef.current.add(statusData.matchId);
                         setRtdbActiveMatchId(statusData.matchId);
                         cleanupWatcher();
                       } else if (statusData.status === 'declined') {
@@ -1830,7 +2250,9 @@ export default function App() {
               setIncomingChallenges((prev) =>
                 toSafeArray<ChallengeInvite>(prev).filter((c) => c.id !== challengeId)
               );
-              if (sendWs('challenge:respond', { challengeId, accept })) return;
+              if (!challengeId.startsWith('chal_') && sendWs('challenge:respond', { challengeId, accept })) {
+                return;
+              }
 
               if (!user || !targetInvite) return;
               if (!accept) {
@@ -1854,7 +2276,9 @@ export default function App() {
                 yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
                 stakeETB: targetInvite.stakeETB,
                 commissionRate: config.commissionRate,
+                nowMs: getRealtimeServerNow(),
               });
+              rtdbMatchIdsRef.current.add(match.id);
               void (async () => {
                 try {
                   await saveRealtimeMatchState(match);
@@ -1882,6 +2306,7 @@ export default function App() {
           <MatchArena
             match={activeMatch}
             currentUserId={user?.id ?? ''}
+            isRtdbMatch={isRtdbMatchId(activeMatch?.id)}
             onRoll={(matchId) => {
               void handleRollDie(matchId);
             }}

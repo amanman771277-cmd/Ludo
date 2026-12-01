@@ -22,11 +22,12 @@ export function createClientMatchState(input: {
   yellowUser: { id: string; displayName: string; isBot?: boolean };
   stakeETB: number;
   commissionRate: number;
+  nowMs?: number;
 }): MatchState {
   const poolETB = input.stakeETB * 2;
   const commissionETB = Math.round(poolETB * input.commissionRate * 100) / 100;
   const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
-  const now = Date.now();
+  const now = input.nowMs ?? Date.now();
 
   return {
     id: makeDocId('match'),
@@ -86,10 +87,14 @@ export function createClientBotMatch(user: UserProfile, stakeETB: number, commis
   });
 }
 
-export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): MatchState | null {
+export function applyClientRoll(
+  rawMatch: MatchState,
+  color: PlayerSeatColor,
+  nowMs?: number
+): MatchState | null {
   const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase !== 'ROLL' || match.currentTurn !== color) return null;
-  const now = Date.now();
+  const now = Math.max(nowMs ?? Date.now(), match.updatedAt + 1);
   const roll = randomDie();
   const seat = match.players[color];
 
@@ -160,9 +165,9 @@ export function applyClientRoll(rawMatch: MatchState, color: PlayerSeatColor): M
   };
 }
 
-export function applyClientPassTurn(rawMatch: MatchState): MatchState {
+export function applyClientPassTurn(rawMatch: MatchState, nowMs?: number): MatchState {
   const match = normalizeMatchState(rawMatch) ?? rawMatch;
-  const now = Date.now();
+  const now = Math.max(nowMs ?? Date.now(), match.updatedAt + 1);
   const nextColor: PlayerSeatColor = match.currentTurn === 'red' ? 'yellow' : 'red';
   return {
     ...match,
@@ -179,7 +184,8 @@ export function applyClientPassTurn(rawMatch: MatchState): MatchState {
 export function applyClientMove(
   rawMatch: MatchState,
   color: PlayerSeatColor,
-  tokenIndex: number
+  tokenIndex: number,
+  nowMs?: number
 ): MatchState | null {
   const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase !== 'MOVE' || match.currentTurn !== color || match.diceValue === null) {
@@ -189,7 +195,7 @@ export function applyClientMove(
     return null;
   }
 
-  const now = Date.now();
+  const now = Math.max(nowMs ?? Date.now(), match.updatedAt + 1);
   const dice = match.diceValue;
   const seat = match.players[color];
   const outcome = applyTokenMove(match.tokens, color, tokenIndex, dice);
@@ -250,10 +256,14 @@ export function applyClientMove(
   };
 }
 
-export function applyClientForfeit(rawMatch: MatchState, forfeitingColor: PlayerSeatColor): MatchState {
+export function applyClientForfeit(
+  rawMatch: MatchState,
+  forfeitingColor: PlayerSeatColor,
+  nowMs?: number
+): MatchState {
   const match = normalizeMatchState(rawMatch) ?? rawMatch;
   if (match.phase === 'FINISHED') return match;
-  const now = Date.now();
+  const now = Math.max(nowMs ?? Date.now(), match.updatedAt + 1);
   const winnerColor: PlayerSeatColor = forfeitingColor === 'red' ? 'yellow' : 'red';
   const winnerName = match.players[winnerColor].displayName;
   return {

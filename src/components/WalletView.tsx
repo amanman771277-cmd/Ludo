@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Upload, ScanSearch, Clock, CheckCircle2, AlertTriangle, SendHorizontal, LogIn } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type {
@@ -80,6 +80,10 @@ export function WalletView({
   const [manualTxCode, setManualTxCode] = useState('');
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
   const [depositSuccess, setDepositSuccess] = useState<string | null>(null);
+  const [depositConfirmedBanner, setDepositConfirmedBanner] = useState<string | null>(null);
+  const seenDepositStatusRef = useRef<Map<string, DepositRecord['status']>>(new Map());
+  const seenDepositUserIdRef = useRef<string | null>(null);
+  const depositListSeededRef = useRef(false);
 
   const [withdrawAmount, setWithdrawAmount] = useState<string>('200');
   const [payoutMethod, setPayoutMethod] = useState<string>('Telebirr');
@@ -93,6 +97,44 @@ export function WalletView({
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const uid = user?.id ?? null;
+    if (seenDepositUserIdRef.current !== uid) {
+      seenDepositUserIdRef.current = uid;
+      seenDepositStatusRef.current = new Map();
+      depositListSeededRef.current = false;
+      setDepositConfirmedBanner(null);
+    }
+    if (!uid) return;
+
+    const currentMap = seenDepositStatusRef.current;
+    if (!depositListSeededRef.current) {
+      for (const dep of safeDeposits) {
+        currentMap.set(dep.id, dep.status);
+      }
+      depositListSeededRef.current = true;
+      return;
+    }
+
+    for (const dep of safeDeposits) {
+      const prevStatus = currentMap.get(dep.id);
+      if (dep.status === 'Verified' && prevStatus === 'Pending Review') {
+        setDepositSuccess(null);
+        setOcrError(null);
+        setDepositConfirmedBanner(
+          `${copy.wallet.depositConfirmedBannerPrefix} ${dep.requestedAmountETB.toLocaleString()} ${copy.wallet.depositConfirmedBannerMid} ${dep.transactionCode}${copy.wallet.depositConfirmedBannerSuffix}`
+        );
+      } else if (dep.status === 'Rejected' && prevStatus === 'Pending Review') {
+        setDepositSuccess(null);
+        setDepositConfirmedBanner(null);
+        setOcrError(
+          `${copy.wallet.depositRejectedBannerPrefix} ${dep.transactionCode} ${copy.wallet.depositRejectedBannerSuffix}${dep.adminNote ? ` (${tDynamic(dep.adminNote)})` : ''}`
+        );
+      }
+      currentMap.set(dep.id, dep.status);
+    }
+  }, [user?.id, safeDeposits, copy, tDynamic]);
 
   useEffect(() => {
     const saved = user?.payoutSettings;
@@ -382,8 +424,9 @@ export function WalletView({
           ocrResult.amountETB > 0 &&
           Math.abs(ocrResult.amountETB - amountNum) > 1;
 
+        let createdDeposit: DepositRecord;
         try {
-          await submitDepositInFirestore({
+          createdDeposit = await submitDepositInFirestore({
             user,
             requestedAmountETB: amountNum,
             extractedAmountETB: ocrResult?.amountETB ?? null,
@@ -410,11 +453,39 @@ export function WalletView({
           return;
         }
 
-        setDepositSuccess(
-          finalReceiptUrl
-            ? copy.wallet.depositSavedWithReceipt
-            : copy.wallet.depositSavedManual
-        );
+        let matchedImmediately = false;
+        if (authToken) {
+          try {
+            const notifyRes = await fetch('/api/deposits/firebase-notify', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authToken}`,
+              },
+              body: JSON.stringify({
+                depositId: createdDeposit.id,
+                transactionCode: createdDeposit.transactionCode,
+              }),
+            });
+            if (notifyRes.ok) {
+              const notifyData = (await notifyRes.json()) as { matched?: boolean };
+              matchedImmediately = Boolean(notifyData.matched);
+            }
+          } catch {
+            // Non-fatal: RTDB/Firestore admin listener still processes matches
+          }
+        }
+
+        if (matchedImmediately) {
+          setDepositConfirmedBanner(copy.wallet.depositConfirmedImmediate);
+          setDepositSuccess(null);
+        } else {
+          setDepositSuccess(
+            finalReceiptUrl
+              ? copy.wallet.depositSavedWithReceipt
+              : copy.wallet.depositSavedManual
+          );
+        }
         setScreenshotDataUrl('');
         setUploadedUrl('');
         setUploadProvider(null);
@@ -445,8 +516,10 @@ export function WalletView({
         }),
       });
       const data = (await res.json()) as {
+        user?: UserProfile;
         deposits?: DepositRecord[];
         ledger?: LedgerEntry[];
+        autoMatched?: boolean;
         error?: string;
       };
 
@@ -458,14 +531,22 @@ export function WalletView({
         return;
       }
 
+      if (data.user) {
+        onUserUpdated(data.user);
+      }
       if (data.deposits && data.ledger) {
         onDepositQueued({ deposits: data.deposits, ledger: data.ledger });
       }
-      setDepositSuccess(
-        attachedScreenshot
-          ? copy.wallet.depositSentWithReceipt
-          : copy.wallet.depositSentManual
-      );
+      if (data.autoMatched) {
+        setDepositConfirmedBanner(copy.wallet.depositConfirmedImmediate);
+        setDepositSuccess(null);
+      } else {
+        setDepositSuccess(
+          attachedScreenshot
+            ? copy.wallet.depositSentWithReceipt
+            : copy.wallet.depositSentManual
+        );
+      }
       setScreenshotDataUrl('');
       setUploadedUrl('');
       setUploadProvider(null);
@@ -853,6 +934,16 @@ export function WalletView({
               </div>
             )}
 
+            {depositConfirmedBanner && (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-xl border border-[#4ADE80]/50 bg-[#16A34A]/20 p-4 text-xs font-semibold text-[#BBF7D0]"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#4ADE80]" />
+                <span>{depositConfirmedBanner}</span>
+              </div>
+            )}
+
             {depositSuccess && (
               <div className="flex items-start gap-2 rounded-xl border border-[#16A34A]/40 bg-[#16A34A]/10 p-4 text-xs text-[#86EFAC]">
                 <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
@@ -932,7 +1023,9 @@ export function WalletView({
                             : 'text-[#FDE047]'
                       }`}
                     >
-                      {tStatus(dep.status)}
+                      {dep.status === 'Verified'
+                        ? copy.wallet.verifiedCreditedStatus
+                        : tStatus(dep.status)}
                     </span>
                   </div>
                 ))

@@ -7,18 +7,27 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { analyzePaymentScreenshot } from './server/geminiOcr.ts';
 import { isSafeReceiptReference, uploadReceiptToCloudinary } from './server/cloudinary.ts';
+import {
+  checkTxRefUsedInRtdb,
+  ingestAndMatchSmsInRtdb,
+  isRtdbBridgeReady,
+  reconcileDepositWithUnmatchedSmsInRtdb,
+  registerAdminFirebaseIdToken,
+} from './server/rtdbBridge.ts';
 import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './server/store.ts';
 import {
   applyTokenMove,
   chooseBotToken,
   getLegalTokenIndices,
 } from './src/shared/ludoEngine.ts';
+import { compactTransactionRef } from './src/shared/smsParser.ts';
 import type {
   ChallengeInvite,
   DepositRecord,
   LedgerEntry,
   MatchState,
   PlayerSeatColor,
+  SmsLogRecord,
   UserProfile,
   WithdrawalRequest,
 } from './src/shared/types.ts';
@@ -40,6 +49,15 @@ interface ClientSocketMeta {
 const clients = new Set<ClientSocketMeta>();
 const userSockets = new Map<string, Set<WebSocket>>();
 const matchAutoPassTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingFirebaseSmsLogs = new Map<string, SmsLogRecord>();
+
+function enqueuePendingFirebaseSms(smsLog: SmsLogRecord) {
+  pendingFirebaseSmsLogs.set(smsLog.id, smsLog);
+  if (pendingFirebaseSmsLogs.size > 100) {
+    const oldestKey = pendingFirebaseSmsLogs.keys().next().value;
+    if (oldestKey) pendingFirebaseSmsLogs.delete(oldestKey);
+  }
+}
 
 function clearMatchAutoPassTimer(matchId: string) {
   const existing = matchAutoPassTimers.get(matchId);
@@ -359,10 +377,22 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
 
   broadcastMatchState(match);
 
-  // Auto-select if only 1 legal move and all legal tokens are in same state? Keep manual click for human tactile feel,
-  // unless it's a bot seat.
-  if (seat.isBot) {
-    setTimeout(() => {
+  if (legal.length === 1) {
+    const onlyToken = legal[0];
+    const timer = setTimeout(() => {
+      matchAutoPassTimers.delete(match.id);
+      if (
+        match.phase === 'MOVE' &&
+        match.currentTurn === color &&
+        match.legalTokenIndices.includes(onlyToken)
+      ) {
+        performServerMove(match, color, onlyToken);
+      }
+    }, seat.isBot ? 650 : 500);
+    matchAutoPassTimers.set(match.id, timer);
+  } else if (seat.isBot) {
+    const timer = setTimeout(() => {
+      matchAutoPassTimers.delete(match.id);
       if (match.phase === 'MOVE' && match.currentTurn === color) {
         const botToken = chooseBotToken(match.tokens, color, roll);
         if (botToken >= 0) {
@@ -370,6 +400,7 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
         }
       }
     }, 650);
+    matchAutoPassTimers.set(match.id, timer);
   }
   return true;
 }
@@ -658,10 +689,11 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/firebase-sync', (req, res) => {
-    const { user, isAdminSession } = req.body as {
+  app.post('/api/auth/firebase-sync', async (req, res) => {
+    const { user, isAdminSession, firebaseIdToken } = req.body as {
       user?: UserProfile;
       isAdminSession?: boolean;
+      firebaseIdToken?: string;
     };
     if (!user || !user.id || !user.displayName) {
       res.status(400).json({ error: 'Valid Firebase user profile is required.' });
@@ -673,6 +705,33 @@ async function startServer() {
       isAdminSession: Boolean(isAdminSession || user.isAdmin),
     });
 
+    if (synced.adminToken && firebaseIdToken) {
+      const registered = await registerAdminFirebaseIdToken(firebaseIdToken, user.id);
+      if (registered && pendingFirebaseSmsLogs.size > 0) {
+        const queued = Array.from(pendingFirebaseSmsLogs.values());
+        void (async () => {
+          for (const queuedSms of queued) {
+            const outcome = await ingestAndMatchSmsInRtdb({
+              id: queuedSms.id,
+              channel: queuedSms.channel,
+              referenceId: queuedSms.referenceId,
+              amount: queuedSms.amount,
+              rawText: queuedSms.rawText,
+              receivedAt: queuedSms.receivedAt,
+            }).catch(() => null);
+            if (outcome?.synced) {
+              pendingFirebaseSmsLogs.delete(queuedSms.id);
+              if (outcome.matchedDepositId && outcome.creditedUserId) {
+                sendToUser(outcome.creditedUserId, 'wallet:updated', {
+                  notice: `Deposit of ${outcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${outcome.smsLog.channel} SMS (${outcome.smsLog.referenceId}).`,
+                });
+              }
+            }
+          }
+        })();
+      }
+    }
+
     broadcastLobbyState();
     broadcastAdminDashboard();
 
@@ -681,6 +740,7 @@ async function startServer() {
       adminToken: synced.adminToken,
       user: synced.user,
       activeMatch: store.getActiveMatchForUser(synced.user.id),
+      pendingSmsLogs: synced.adminToken ? Array.from(pendingFirebaseSmsLogs.values()) : undefined,
     });
   });
 
@@ -915,7 +975,7 @@ async function startServer() {
   const DUPLICATE_TX_ERROR = 'This CBE / Telebirr Transaction ID has already been used.';
 
   // --- Deposit Cloudinary Upload, OCR & Admin Queue Submission ---
-  app.get('/api/deposits/check-ref', (req, res) => {
+  app.get('/api/deposits/check-ref', async (req, res) => {
     const user = requireSessionUser(req, res);
     if (!user) return;
     const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
@@ -924,7 +984,11 @@ async function startServer() {
       res.json({ duplicate: false, normalizedCode });
       return;
     }
-    const duplicate = isTransactionRefUsed(normalizedCode);
+    const localDuplicate = isTransactionRefUsed(normalizedCode);
+    const rtdbDuplicate = localDuplicate
+      ? false
+      : await checkTxRefUsedInRtdb(normalizedCode).catch(() => false);
+    const duplicate = localDuplicate || rtdbDuplicate;
     res.json({
       duplicate,
       normalizedCode,
@@ -1032,6 +1096,12 @@ async function startServer() {
       });
       return;
     }
+    if (await checkTxRefUsedInRtdb(normalizedCode).catch(() => false)) {
+      res.status(409).json({
+        error: DUPLICATE_TX_ERROR,
+      });
+      return;
+    }
 
     const trimmedScreenshot = typeof screenshotDataUrl === 'string' ? screenshotDataUrl.trim() : '';
     let finalScreenshotUrl = '';
@@ -1100,12 +1170,78 @@ async function startServer() {
       createdAt: Date.now(),
     });
 
+    const reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit);
+    if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
+      notifyOrQueueWalletUpdate(
+        reverseMatch.creditedUser,
+        `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${reverseMatch.matchedSms.channel} SMS (${deposit.transactionCode}).`,
+        {
+          deposits: store.getUserDeposits(reverseMatch.creditedUser.id),
+          ledger: store.getUserLedger(reverseMatch.creditedUser.id),
+        }
+      );
+      broadcastLobbyState();
+    }
+
     broadcastAdminDashboard();
     res.status(201).json({
       deposit,
+      user,
       deposits: store.getUserDeposits(user.id),
       ledger: store.getUserLedger(user.id),
+      autoMatched: Boolean(reverseMatch.matchedSms),
     });
+  });
+
+  app.post('/api/deposits/firebase-notify', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const { depositId, transactionCode } = (req.body ?? {}) as {
+      depositId?: string;
+      transactionCode?: string;
+    };
+    const cleanDepId = String(depositId ?? '').trim();
+    if (!cleanDepId || !/^[a-zA-Z0-9_-]+$/.test(cleanDepId)) {
+      res.status(400).json({ error: 'Valid depositId is required.' });
+      return;
+    }
+
+    let matched = false;
+    let mismatchReason: string | undefined;
+
+    if (isRtdbBridgeReady()) {
+      const outcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId).catch(() => null);
+      if (outcome) {
+        matched = outcome.matched;
+        mismatchReason = outcome.mismatchReason;
+        if (outcome.matched && outcome.creditedUserId) {
+          sendToUser(outcome.creditedUserId, 'wallet:updated', {
+            notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${String(transactionCode ?? '')}).`,
+          });
+        }
+      }
+    }
+
+    // If bridge isn't ready yet, nudge any connected Firebase Admin sockets with matching queued SMS
+    if (!matched && transactionCode) {
+      const depCompact = compactTransactionRef(transactionCode);
+      const candidate =
+        Array.from(pendingFirebaseSmsLogs.values()).find(
+          (s) => !s.matched && compactTransactionRef(s.referenceId) === depCompact
+        ) ??
+        store.smsLogs.find(
+          (s) => compactTransactionRef(s.referenceId) === depCompact
+        );
+      if (candidate) {
+        for (const client of clients) {
+          if (client.isAdmin) {
+            sendWs(client.ws, 'sms:received', candidate);
+          }
+        }
+      }
+    }
+
+    res.json({ ok: true, matched, mismatchReason });
   });
 
   // --- Withdrawal Request with Server-Enforced 2-Hour Cooldown & Immediate Escrow Hold ---
@@ -1484,7 +1620,7 @@ async function startServer() {
   });
 
   // --- Incoming Bank / Telebirr SMS Webhook & Auto-Approval Matcher ---
-  app.post('/api/webhooks/sms', (req, res) => {
+  app.post('/api/webhooks/sms', async (req, res) => {
     const expectedSecret = process.env.SMS_WEBHOOK_SECRET?.trim();
     if (expectedSecret) {
       const provided =
@@ -1504,7 +1640,7 @@ async function startServer() {
       sender?: string;
       referenceId?: string;
       transactionCode?: string;
-      amount?: number;
+      amount?: number | string;
       rawText?: string;
       text?: string;
       message?: string;
@@ -1513,6 +1649,7 @@ async function startServer() {
     const rawText = (body.rawText || body.text || body.message || '').trim();
     const channel = body.channel || body.from || body.sender;
     const referenceId = body.referenceId || body.transactionCode;
+    const numericAmount = body.amount !== undefined ? Number(body.amount) : undefined;
     if (!rawText && !referenceId) {
       res.status(400).json({ error: 'SMS rawText or referenceId is required.' });
       return;
@@ -1521,8 +1658,8 @@ async function startServer() {
     const result = store.parseAndIngestSms({
       channel,
       referenceId,
-      amount: body.amount,
-      rawText: rawText || `${channel || 'Telebirr'} deposit ${body.amount || ''} Ref ${referenceId}`,
+      amount: numericAmount,
+      rawText: rawText || `${channel || 'Telebirr'} deposit ${numericAmount || ''} Ref ${referenceId}`,
     });
 
     if (result.creditedUser && result.matchedDeposit) {
@@ -1536,22 +1673,52 @@ async function startServer() {
       );
     }
 
+    // Directly sync and auto-match against Firebase Realtime Database when bridge is ready
+    const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+      id: result.smsLog.id,
+      channel: result.smsLog.channel,
+      referenceId: result.smsLog.referenceId,
+      amount: result.smsLog.amount,
+      rawText: result.smsLog.rawText,
+      receivedAt: result.smsLog.receivedAt,
+    }).catch(() => null);
+
+    if (rtdbOutcome?.synced) {
+      pendingFirebaseSmsLogs.delete(result.smsLog.id);
+      if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+        sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+          notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+        });
+      }
+    } else {
+      enqueuePendingFirebaseSms(result.smsLog);
+    }
+
+    // Also notify any live connected Admin WebSocket clients (for Firestore / fallback sync)
     for (const client of clients) {
       if (client.isAdmin) {
-        sendWs(client.ws, 'sms:received', result.smsLog);
+        sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
       }
     }
     broadcastLobbyState();
     broadcastAdminDashboard();
 
+    const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
+    const finalMatchedDepositId =
+      rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
+    const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
+
     res.status(201).json({
       ok: true,
-      smsLog: result.smsLog,
-      matchedDepositId: result.matchedDeposit?.id ?? null,
+      smsLog: finalSmsLog,
+      matchedDepositId: finalMatchedDepositId,
+      duplicate: isDuplicate,
+      mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+      rtdbSynced: Boolean(rtdbOutcome?.synced),
     });
   });
 
-  app.post('/api/admin/sms/simulate', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/sms/simulate', requireAdminAuth, async (req, res) => {
     const body = (req.body ?? {}) as {
       channel?: string;
       referenceId?: string;
@@ -1582,12 +1749,29 @@ async function startServer() {
       );
     }
 
+    const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+      id: result.smsLog.id,
+      channel: result.smsLog.channel,
+      referenceId: result.smsLog.referenceId,
+      amount: result.smsLog.amount,
+      rawText: result.smsLog.rawText,
+      receivedAt: result.smsLog.receivedAt,
+    }).catch(() => null);
+
+    if (rtdbOutcome?.synced && rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+      sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+        notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+      });
+    }
+
     broadcastLobbyState();
     broadcastAdminDashboard();
 
     res.status(201).json({
-      smsLog: result.smsLog,
-      matchedDepositId: result.matchedDeposit?.id ?? null,
+      smsLog: rtdbOutcome?.smsLog ?? result.smsLog,
+      matchedDepositId: rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null,
+      duplicate: Boolean(rtdbOutcome?.duplicate || result.duplicate),
+      mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
       dashboard: store.getAdminDashboard(),
     });
   });
@@ -1694,6 +1878,9 @@ async function startServer() {
           if (store.isValidAdminToken(token)) {
             meta.isAdmin = true;
             sendWs(ws, 'admin:dashboard', store.getAdminDashboard());
+            for (const queuedSms of pendingFirebaseSmsLogs.values()) {
+              sendWs(ws, 'sms:received', queuedSms);
+            }
           }
           return;
         }

@@ -281,6 +281,14 @@ export const enCopy = {
     withdrawSuccessPrefix: 'Withdrawal request for',
     withdrawSuccessSuffix:
       'saved. Funds were deducted from your Available Balance and will automatically refund if not marked sent within 24 hours.',
+    depositConfirmedBannerPrefix: 'Deposit received & confirmed!',
+    depositConfirmedBannerMid: 'ETB (Ref:',
+    depositConfirmedBannerSuffix: ') has been credited to your Available Balance.',
+    depositRejectedBannerPrefix: 'Deposit',
+    depositRejectedBannerSuffix: 'was not confirmed.',
+    depositConfirmedImmediate:
+      'Payment SMS already matched! Deposit confirmed and credited to your Available Balance.',
+    verifiedCreditedStatus: 'Verified · Credited',
   },
   payout: {
     title: 'Saved Withdrawal Payout Accounts',
@@ -512,6 +520,8 @@ export const enCopy = {
     userUpdatedMsg: 'Player account updated.',
     smsMatchSuccess: 'SMS logged and auto-approved pending deposit',
     smsLoggedNoMatch: 'SMS logged — no matching pending deposit found yet.',
+    smsDuplicateBlocked: 'Duplicate Ref — already matched & credited previously',
+    smsMismatchPrefix: 'SMS details mismatch:',
     smsFailedMsg: 'Failed to log SMS payload.',
   },
   app: {
@@ -532,6 +542,8 @@ export const enCopy = {
     declinedPlayRequestSuffix: 'declined your Play Request.',
     challengedYouMid: 'challenged you for',
     autoWinTimeoutToast: 'Opponent stayed offline for 30s. Victory & payout credited automatically!',
+    depositConfirmedToastPrefix: 'Deposit confirmed!',
+    depositConfirmedToastSuffix: 'ETB credited to your Available Balance.',
   },
   errorBoundary: {
     title: 'Connection or Permission Issue',

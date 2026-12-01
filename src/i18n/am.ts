@@ -284,6 +284,14 @@ export const amCopy: AppCopy = {
     withdrawSuccessPrefix: 'የ',
     withdrawSuccessSuffix:
       'የማውጣት ጥያቄ ተቀምጧል። ገንዘቡ ከቀሪ ሂሳብዎ ተቀንሷል፤ በ24 ሰዓት ውስጥ ካልተላከ በራስ-ሰር ይመለሳል።',
+    depositConfirmedBannerPrefix: 'ማስገቢያው ደርሶ ተረጋግጧል!',
+    depositConfirmedBannerMid: 'ETB (Ref:',
+    depositConfirmedBannerSuffix: ') ወደ ቀሪ ሂሳብዎ ተጨምሯል።',
+    depositRejectedBannerPrefix: 'ማስገቢያ',
+    depositRejectedBannerSuffix: 'አልተረጋገጠም።',
+    depositConfirmedImmediate:
+      'የክፍያ SMS አስቀድሞ ስለተገኘ ማስገቢያው ወዲያውኑ ተረጋግጦ ወደ ቀሪ ሂሳብዎ ተጨምሯል።',
+    verifiedCreditedStatus: 'ተረጋግጧል · ገብቷል',
   },
   payout: {
     title: 'የተቀመጡ የገንዘብ መቀበያ አካውንቶች',
@@ -514,6 +522,8 @@ export const amCopy: AppCopy = {
     userUpdatedMsg: 'የተጫዋቹ መለያ ተዘምኗል።',
     smsMatchSuccess: 'SMS ተመዝግቦ ተዛማጅ ማስገቢያውን በራስ-ሰር አጽድቋል',
     smsLoggedNoMatch: 'SMS ተመዝግቧል — ተዛማጅ የሚጠባበቅ ማስገቢያ አልተገኘም።',
+    smsDuplicateBlocked: 'ተደጋጋሚ Ref — ቀድሞ ተዛምዶ ተከፍሏል',
+    smsMismatchPrefix: 'የSMS መረጃ አልተመሳሰለም፡',
     smsFailedMsg: 'SMS መመዝገብ አልተቻለም።',
   },
   app: {
@@ -534,6 +544,8 @@ export const amCopy: AppCopy = {
     declinedPlayRequestSuffix: 'የጨዋታ ጥያቄዎን አልተቀበለውም።',
     challengedYouMid: 'የ',
     autoWinTimeoutToast: 'ተቃዋሚዎ ለ30 ሰከንድ ስላልተመለሰ ድሉ እና ሽልማቱ በራስ-ሰር ገብቶልዎታል!',
+    depositConfirmedToastPrefix: 'ማስገቢያው ተረጋግጧል!',
+    depositConfirmedToastSuffix: 'ETB ወደ ቀሪ ሂሳብዎ ተጨምሯል።',
   },
   errorBoundary: {
     title: 'የግንኙነት ወይም የፈቃድ ችግር',

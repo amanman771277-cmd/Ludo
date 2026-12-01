@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import {
+  compactTransactionRef,
+  parseBankSmsPayload,
+  verifyDepositMatch,
+} from '../src/shared/smsParser.ts';
 import type {
   AdminDashboardPayload,
   ChallengeInvite,
@@ -551,43 +556,52 @@ export class ClubStore {
     smsLog: SmsLogRecord;
     matchedDeposit: DepositRecord | null;
     creditedUser: UserProfile | null;
+    duplicate?: boolean;
+    mismatchReason?: string;
   } {
-    const rawText = (input.rawText || '').trim();
-    const detectedChannel =
-      input.channel?.trim() ||
-      (/telebirr/i.test(rawText)
-        ? 'Telebirr'
-        : /cbe\s*birr/i.test(rawText)
-          ? 'CBE Birr'
-          : /cbe|commercial bank/i.test(rawText)
-            ? 'CBE'
-            : 'Telebirr');
+    const parsed = parseBankSmsPayload(input);
+    const cleanRef = parsed.referenceId;
+    const compactRef = parsed.compactRef;
 
-    let extractedRef = (input.referenceId ?? '').trim().toUpperCase();
-    if (!extractedRef && rawText) {
-      const refMatch =
-        rawText.match(/\b(FT[A-Z0-9]{5,20}|TB[-A-Z0-9]{4,24}|CI[A-Z0-9]{5,20}|TXN[-A-Z0-9]{4,24})\b/i) ||
-        rawText.match(/(?:ref(?:erence)?|txn|id|code)\s*[:#-]?\s*([A-Z0-9_-]{5,30})/i);
-      if (refMatch) {
-        extractedRef = (refMatch[1] || refMatch[0]).toUpperCase();
+    // Duplicate transaction reference credit guard
+    if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
+      const existingMatchedSms = this.smsLogs.find(
+        (s) => s.matched && compactTransactionRef(s.referenceId) === compactRef
+      );
+      const existingVerifiedDeposit = this.deposits.find(
+        (d) =>
+          d.status === 'Verified' &&
+          compactTransactionRef(d.transactionCode) === compactRef
+      );
+
+      if (existingMatchedSms || existingVerifiedDeposit) {
+        const dupLog: SmsLogRecord = {
+          id: existingMatchedSms?.id ?? `sms_${crypto.randomBytes(5).toString('hex')}`,
+          channel: parsed.channel,
+          referenceId: cleanRef,
+          amount: parsed.amount,
+          rawText: parsed.rawText,
+          matched: Boolean(existingVerifiedDeposit || existingMatchedSms?.matched),
+          matchedDepositId:
+            existingVerifiedDeposit?.id ?? existingMatchedSms?.matchedDepositId ?? null,
+          receivedAt: existingMatchedSms?.receivedAt ?? Date.now(),
+        };
+        return {
+          smsLog: dupLog,
+          matchedDeposit: null,
+          creditedUser: null,
+          duplicate: true,
+          mismatchReason: 'Transaction reference has already been matched and credited.',
+        };
       }
-    }
-    const cleanRef = extractedRef.replace(/\s+/g, '').replace(/[^A-Z0-9_-]/g, '');
-
-    let extractedAmount = Number(input.amount);
-    if (!Number.isFinite(extractedAmount) || extractedAmount <= 0) {
-      const amtMatch =
-        rawText.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
-        rawText.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i);
-      extractedAmount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : 0;
     }
 
     const smsLog: SmsLogRecord = {
       id: `sms_${crypto.randomBytes(5).toString('hex')}`,
-      channel: detectedChannel,
-      referenceId: cleanRef || 'UNREADABLE',
-      amount: Number.isFinite(extractedAmount) ? extractedAmount : 0,
-      rawText: rawText || `${detectedChannel} credit ${extractedAmount} ETB Ref ${cleanRef}`,
+      channel: parsed.channel,
+      referenceId: cleanRef,
+      amount: parsed.amount,
+      rawText: parsed.rawText,
       matched: false,
       matchedDepositId: null,
       receivedAt: Date.now(),
@@ -595,23 +609,29 @@ export class ClubStore {
 
     let matchedDeposit: DepositRecord | null = null;
     let creditedUser: UserProfile | null = null;
+    let mismatchReason: string | undefined;
 
-    if (cleanRef.length >= 4) {
+    if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
       const pending = this.deposits.find(
         (d) =>
           d.status === 'Pending Review' &&
-          d.transactionCode.replace(/[\s-]+/g, '').toUpperCase() ===
-            cleanRef.replace(/[\s-]+/g, '').toUpperCase()
+          compactTransactionRef(d.transactionCode) === compactRef
       );
 
       if (pending) {
-        const amountOk =
-          smsLog.amount <= 0 || Math.abs(pending.requestedAmountETB - smsLog.amount) <= 1;
-        if (amountOk) {
+        const check = verifyDepositMatch({
+          smsChannel: smsLog.channel,
+          smsRef: smsLog.referenceId,
+          smsAmount: smsLog.amount,
+          deposit: pending,
+        });
+
+        if (check.ok) {
           pending.status = 'Verified';
           pending.reviewedAt = Date.now();
           pending.adminNote = `Auto-approved via ${smsLog.channel} SMS (${cleanRef})`;
           this.usedTransactionCodes.add(cleanRef);
+          this.usedTransactionCodes.add(compactRef);
 
           const user = this.users.get(pending.userId) ?? null;
           if (user) {
@@ -633,6 +653,12 @@ export class ClubStore {
           smsLog.matched = true;
           smsLog.matchedDepositId = pending.id;
           matchedDeposit = pending;
+        } else {
+          mismatchReason = check.message;
+          pending.mismatchFlag = true;
+          if (!pending.adminNote && check.message) {
+            pending.adminNote = check.message.slice(0, 240);
+          }
         }
       }
     }
@@ -640,7 +666,90 @@ export class ClubStore {
     this.smsLogs.unshift(smsLog);
     this.smsLogs = this.smsLogs.slice(0, 100);
 
-    return { smsLog, matchedDeposit, creditedUser };
+    return { smsLog, matchedDeposit, creditedUser, duplicate: false, mismatchReason };
+  }
+
+  tryMatchNewDepositWithUnmatchedSms(deposit: DepositRecord): {
+    matchedSms: SmsLogRecord | null;
+    creditedUser: UserProfile | null;
+    mismatchReason?: string;
+  } {
+    if (deposit.status !== 'Pending Review') {
+      return { matchedSms: null, creditedUser: null };
+    }
+    const compactRef = compactTransactionRef(deposit.transactionCode);
+    if (compactRef.length < 4) {
+      return { matchedSms: null, creditedUser: null };
+    }
+
+    // Prevent double-crediting an already-credited reference
+    const alreadyCredited =
+      this.deposits.some(
+        (d) =>
+          d.id !== deposit.id &&
+          d.status === 'Verified' &&
+          compactTransactionRef(d.transactionCode) === compactRef
+      ) ||
+      this.smsLogs.some(
+        (s) => s.matched && compactTransactionRef(s.referenceId) === compactRef
+      );
+    if (alreadyCredited) {
+      return {
+        matchedSms: null,
+        creditedUser: null,
+        mismatchReason: 'Transaction reference has already been credited.',
+      };
+    }
+
+    let firstMismatchReason: string | undefined;
+    for (const smsLog of this.smsLogs) {
+      if (smsLog.matched) continue;
+      const check = verifyDepositMatch({
+        smsChannel: smsLog.channel,
+        smsRef: smsLog.referenceId,
+        smsAmount: smsLog.amount,
+        deposit,
+      });
+      if (!check.ok) {
+        if (check.reason === 'amount_mismatch' || check.reason === 'channel_mismatch') {
+          firstMismatchReason = check.message;
+        }
+        continue;
+      }
+
+      deposit.status = 'Verified';
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = `Auto-approved via ${smsLog.channel} SMS (${smsLog.referenceId})`;
+      this.usedTransactionCodes.add(deposit.transactionCode);
+      this.usedTransactionCodes.add(compactRef);
+
+      const user = this.users.get(deposit.userId) ?? null;
+      if (user) {
+        user.balanceETB =
+          Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
+        user.lastDepositAt = Date.now();
+        this.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: deposit.requestedAmountETB,
+          description: `Auto-verified deposit via ${smsLog.channel} SMS (${smsLog.referenceId}) · 2h cooldown started`,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+      }
+
+      smsLog.matched = true;
+      smsLog.matchedDepositId = deposit.id;
+      return { matchedSms: smsLog, creditedUser: user };
+    }
+
+    if (firstMismatchReason) {
+      deposit.mismatchFlag = true;
+      deposit.adminNote = firstMismatchReason.slice(0, 240);
+    }
+
+    return { matchedSms: null, creditedUser: null, mismatchReason: firstMismatchReason };
   }
 
   recordMatchSettlement(match: MatchState, winnerColor: PlayerSeatColor) {

@@ -71,6 +71,11 @@ import {
   type LiveLobbyPlayer,
 } from './dbMappers';
 import * as rtdbService from './rtdbService';
+import {
+  compactTransactionRef,
+  parseBankSmsPayload,
+  verifyDepositMatch,
+} from '../shared/smsParser';
 
 export {
   canUseRedirectAuth,
@@ -693,11 +698,14 @@ export async function checkTxReferenceDuplicateInFirestore(rawCode: string): Pro
   if (databaseBackend === 'rtdb') return rtdbService.checkTxReferenceDuplicateRtdb(rawCode);
   if (!db) return false;
   const code = normalizeTxCode(rawCode);
-  if (!code || code.length < 5 || code === 'UNREADABLE') return false;
-  const path = `txCodes/${code}`;
+  const compact = compactTransactionRef(rawCode);
+  if (!compact || compact.length < 5 || code === 'UNREADABLE') return false;
   try {
-    const snap = await getDoc(doc(db, 'txCodes', code));
-    return snap.exists();
+    const [compactSnap, normSnap] = await Promise.all([
+      getDoc(doc(db, 'txCodes', compact)),
+      code !== compact ? getDoc(doc(db, 'txCodes', code)) : Promise.resolve(null),
+    ]);
+    return compactSnap.exists() || Boolean(normSnap?.exists());
   } catch (err) {
     // If permission denied, that indicates another user already claimed this code
     if (err instanceof Error && err.message.toLowerCase().includes('permission')) {
@@ -725,7 +733,8 @@ export async function submitDepositInFirestore(input: {
   }
 
   const normalizedCode = normalizeTxCode(input.transactionCode);
-  if (!normalizedCode || normalizedCode.length < 5 || normalizedCode === 'UNREADABLE') {
+  const compactCode = compactTransactionRef(normalizedCode);
+  if (!normalizedCode || compactCode.length < 5 || normalizedCode === 'UNREADABLE') {
     throw new Error('Please enter a valid CBE FT Number or Telebirr Transaction Reference ID.');
   }
 
@@ -737,9 +746,14 @@ export async function submitDepositInFirestore(input: {
 
   try {
     await runTransaction(db, async (tx) => {
-      const txCodeRef = doc(db!, 'txCodes', normalizedCode);
-      const txCodeSnap = await tx.get(txCodeRef);
-      if (txCodeSnap.exists()) {
+      const txCodeRef = doc(db!, 'txCodes', compactCode);
+      const txCodeNormRef =
+        normalizedCode !== compactCode ? doc(db!, 'txCodes', normalizedCode) : null;
+      const [txCodeSnap, txCodeNormSnap] = await Promise.all([
+        tx.get(txCodeRef),
+        txCodeNormRef ? tx.get(txCodeNormRef) : Promise.resolve(null),
+      ]);
+      if (txCodeSnap.exists() || txCodeNormSnap?.exists()) {
         throw new Error('This CBE / Telebirr Transaction ID has already been used.');
       }
 
@@ -749,7 +763,7 @@ export async function submitDepositInFirestore(input: {
       tx.set(txCodeRef, {
         depositId: depId,
         userId: input.user.id,
-        referenceId: normalizedCode,
+        referenceId: compactCode,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1319,6 +1333,29 @@ export async function adminReviewDepositInFirestore(
   const ledId = makeDocId('led');
 
   try {
+    if (action === 'approve') {
+      const targetSnap = await getDoc(doc(db, 'deposits', depositId));
+      if (!targetSnap.exists()) {
+        throw new Error('Deposit record not found.');
+      }
+      const targetData = targetSnap.data() as Record<string, unknown>;
+      const targetCompact = compactTransactionRef(String(targetData.transactionCode ?? ''));
+      if (targetCompact.length >= 4) {
+        const allDepositsSnap = await getDocs(collection(db, 'deposits'));
+        const duplicateVerified = allDepositsSnap.docs.some((d) => {
+          const data = d.data() as Record<string, unknown>;
+          return (
+            d.id !== depositId &&
+            data.status === 'Verified' &&
+            compactTransactionRef(String(data.transactionCode ?? '')) === targetCompact
+          );
+        });
+        if (duplicateVerified) {
+          throw new Error('This CBE / Telebirr Transaction ID has already been used.');
+        }
+      }
+    }
+
     await runTransaction(db, async (tx) => {
       const depRef = doc(db!, 'deposits', depositId);
       const depSnap = await tx.get(depRef);
@@ -1621,27 +1658,77 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
   amount: number;
   rawText: string;
   receivedAt?: number;
-}): Promise<{ smsLog: SmsLogRecord; matchedDepositId: string | null }> {
+}): Promise<{
+  smsLog: SmsLogRecord;
+  matchedDepositId: string | null;
+  duplicate?: boolean;
+  mismatchReason?: string;
+}> {
   if (databaseBackend === 'rtdb') return rtdbService.ingestAndMatchSmsLogRtdb(input);
   if (!db) throw new Error('Firestore is not initialized.');
   const smsId = input.id && /^[a-zA-Z0-9_-]+$/.test(input.id) ? input.id : makeDocId('sms');
-  const normRef = normalizeTxCode(input.referenceId);
+  const parsed = parseBankSmsPayload(input);
+  const normRef = parsed.referenceId;
+  const compactRef = parsed.compactRef;
   const receivedAtMs = input.receivedAt ?? Date.now();
 
-  if (!normRef || normRef.length < 4) {
+  if (!compactRef || compactRef.length < 4 || normRef === 'UNREADABLE') {
     throw new Error('SMS payload must contain a valid Transaction Reference ID.');
   }
 
   try {
+    const [allSmsSnap, allDepositsSnap] = await Promise.all([
+      getDocs(collection(db, 'smsLogs')),
+      getDocs(collection(db, 'deposits')),
+    ]);
+
+    const alreadyMatchedSms = allSmsSnap.docs.find((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return (
+        Boolean(data.matched) &&
+        compactTransactionRef(String(data.referenceId ?? '')) === compactRef
+      );
+    });
+    const alreadyVerifiedDep = allDepositsSnap.docs.find((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return (
+        data.status === 'Verified' &&
+        compactTransactionRef(String(data.transactionCode ?? '')) === compactRef
+      );
+    });
+
+    if (alreadyMatchedSms || alreadyVerifiedDep) {
+      const existingDepId =
+        alreadyVerifiedDep?.id ??
+        (typeof alreadyMatchedSms?.data()?.matchedDepositId === 'string'
+          ? (alreadyMatchedSms.data().matchedDepositId as string)
+          : null);
+      return {
+        smsLog: {
+          id: alreadyMatchedSms?.id ?? smsId,
+          channel: parsed.channel,
+          referenceId: normRef,
+          amount: parsed.amount,
+          rawText: parsed.rawText,
+          matched: Boolean(existingDepId),
+          matchedDepositId: existingDepId,
+          receivedAt: receivedAtMs,
+        },
+        matchedDepositId: existingDepId,
+        duplicate: true,
+        mismatchReason: 'Transaction reference has already been matched and credited.',
+      };
+    }
+
     const smsRef = doc(db, 'smsLogs', smsId);
     const existingSms = await getDoc(smsRef);
     if (!existingSms.exists()) {
       await setDoc(smsRef, {
         id: smsId,
-        channel: input.channel.slice(0, 40),
+        channel: parsed.channel.slice(0, 40),
         referenceId: normRef.slice(0, 64),
-        amount: Number(input.amount) || 0,
-        rawText: input.rawText.slice(0, 1000),
+        amount: parsed.amount,
+        rawText: parsed.rawText.slice(0, 1000),
         matched: false,
         matchedDepositId: null,
         receivedAtMs,
@@ -1650,49 +1737,62 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
       });
     }
 
-    // Attempt auto-approval match against pending deposits (single-field query avoids composite index requirement)
-    const pendingQuery = query(
-      collection(db, 'deposits'),
-      where('transactionCode', '==', normRef)
-    );
-    const pendingSnap = await getDocs(pendingQuery);
-
     let matchedDepositId: string | null = null;
-    const pendingDoc = pendingSnap.docs.find((d) => d.data().status === 'Pending Review');
-    if (pendingDoc) {
-      const depDoc = pendingDoc;
-      const depData = depDoc.data() as Record<string, unknown>;
-      const reqAmount = Number(depData.requestedAmountETB ?? 0);
-      const amountMatches =
-        input.amount <= 0 || Math.abs(reqAmount - Number(input.amount)) <= 1;
+    let mismatchReason: string | undefined;
 
-      if (amountMatches) {
+    const pendingDoc = allDepositsSnap.docs.find((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return (
+        data.status === 'Pending Review' &&
+        compactTransactionRef(String(data.transactionCode ?? '')) === compactRef
+      );
+    });
+
+    if (pendingDoc) {
+      const depData = pendingDoc.data() as Record<string, unknown>;
+      const check = verifyDepositMatch({
+        smsChannel: parsed.channel,
+        smsRef: normRef,
+        smsAmount: parsed.amount,
+        deposit: {
+          status: String(depData.status ?? ''),
+          transactionCode: String(depData.transactionCode ?? ''),
+          requestedAmountETB: Number(depData.requestedAmountETB ?? 0),
+          paymentMethod: String(depData.paymentMethod ?? ''),
+        },
+      });
+
+      if (check.ok) {
         await adminReviewDepositInFirestore(
-          depDoc.id,
+          pendingDoc.id,
           'approve',
-          `Auto-approved via ${input.channel} SMS (${normRef})`
+          `Auto-approved via ${parsed.channel} SMS (${normRef})`
         );
-        matchedDepositId = depDoc.id;
+        matchedDepositId = pendingDoc.id;
         await updateDoc(smsRef, {
           matched: true,
           matchedDepositId,
           updatedAt: serverTimestamp(),
         });
+      } else {
+        mismatchReason = check.message;
       }
     }
 
     return {
       smsLog: {
         id: smsId,
-        channel: input.channel,
+        channel: parsed.channel,
         referenceId: normRef,
-        amount: Number(input.amount) || 0,
-        rawText: input.rawText,
+        amount: parsed.amount,
+        rawText: parsed.rawText,
         matched: Boolean(matchedDepositId),
         matchedDepositId,
         receivedAt: receivedAtMs,
       },
       matchedDepositId,
+      duplicate: false,
+      mismatchReason,
     };
   } catch (err) {
     if (isFirestorePermissionOrTransportError(err)) {
@@ -1700,6 +1800,46 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
     }
     throw err;
   }
+}
+
+export async function reconcilePendingDepositWithSmsInFirestore(
+  deposit: DepositRecord,
+  smsLogs: SmsLogRecord[]
+): Promise<{ matched: boolean; smsId?: string; mismatchReason?: string }> {
+  if (deposit.status !== 'Pending Review') return { matched: false };
+  const compactRef = compactTransactionRef(deposit.transactionCode);
+  if (!compactRef || compactRef.length < 4) return { matched: false };
+
+  let firstMismatchReason: string | undefined;
+  for (const sms of smsLogs) {
+    if (sms.matched) continue;
+    const check = verifyDepositMatch({
+      smsChannel: sms.channel,
+      smsRef: sms.referenceId,
+      smsAmount: sms.amount,
+      deposit,
+    });
+    if (!check.ok) {
+      if (check.reason === 'amount_mismatch' || check.reason === 'channel_mismatch') {
+        firstMismatchReason = check.message;
+      }
+      continue;
+    }
+
+    const res = await ingestAndMatchSmsLogInFirestore({
+      id: sms.id,
+      channel: sms.channel,
+      referenceId: sms.referenceId,
+      amount: sms.amount,
+      rawText: sms.rawText,
+      receivedAt: sms.receivedAt,
+    });
+    if (res.matchedDepositId === deposit.id) {
+      return { matched: true, smsId: sms.id };
+    }
+  }
+
+  return { matched: false, mismatchReason: firstMismatchReason };
 }
 
 // --- Serverless Realtime Match & Challenge Fallback Helpers (for RTDB deployments without WS server) ---
@@ -1746,6 +1886,63 @@ export async function saveRealtimeMatchState(match: MatchState): Promise<void> {
   if (databaseBackend === 'rtdb') {
     await rtdbService.saveRealtimeMatchStateRtdb(match);
   }
+}
+
+export async function fetchRealtimeMatchState(matchId: string): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.fetchRealtimeMatchStateRtdb(matchId);
+  }
+  return null;
+}
+
+export async function performRealtimeMatchRoll(
+  matchId: string,
+  actorColor: PlayerSeatColor
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.performRealtimeMatchRollRtdb(matchId, actorColor);
+  }
+  return null;
+}
+
+export async function performRealtimeMatchMove(
+  matchId: string,
+  actorColor: PlayerSeatColor,
+  tokenIndex: number
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.performRealtimeMatchMoveRtdb(matchId, actorColor, tokenIndex);
+  }
+  return null;
+}
+
+export async function passRealtimeMatchTurn(
+  matchId: string,
+  expectedUpdatedAt?: number
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.passRealtimeMatchTurnRtdb(matchId, expectedUpdatedAt);
+  }
+  return null;
+}
+
+export async function forfeitRealtimeMatch(
+  matchId: string,
+  forfeitingColor: PlayerSeatColor
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.forfeitRealtimeMatchRtdb(matchId, forfeitingColor);
+  }
+  return null;
+}
+
+export async function advanceExpiredRealtimeMatchTurn(
+  matchId: string
+): Promise<MatchState | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.advanceExpiredRealtimeMatchTurnRtdb(matchId);
+  }
+  return null;
 }
 
 export function subscribeRealtimeMatchState(
