@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/LanguageContext';
 import { getRealtimeServerNow } from '../services/firestoreService';
 import type { MatchMoveLogItem, MatchState, PlayerSeatColor } from '../shared/types';
 import { LudoBoard } from './LudoBoard';
+import { VictoryConfetti } from './VictoryConfetti';
 import { soundFX } from '../utils/sound';
 import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 
@@ -208,11 +209,14 @@ export function MatchArena({
     return () => clearTimeout(t);
   }, [match?.diceValue, match?.updatedAt]);
 
+  const celebrationKey =
+    match?.phase === 'FINISHED' && match.winner ? `${match.id}:${match.winner}` : null;
+
   useEffect(() => {
-    if (match?.phase === 'FINISHED') {
+    if (celebrationKey) {
       soundFX.playVictory();
     }
-  }, [match?.phase]);
+  }, [celebrationKey]);
 
   if (!match) {
     return (
@@ -285,8 +289,23 @@ export function MatchArena({
   const noMovesAvailable =
     match.phase === 'MOVE' && safeLegalTokenIndices.length === 0;
 
+  const isWinnerMe = match.phase === 'FINISHED' && match.winner !== null && match.winner === myColor;
+  const finishReasonText =
+    match.finishReason === 'disconnect_timeout'
+      ? isWinnerMe
+        ? copy.arena.wonByDisconnectSelf
+        : copy.arena.wonByDisconnectOther
+      : match.finishReason === 'forfeit'
+        ? isWinnerMe || myColor === null
+          ? copy.arena.wonByForfeit
+          : null
+        : match.finishReason === 'home'
+          ? copy.arena.wonByHome
+          : null;
+
   return (
     <section className="mx-auto max-w-[1380px] px-3 py-3 sm:px-6 sm:py-6">
+      <VictoryConfetti triggerKey={celebrationKey} winnerColor={match.winner} />
       {/* Match Top Metadata Strip */}
       <div className="mb-3 sm:mb-5 flex flex-wrap items-center justify-between gap-2 sm:gap-4 border-b border-white/10 pb-3 sm:pb-4">
         <div className="min-w-0">
@@ -439,26 +458,36 @@ export function MatchArena({
 
               <div className="flex-1 min-w-0">
                 {match.phase === 'FINISHED' && match.winner ? (
-                  <div className="rounded-lg border border-[#D4AF37]/40 bg-[#D4AF37]/10 p-3">
-                    <div className="flex items-center gap-2 text-[#D4AF37] font-display font-bold text-sm">
-                      <Trophy className="h-4 w-4 shrink-0" />
-                      <span className="truncate">
-                        {match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback}{' '}
-                        {copy.arena.wonSuffix}
-                      </span>
+                  <div
+                    data-testid="victory-celebration-card"
+                    className="animate-victory-pop relative overflow-hidden rounded-lg border border-[#D4AF37]/60 bg-gradient-to-br from-[#D4AF37]/20 via-[#182922] to-[#13201A] p-3.5"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="animate-victory-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#F3D778]/25 to-transparent"
+                    />
+                    <div className="relative flex items-start gap-2.5">
+                      <div className="animate-trophy-celebrate flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/20 text-[#D4AF37]">
+                        <Trophy className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-display font-bold text-sm sm:text-base text-[#F3D778] truncate">
+                          {isWinnerMe
+                            ? copy.arena.youWonBanner
+                            : `${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
+                        </div>
+                        {finishReasonText && (
+                          <p className="mt-0.5 text-[11px] text-[#FDE68A]">
+                            {finishReasonText}
+                          </p>
+                        )}
+                        <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
+                          {copy.arena.creditedPrefix}
+                          {match.winnerPayoutETB} ETB (10% {copy.arena.feeWord}: {match.commissionETB}{' '}
+                          ETB)
+                        </p>
+                      </div>
                     </div>
-                    {match.finishReason === 'disconnect_timeout' && (
-                      <p className="mt-1 text-[11px] text-[#FDE68A]">
-                        {match.winner === myColor
-                          ? copy.arena.wonByDisconnectSelf
-                          : copy.arena.wonByDisconnectOther}
-                      </p>
-                    )}
-                    <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
-                      {copy.arena.creditedPrefix}
-                      {match.winnerPayoutETB} ETB (10% {copy.arena.feeWord}: {match.commissionETB}{' '}
-                      ETB)
-                    </p>
                   </div>
                 ) : (
                   <button
@@ -486,6 +515,17 @@ export function MatchArena({
                 )}
               </div>
             </div>
+
+            {match.phase === 'FINISHED' && (
+              <button
+                type="button"
+                onClick={onBackToLobby}
+                className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                {copy.arena.playAgain}
+              </button>
+            )}
           </div>
 
           {/* Player Cards */}
@@ -494,6 +534,7 @@ export function MatchArena({
               const seat = match.players?.[seatColor];
               if (!seat) return null;
               const isTurn = match.currentTurn === seatColor && match.phase !== 'FINISHED';
+              const isSeatWinner = match.phase === 'FINISHED' && match.winner === seatColor;
               const homeCount = seatColor === 'red' ? redHomeCount : yellowHomeCount;
               const isMe = seat.userId === currentUserId;
               const crestSrc =
@@ -507,7 +548,7 @@ export function MatchArena({
                 <div
                   key={seatColor}
                   className={`flex items-center justify-between gap-2.5 sm:gap-4 rounded-xl border p-3 sm:p-3.5 transition-colors ${
-                    isTurn
+                    isTurn || isSeatWinner
                       ? 'border-[#D4AF37] bg-[#182922]'
                       : 'border-white/10 bg-[#13201A]'
                   }`}
@@ -533,11 +574,16 @@ export function MatchArena({
                   </div>
                   <div className="hidden sm:block text-right shrink-0">
                     <span
-                      className={`text-xs font-semibold ${
-                        isTurn ? 'text-[#D4AF37]' : 'text-[#73857C]'
+                      className={`inline-flex items-center gap-1 text-xs font-semibold whitespace-nowrap ${
+                        isTurn || isSeatWinner ? 'text-[#D4AF37]' : 'text-[#73857C]'
                       }`}
                     >
-                      {isTurn ? copy.arena.activeTurn : copy.arena.waiting}
+                      {isSeatWinner && <Trophy className="h-3.5 w-3.5 shrink-0" />}
+                      {isSeatWinner
+                        ? copy.arena.winnerTag
+                        : isTurn
+                          ? copy.arena.activeTurn
+                          : copy.arena.waiting}
                     </span>
                   </div>
                 </div>

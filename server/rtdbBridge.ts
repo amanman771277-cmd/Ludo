@@ -256,6 +256,21 @@ async function approveDepositAtomicallyInRtdb(params: {
 
   const userId = String(dep.userId ?? '');
   const amountETB = Number(dep.requestedAmountETB ?? 0);
+  if (!Number.isFinite(amountETB) || amountETB <= 0) {
+    return { approved: false, userId, amountETB: 0, newBalanceETB: null };
+  }
+  if (params.compactRef.length >= 4) {
+    const txCodeCheck = await rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${params.compactRef}`);
+    if (txCodeCheck.ok && txCodeCheck.data !== null) {
+      return {
+        approved: false,
+        alreadyReviewed: true,
+        userId,
+        amountETB,
+        newBalanceETB: null,
+      };
+    }
+  }
   const nowMs = Date.now();
   const adminNote = `Auto-approved via ${params.channel} SMS (${params.referenceId})`;
 
@@ -370,7 +385,11 @@ export async function ingestAndMatchSmsInRtdb(input: {
   const parsed = parseBankSmsPayload(input);
   const smsId =
     input.id && /^[a-zA-Z0-9_-]+$/.test(input.id) ? input.id : makeServerId('sms');
-  const receivedAtMs = input.receivedAt ?? Date.now();
+  const rawReceivedAt = Number(input.receivedAt);
+  const receivedAtMs =
+    Number.isFinite(rawReceivedAt) && rawReceivedAt > 0
+      ? Math.trunc(rawReceivedAt)
+      : Date.now();
   const compactRef = parsed.compactRef;
 
   const baseSmsLog: SmsLogRecord = {
@@ -403,9 +422,10 @@ export async function ingestAndMatchSmsInRtdb(input: {
     };
   }
 
-  const [depositsRes, smsLogsRes] = await Promise.all([
+  const [depositsRes, smsLogsRes, txCodeRes] = await Promise.all([
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('smsLogs'),
+    rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${compactRef}`),
   ]);
 
   if (!depositsRes.ok || !smsLogsRes.ok) {
@@ -428,12 +448,15 @@ export async function ingestAndMatchSmsInRtdb(input: {
       d.status === 'Verified' &&
       compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
   );
+  const alreadyUsedTxCode = txCodeRes.ok && txCodeRes.data !== null;
 
-  if (alreadyMatchedSms || alreadyVerifiedDep) {
-    const existingDepId = alreadyVerifiedDep?.[0] ??
+  if (alreadyMatchedSms || alreadyVerifiedDep || alreadyUsedTxCode) {
+    const existingDepId =
+      alreadyVerifiedDep?.[0] ??
       (typeof alreadyMatchedSms?.[1]?.matchedDepositId === 'string'
         ? alreadyMatchedSms[1].matchedDepositId
-        : null);
+        : null) ??
+      (typeof txCodeRes.data?.depositId === 'string' ? txCodeRes.data.depositId : null);
     return {
       synced: true,
       duplicate: true,
@@ -444,17 +467,30 @@ export async function ingestAndMatchSmsInRtdb(input: {
       mismatchReason: 'Transaction reference has already been matched and credited.',
       smsLog: {
         ...baseSmsLog,
-        matched: Boolean(existingDepId),
+        matched: Boolean(existingDepId || alreadyUsedTxCode),
         matchedDepositId: existingDepId,
       },
     };
   }
 
+  // Reuse existing unmatched SMS log if the same forwarder retries the exact same Ref
+  const existingUnmatchedEntry = allSmsLogs.find(
+    ([, s]) =>
+      s &&
+      !s.matched &&
+      compactTransactionRef(String(s.referenceId ?? '')) === compactRef
+  );
+  const effectiveSmsId = existingUnmatchedEntry?.[0] ?? smsId;
+  const effectiveSmsLog: SmsLogRecord = {
+    ...baseSmsLog,
+    id: effectiveSmsId,
+  };
+
   // Persist incoming SMS log once
-  const existingSameSms = smsLogsRes.data?.[smsId];
+  const existingSameSms = smsLogsRes.data?.[effectiveSmsId];
   if (!existingSameSms) {
-    await rtdbPutIfMatch(`smsLogs/${smsId}`, {
-      id: smsId,
+    await rtdbPutIfMatch(`smsLogs/${effectiveSmsId}`, {
+      id: effectiveSmsId,
       channel: parsed.channel.slice(0, 40),
       referenceId: parsed.referenceId.slice(0, 64),
       compactRef,
@@ -484,7 +520,7 @@ export async function ingestAndMatchSmsInRtdb(input: {
       creditedUserId: null,
       creditedAmountETB: 0,
       newBalanceETB: null,
-      smsLog: baseSmsLog,
+      smsLog: effectiveSmsLog,
     };
   }
 
@@ -516,13 +552,13 @@ export async function ingestAndMatchSmsInRtdb(input: {
       creditedAmountETB: 0,
       newBalanceETB: null,
       mismatchReason: check.message,
-      smsLog: baseSmsLog,
+      smsLog: effectiveSmsLog,
     };
   }
 
   const approval = await approveDepositAtomicallyInRtdb({
     depId,
-    smsId,
+    smsId: effectiveSmsId,
     channel: parsed.channel,
     referenceId: parsed.referenceId,
     compactRef,
@@ -539,7 +575,7 @@ export async function ingestAndMatchSmsInRtdb(input: {
       mismatchReason: approval.alreadyReviewed
         ? 'Deposit was already reviewed.'
         : 'Unable to lock deposit for approval.',
-      smsLog: baseSmsLog,
+      smsLog: effectiveSmsLog,
     };
   }
 
@@ -551,7 +587,7 @@ export async function ingestAndMatchSmsInRtdb(input: {
     creditedAmountETB: approval.amountETB,
     newBalanceETB: approval.newBalanceETB,
     smsLog: {
-      ...baseSmsLog,
+      ...effectiveSmsLog,
       matched: true,
       matchedDepositId: depId,
     },

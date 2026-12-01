@@ -551,6 +551,8 @@ function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+  app.use(express.text({ type: ['text/plain', 'text/*'], limit: '2mb' }));
 
   // --- Auth & Bootstrap REST Routes ---
   app.get('/api/bootstrap', (req, res) => {
@@ -1620,102 +1622,297 @@ async function startServer() {
   });
 
   // --- Incoming Bank / Telebirr SMS Webhook & Auto-Approval Matcher ---
-  app.post('/api/webhooks/sms', async (req, res) => {
-    const expectedSecret = process.env.SMS_WEBHOOK_SECRET?.trim();
-    if (expectedSecret) {
-      const provided =
-        extractBearerToken(req) ||
-        (typeof req.headers['x-webhook-secret'] === 'string'
-          ? req.headers['x-webhook-secret'].trim()
-          : '');
-      if (provided !== expectedSecret) {
-        res.status(401).json({ error: 'Invalid SMS webhook secret.' });
+  const pickFirstString = (...values: unknown[]): string => {
+    for (const val of values) {
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return String(val);
+      }
+    }
+    return '';
+  };
+
+  const parseFlexibleBody = (req: Request): Record<string, unknown> => {
+    const raw = req.body;
+    let parsed: Record<string, unknown> = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = { ...(raw as Record<string, unknown>) };
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const jsonObj = JSON.parse(trimmed) as unknown;
+          if (jsonObj && typeof jsonObj === 'object' && !Array.isArray(jsonObj)) {
+            parsed = jsonObj as Record<string, unknown>;
+          }
+        } catch {
+          parsed = { rawText: trimmed };
+        }
+      } else if (trimmed.includes('=') && (trimmed.includes('&') || /^[a-zA-Z0-9_.-]+=/.test(trimmed))) {
+        const params = new URLSearchParams(trimmed);
+        parsed = Object.fromEntries(params.entries());
+      } else if (trimmed) {
+        parsed = { rawText: trimmed };
+      }
+    }
+    const query = (req.query ?? {}) as Record<string, unknown>;
+    return { ...query, ...parsed };
+  };
+
+  const parseTimestampMs = (...values: unknown[]): number => {
+    for (const val of values) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return val < 1e12 ? Math.trunc(val * 1000) : Math.trunc(val);
+      }
+      if (typeof val === 'string' && val.trim()) {
+        const trimmed = val.trim();
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isFinite(num) && num > 0) {
+            return num < 1e12 ? Math.trunc(num * 1000) : Math.trunc(num);
+          }
+        }
+        const parsedMs = Date.parse(trimmed);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          return Math.trunc(parsedMs);
+        }
+      }
+    }
+    return Date.now();
+  };
+
+  const safeSecretEqual = (provided: string, expected: string): boolean => {
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  const handleIncomingSmsWebhook = async (req: Request, res: Response) => {
+    try {
+      const body = parseFlexibleBody(req);
+      const nested =
+        body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+          ? (body.data as Record<string, unknown>)
+          : undefined;
+
+      const expectedSecret = process.env.SMS_WEBHOOK_SECRET?.trim();
+      if (expectedSecret) {
+        const provided = pickFirstString(
+          extractBearerToken(req),
+          req.headers['x-webhook-secret'],
+          req.headers['x-api-key'],
+          body.key,
+          body.secret,
+          body.webhookSecret,
+          body.token,
+          nested?.key,
+          nested?.secret
+        );
+        if (!provided || !safeSecretEqual(provided, expectedSecret)) {
+          res.status(401).json({ error: 'Invalid SMS webhook secret.' });
+          return;
+        }
+      }
+
+      const rawText = pickFirstString(
+        body.rawText,
+        body.text,
+        body.message,
+        body.body,
+        body.sms,
+        body.content,
+        body.msg,
+        body.smsText,
+        body.fullText,
+        body.payload,
+        nested?.rawText,
+        nested?.text,
+        nested?.message,
+        nested?.body
+      );
+      const channel = pickFirstString(
+        body.channel,
+        body.from,
+        body.sender,
+        body.senderName,
+        body.address,
+        body.source,
+        body.provider,
+        body.phone,
+        nested?.channel,
+        nested?.from,
+        nested?.sender
+      );
+      const referenceId = pickFirstString(
+        body.referenceId,
+        body.transactionCode,
+        body.ref,
+        body.txRef,
+        body.txnId,
+        body.transactionId,
+        nested?.referenceId,
+        nested?.transactionCode
+      );
+
+      const rawAmount = body.amount ?? body.amountETB ?? body.amt ?? nested?.amount;
+      let numericAmount: number | undefined;
+      if (typeof rawAmount === 'number' && Number.isFinite(rawAmount) && rawAmount > 0) {
+        numericAmount = rawAmount;
+      } else if (typeof rawAmount === 'string' && rawAmount.trim()) {
+        const cleanedAmt = rawAmount.replace(/,/g, '').replace(/(?:ETB|Birr)/gi, '').trim();
+        const parsedAmt = Number(cleanedAmt);
+        if (Number.isFinite(parsedAmt) && parsedAmt > 0) {
+          numericAmount = parsedAmt;
+        }
+      }
+
+      const receivedAtMs = parseTimestampMs(
+        body.receivedAt,
+        body.receivedAtMs,
+        body.time,
+        body.timestamp,
+        body.sentAt,
+        body.date,
+        nested?.time,
+        nested?.timestamp
+      );
+
+      if (!rawText && !referenceId) {
+        const isTestOrPing =
+          Boolean(body.test || body.ping || body.key || body.sender || body.from || body.time) ||
+          String(body.event ?? '').toLowerCase() === 'test';
+        if (isTestOrPing) {
+          res.status(200).json({
+            ok: true,
+            test: true,
+            ignored: true,
+            message: 'SMS webhook test received.',
+          });
+          return;
+        }
+        res.status(400).json({ error: 'SMS rawText or referenceId is required.' });
         return;
       }
+
+      const combinedRawText =
+        rawText ||
+        `${channel || 'Telebirr'} deposit ${numericAmount || ''} Ref ${referenceId}`.trim();
+
+      const result = store.parseAndIngestSms({
+        channel: channel || undefined,
+        referenceId: referenceId || undefined,
+        amount: numericAmount,
+        rawText: combinedRawText,
+      });
+      result.smsLog.receivedAt = receivedAtMs;
+
+      if (result.creditedUser && result.matchedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.creditedUser,
+          `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
+          {
+            deposits: store.getUserDeposits(result.creditedUser.id),
+            ledger: store.getUserLedger(result.creditedUser.id),
+          }
+        );
+      }
+
+      // Directly sync and auto-match against Firebase Realtime Database when bridge is ready
+      const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+        id: result.smsLog.id,
+        channel: result.smsLog.channel,
+        referenceId: result.smsLog.referenceId,
+        amount: result.smsLog.amount,
+        rawText: result.smsLog.rawText,
+        receivedAt: receivedAtMs,
+      }).catch(() => null);
+
+      if (rtdbOutcome?.synced) {
+        pendingFirebaseSmsLogs.delete(result.smsLog.id);
+        if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+          sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+            notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+          });
+        }
+      } else {
+        enqueuePendingFirebaseSms(result.smsLog);
+      }
+
+      // Also notify any live connected Admin WebSocket clients (for Firestore / fallback sync)
+      for (const client of clients) {
+        if (client.isAdmin) {
+          sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
+        }
+      }
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+
+      const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
+      const finalMatchedDepositId =
+        rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
+      const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
+
+      res.status(200).json({
+        ok: true,
+        smsLog: finalSmsLog,
+        matchedDepositId: finalMatchedDepositId,
+        duplicate: isDuplicate,
+        mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+        rtdbSynced: Boolean(rtdbOutcome?.synced),
+      });
+    } catch (error) {
+      console.error('SMS webhook processing error:', error);
+      res.status(500).json({ error: 'Unable to process SMS webhook payload.' });
     }
+  };
 
-    const body = (req.body ?? {}) as {
-      channel?: string;
-      from?: string;
-      sender?: string;
-      referenceId?: string;
-      transactionCode?: string;
-      amount?: number | string;
-      rawText?: string;
-      text?: string;
-      message?: string;
-    };
-
-    const rawText = (body.rawText || body.text || body.message || '').trim();
-    const channel = body.channel || body.from || body.sender;
-    const referenceId = body.referenceId || body.transactionCode;
-    const numericAmount = body.amount !== undefined ? Number(body.amount) : undefined;
-    if (!rawText && !referenceId) {
-      res.status(400).json({ error: 'SMS rawText or referenceId is required.' });
+  const smsWebhookPaths = ['/api/webhooks/sms', '/api/webhook/sms', '/webhooks/sms'];
+  app.options(smsWebhookPaths, (_req, res) => {
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Webhook-Secret, X-Api-Key');
+    res.status(204).end();
+  });
+  app.head(smsWebhookPaths, (_req, res) => {
+    res.status(200).end();
+  });
+  app.get(smsWebhookPaths, (req, res) => {
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const hasSmsPayload = Boolean(
+      pickFirstString(
+        q.rawText,
+        q.text,
+        q.message,
+        q.body,
+        q.sms,
+        q.content,
+        q.msg,
+        q.referenceId,
+        q.transactionCode,
+        q.ref
+      )
+    );
+    if (hasSmsPayload) {
+      void handleIncomingSmsWebhook(req, res);
       return;
     }
-
-    const result = store.parseAndIngestSms({
-      channel,
-      referenceId,
-      amount: numericAmount,
-      rawText: rawText || `${channel || 'Telebirr'} deposit ${numericAmount || ''} Ref ${referenceId}`,
-    });
-
-    if (result.creditedUser && result.matchedDeposit) {
-      notifyOrQueueWalletUpdate(
-        result.creditedUser,
-        `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
-        {
-          deposits: store.getUserDeposits(result.creditedUser.id),
-          ledger: store.getUserLedger(result.creditedUser.id),
-        }
-      );
-    }
-
-    // Directly sync and auto-match against Firebase Realtime Database when bridge is ready
-    const rtdbOutcome = await ingestAndMatchSmsInRtdb({
-      id: result.smsLog.id,
-      channel: result.smsLog.channel,
-      referenceId: result.smsLog.referenceId,
-      amount: result.smsLog.amount,
-      rawText: result.smsLog.rawText,
-      receivedAt: result.smsLog.receivedAt,
-    }).catch(() => null);
-
-    if (rtdbOutcome?.synced) {
-      pendingFirebaseSmsLogs.delete(result.smsLog.id);
-      if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
-        sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
-          notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
-        });
-      }
-    } else {
-      enqueuePendingFirebaseSms(result.smsLog);
-    }
-
-    // Also notify any live connected Admin WebSocket clients (for Firestore / fallback sync)
-    for (const client of clients) {
-      if (client.isAdmin) {
-        sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
-      }
-    }
-    broadcastLobbyState();
-    broadcastAdminDashboard();
-
-    const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
-    const finalMatchedDepositId =
-      rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
-    const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
-
-    res.status(201).json({
+    res.status(200).json({
       ok: true,
-      smsLog: finalSmsLog,
-      matchedDepositId: finalMatchedDepositId,
-      duplicate: isDuplicate,
-      mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
-      rtdbSynced: Boolean(rtdbOutcome?.synced),
+      status: 'ready',
+      endpoint: '/api/webhooks/sms',
+      acceptedMethods: ['POST', 'PUT', 'PATCH', 'GET'],
     });
+  });
+  app.post(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
+  });
+  app.put(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
+  });
+  app.patch(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
   });
 
   app.post('/api/admin/sms/simulate', requireAdminAuth, async (req, res) => {

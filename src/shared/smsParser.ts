@@ -111,9 +111,14 @@ export function parseBankSmsPayload(input: {
   let extractedAmount = Number(input.amount);
   if (!Number.isFinite(extractedAmount) || extractedAmount <= 0) {
     const amtMatch =
+      rawText.match(
+        /(?:received|credited(?:\s+with)?|deposited|transferred|amount)\s*(?:is|:|-)?\s*(?:ETB|Birr)?\s*([0-9,]+(?:\.\d{1,2})?)/i
+      ) ||
+      rawText.match(
+        /(?:received|credited(?:\s+with)?|deposited|transferred)\s+([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i
+      ) ||
       rawText.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
-      rawText.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i) ||
-      rawText.match(/(?:amount|credited\s+with)\s*[:\-]?\s*([0-9,]+(?:\.\d{1,2})?)/i);
+      rawText.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i);
     extractedAmount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : 0;
   }
 

@@ -85,6 +85,53 @@
   }
 }
 
+@keyframes victory-pop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.93);
+  }
+  70% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes trophy-celebrate {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  25% {
+    transform: translate3d(0, -4px, 0) rotate(-6deg) scale(1.08);
+  }
+  50% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1.04);
+  }
+  75% {
+    transform: translate3d(0, -3px, 0) rotate(6deg) scale(1.08);
+  }
+}
+
+@keyframes victory-shimmer {
+  0% {
+    opacity: 0;
+    transform: translate3d(-120%, 0, 0) skewX(-18deg);
+  }
+  20% {
+    opacity: 0.45;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(220%, 0, 0) skewX(-18deg);
+  }
+}
+
 .animate-dice-tumble {
   animation: dice-tumble 280ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -109,12 +156,30 @@
   will-change: transform, opacity;
 }
 
+.animate-victory-pop {
+  animation: victory-pop 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-trophy-celebrate {
+  animation: trophy-celebrate 1.8s cubic-bezier(0.22, 1, 0.36, 1) 180ms 2;
+  will-change: transform;
+}
+
+.animate-victory-shimmer {
+  animation: victory-shimmer 1.15s cubic-bezier(0.16, 1, 0.3, 1) 120ms 1 both;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-dice-tumble,
   .animate-token-ready,
   .animate-pawn-hop-a,
   .animate-pawn-hop-b,
-  .animate-stat-enter {
+  .animate-stat-enter,
+  .animate-victory-pop,
+  .animate-trophy-celebrate,
+  .animate-victory-shimmer {
     animation: none;
   }
 }
