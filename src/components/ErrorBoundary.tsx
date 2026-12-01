@@ -2,8 +2,8 @@ import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { amCopy } from '../i18n/am';
 import { enCopy } from '../i18n/en';
-import { LANGUAGE_STORAGE_KEY } from '../i18n/LanguageContext';
-import { translateDynamicText, type AppLanguage } from '../i18n/translateDynamic';
+import { readInitialLanguage } from '../i18n/LanguageContext';
+import { translateDynamicText } from '../i18n/translateDynamic';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -14,17 +14,6 @@ interface ErrorBoundaryState {
   message: string;
 }
 
-function readLang(): AppLanguage {
-  if (typeof window === 'undefined') return 'am';
-  try {
-    const stored = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    if (stored === 'en' || stored === 'am') return stored;
-  } catch {
-    // Ignore storage read errors
-  }
-  return 'am';
-}
-
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = {
     hasError: false,
@@ -32,7 +21,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    const lang = readLang();
+    const lang = readInitialLanguage();
     const copy = lang === 'am' ? amCopy : enCopy;
     let readable = error.message || copy.errorBoundary.fallbackMsg;
     try {
@@ -55,7 +44,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   render() {
     if (this.state.hasError) {
-      const lang = readLang();
+      const lang = readInitialLanguage();
       const copy = lang === 'am' ? amCopy : enCopy;
       const localizedMessage = translateDynamicText(
         this.state.message || copy.errorBoundary.fallbackMsg,

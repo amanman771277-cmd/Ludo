@@ -22,7 +22,7 @@ import {
   DESIGNATED_ADMIN_PHONE,
 } from '../firebase';
 
-export const LOBBY_PRESENCE_TTL_MS = 90_000;
+export const LOBBY_PRESENCE_TTL_MS = 300_000;
 
 export interface LiveLobbyPlayer {
   profile: UserProfile;

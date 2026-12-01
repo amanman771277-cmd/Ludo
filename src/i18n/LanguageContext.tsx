@@ -8,7 +8,7 @@ import {
   type AppLanguage,
 } from './translateDynamic';
 
-export const LANGUAGE_STORAGE_KEY = 'addis_ludo_language';
+export const LANGUAGE_STORAGE_KEY = 'addis_ludo_language_v2';
 
 interface LanguageContextValue {
   lang: AppLanguage;
@@ -22,8 +22,8 @@ interface LanguageContextValue {
 
 const LanguageContext = createContext<LanguageContextValue | null>(null);
 
-function readInitialLanguage(): AppLanguage {
-  if (typeof window === 'undefined') return 'am';
+export function readInitialLanguage(): AppLanguage {
+  if (typeof window === 'undefined') return 'en';
   try {
     const stored = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (stored === 'en' || stored === 'am') {
@@ -32,7 +32,7 @@ function readInitialLanguage(): AppLanguage {
   } catch {
     // Ignore storage access failures
   }
-  return 'am';
+  return 'en';
 }
 
 export function LanguageProvider({ children }: { children: ReactNode }) {
@@ -78,13 +78,13 @@ export function useI18n(): LanguageContextValue {
   const ctx = useContext(LanguageContext);
   if (!ctx) {
     return {
-      lang: 'am',
+      lang: 'en',
       setLang: () => {},
       toggleLang: () => {},
-      copy: amCopy,
-      tStatus: (status: string) => translateStatusLabel(status, 'am'),
-      tChannel: (channel: string) => translateChannelLabel(channel, 'am'),
-      tDynamic: (text: string) => translateDynamicText(text, 'am'),
+      copy: enCopy,
+      tStatus: (status: string) => translateStatusLabel(status, 'en'),
+      tChannel: (channel: string) => translateChannelLabel(channel, 'en'),
+      tDynamic: (text: string) => translateDynamicText(text, 'en'),
     };
   }
   return ctx;

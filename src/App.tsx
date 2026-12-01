@@ -383,14 +383,24 @@ export default function App() {
       void upsertLobbyPresenceByUid(uid, true);
     }, 25_000);
 
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void upsertLobbyPresenceByUid(uid, true);
+      }
+    };
+
     const handlePageHide = () => {
       void markLobbyPresenceOffline(uid);
     };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
 
     return () => {
       clearInterval(heartbeat);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
     };
@@ -607,40 +617,80 @@ export default function App() {
     });
   }, [firebaseUser?.uid, isFirebaseAdmin]);
 
-  const freshLivePlayers = useMemo(
-    () =>
-      toSafeArray<LiveLobbyPlayer>(livePresencePlayers).filter(
-        (p) =>
-          !p.profile.isAdmin &&
-          p.profile.status === 'active' &&
-          presenceNowMs - p.lastActiveAtMs <= LOBBY_PRESENCE_TTL_MS
-      ),
-    [livePresencePlayers, presenceNowMs]
-  );
+  const freshLivePlayers = useMemo(() => {
+    const serverNowMs =
+      databaseBackend === 'rtdb' ? getRealtimeServerNow() : presenceNowMs;
+    return toSafeArray<LiveLobbyPlayer>(livePresencePlayers).filter((p) => {
+      if (p.profile.isAdmin || p.profile.status !== 'active' || !p.profile.online) {
+        return false;
+      }
+      if (!p.lastActiveAtMs || p.lastActiveAtMs <= 0) {
+        return true;
+      }
+      return serverNowMs - p.lastActiveAtMs <= LOBBY_PRESENCE_TTL_MS;
+    });
+  }, [livePresencePlayers, presenceNowMs]);
+
+  const activeLobbyTier = user ? user.currentTier : publicTier;
+
+  const effectiveOnlineInTier = useMemo(() => {
+    const serverPlayers = toSafeArray<UserProfile>(onlineInTier).filter(
+      (p) =>
+        !p.isBot &&
+        !p.isAdmin &&
+        p.status === 'active' &&
+        p.id !== user?.id &&
+        p.currentTier === activeLobbyTier
+    );
+
+    if (!isFirebaseConfigured) {
+      return serverPlayers;
+    }
+
+    const firebaseById = new Map<string, UserProfile>();
+    for (const entry of freshLivePlayers) {
+      firebaseById.set(entry.profile.id, entry.profile);
+    }
+
+    const merged: UserProfile[] = [];
+    const seenIds = new Set<string>();
+
+    for (const profile of firebaseById.values()) {
+      if (profile.id === user?.id || profile.currentTier !== activeLobbyTier) continue;
+      seenIds.add(profile.id);
+      merged.push(profile);
+    }
+
+    for (const serverPlayer of serverPlayers) {
+      if (seenIds.has(serverPlayer.id) || firebaseById.has(serverPlayer.id)) continue;
+      seenIds.add(serverPlayer.id);
+      merged.push(serverPlayer);
+    }
+
+    return merged;
+  }, [activeLobbyTier, freshLivePlayers, onlineInTier, user?.id]);
 
   const effectiveTierCounts = useMemo(() => {
     if (!isFirebaseConfigured) return tierCounts;
+
+    const firebaseIds = new Set(freshLivePlayers.map((p) => p.profile.id));
+    const extraServerInActiveTier = toSafeArray<UserProfile>(onlineInTier).filter(
+      (p) =>
+        !p.isBot &&
+        !p.isAdmin &&
+        p.status === 'active' &&
+        p.id !== user?.id &&
+        p.currentTier === activeLobbyTier &&
+        !firebaseIds.has(p.id)
+    ).length;
+
     const counts: Record<number, number> = {};
     for (const tier of toSafeArray<number>(config.stakeTiers)) {
-      counts[tier] = freshLivePlayers.filter(
-        (p) => p.profile.currentTier === tier && p.profile.balanceETB >= tier
-      ).length;
+      const fbCount = freshLivePlayers.filter((p) => p.profile.currentTier === tier).length;
+      counts[tier] = fbCount + (tier === activeLobbyTier ? extraServerInActiveTier : 0);
     }
     return counts;
-  }, [config.stakeTiers, freshLivePlayers, tierCounts]);
-
-  const effectiveOnlineInTier = useMemo(() => {
-    if (!isFirebaseConfigured) return toSafeArray<UserProfile>(onlineInTier);
-    const activeTier = user ? user.currentTier : publicTier;
-    return freshLivePlayers
-      .filter(
-        (p) =>
-          p.profile.id !== user?.id &&
-          p.profile.currentTier === activeTier &&
-          p.profile.balanceETB >= activeTier
-      )
-      .map((p) => p.profile);
-  }, [freshLivePlayers, onlineInTier, publicTier, user]);
+  }, [activeLobbyTier, config.stakeTiers, freshLivePlayers, onlineInTier, tierCounts, user?.id]);
 
   // Assemble live AdminDashboardPayload from Firestore when signed in as Firebase Admin
   useEffect(() => {
@@ -1645,9 +1695,13 @@ export default function App() {
             incomingChallenges={incomingChallenges}
             onSelectTier={(tier) => {
               setPublicTier(tier);
-              sendWs('lobby:set_tier', { tier });
+              setUser((prev) => (prev ? { ...prev, currentTier: tier } : prev));
+              const wsSent = sendWs('lobby:set_tier', { tier });
               if (user?.authProvider === 'google') {
                 void updateUserTierInFirestore(user.id, tier);
+              }
+              if (!wsSent) {
+                void fetchBootstrap(authTokenRef.current, tier);
               }
             }}
             onOpenAuth={openAuthModal}

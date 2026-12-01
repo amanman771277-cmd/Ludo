@@ -148,8 +148,7 @@ function getTierOnlineCounts(): Record<number, number> {
         u.status === 'active' &&
         !u.isBot &&
         !u.isAdmin &&
-        u.currentTier === tier &&
-        u.balanceETB >= tier
+        u.currentTier === tier
     ).length;
   }
   return counts;
@@ -547,12 +546,15 @@ async function startServer() {
       return;
     }
 
+    if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
+      user.currentTier = requestedTier;
+    }
     const activeMatch = store.getActiveMatchForUser(user.id);
     const notifications = store.consumeUserNotices(user.id);
     res.json({
       user,
       config: store.config,
-      onlineInTier: store.getOnlinePlayersForTier(user.currentTier, user.id),
+      onlineInTier: store.getOnlinePlayersForTier(tier, user.id),
       tierCounts: getTierOnlineCounts(),
       ledger: store.getUserLedger(user.id),
       deposits: store.getUserDeposits(user.id),

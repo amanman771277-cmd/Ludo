@@ -312,8 +312,7 @@ export class ClubStore {
         u.status === 'active' &&
         !u.isAdmin &&
         u.id !== excludeUserId &&
-        u.currentTier === tier &&
-        u.balanceETB >= tier
+        u.currentTier === tier
     );
   }
 

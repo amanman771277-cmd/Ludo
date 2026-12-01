@@ -385,15 +385,16 @@ export function subscribeLiveLobbyPresenceRtdb(
   onUpdate: (players: LiveLobbyPlayer[]) => void
 ): Unsubscribe {
   if (!rtdb) return () => {};
-  const q = query(ref(rtdb, 'lobbyPresence'), orderByChild('isOnline'), equalTo(true));
+  ensureRtdbServerTimeSync();
   return onValue(
-    q,
+    ref(rtdb, 'lobbyPresence'),
     (snap) => {
       const players: LiveLobbyPlayer[] = [];
       for (const [id, data] of entriesFromSnapshot(snap.val())) {
         const isAdmin = Boolean(data.isAdmin);
         const status = data.status === 'suspended' ? 'suspended' : 'active';
-        if (isAdmin || status !== 'active' || !data.isOnline) continue;
+        const isOnline = Boolean(data.isOnline ?? data.online);
+        if (isAdmin || status !== 'active' || !isOnline) continue;
         const wins = Number(data.wins ?? 0);
         players.push({
           lastActiveAtMs: Number(data.lastActiveAtMs ?? 0),
@@ -407,7 +408,7 @@ export function subscribeLiveLobbyPresenceRtdb(
             lockedStakeETB: 0,
             lockedWithdrawalETB: 0,
             lastDepositAt: null,
-            online: Boolean(data.isOnline),
+            online: true,
             currentTier: Number(data.currentTier ?? 100),
             status: 'active',
             wins,
@@ -427,6 +428,7 @@ export function subscribeLiveLobbyPresenceRtdb(
 
 export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolean): Promise<void> {
   if (!rtdb || !uid) return;
+  ensureRtdbServerTimeSync();
   try {
     const [userSnap, presenceSnap] = await Promise.all([
       get(ref(rtdb, `users/${uid}`)),
@@ -445,7 +447,19 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
     const nextOnline = Boolean(isOnline && !effectiveAdmin && userStatus === 'active');
     if (!presenceSnap.exists() && !nextOnline) return;
 
-    await set(ref(rtdb, `lobbyPresence/${uid}`), {
+    const presenceRef = ref(rtdb, `lobbyPresence/${uid}`);
+    if (nextOnline) {
+      await onDisconnect(presenceRef)
+        .update({
+          isOnline: false,
+          updatedAt: rtdbServerTimestamp(),
+        })
+        .catch(() => {});
+    } else {
+      await onDisconnect(presenceRef).cancel().catch(() => {});
+    }
+
+    await set(presenceRef, {
       userId: uid,
       displayName: String(u.displayName ?? 'Player'),
       handle: String(u.handle ?? '@player'),
@@ -455,7 +469,7 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
       isOnline: nextOnline,
       isAdmin: docIsAdmin,
       status: userStatus,
-      lastActiveAtMs: Date.now(),
+      lastActiveAtMs: getRtdbServerNow(),
       updatedAt: rtdbServerTimestamp(),
     });
   } catch {
@@ -477,7 +491,7 @@ export async function updateUserProfileNameRtdb(uid: string, cleanName: string):
     if (presenceSnap.exists()) {
       updates[`lobbyPresence/${uid}/displayName`] = cleanName;
       updates[`lobbyPresence/${uid}/handle`] = handle;
-      updates[`lobbyPresence/${uid}/lastActiveAtMs`] = Date.now();
+      updates[`lobbyPresence/${uid}/lastActiveAtMs`] = getRtdbServerNow();
       updates[`lobbyPresence/${uid}/updatedAt`] = rtdbServerTimestamp();
     }
     await update(ref(rtdb), updates);
@@ -509,17 +523,60 @@ export async function updateUserPayoutSettingsRtdb(
 
 export async function updateUserTierRtdb(uid: string, currentTier: number): Promise<void> {
   if (!rtdb) return;
+  ensureRtdbServerTimeSync();
   const path = `users/${uid}`;
   try {
-    const presenceSnap = await get(ref(rtdb, `lobbyPresence/${uid}`));
+    const [userSnap, presenceSnap] = await Promise.all([
+      get(ref(rtdb, `users/${uid}`)),
+      get(ref(rtdb, `lobbyPresence/${uid}`)),
+    ]);
     const updates: Record<string, unknown> = {
       [`users/${uid}/currentTier`]: currentTier,
       [`users/${uid}/updatedAt`]: rtdbServerTimestamp(),
     };
+    const nowServerMs = getRtdbServerNow();
     if (presenceSnap.exists()) {
       updates[`lobbyPresence/${uid}/currentTier`] = currentTier;
-      updates[`lobbyPresence/${uid}/lastActiveAtMs`] = Date.now();
+      updates[`lobbyPresence/${uid}/lastActiveAtMs`] = nowServerMs;
       updates[`lobbyPresence/${uid}/updatedAt`] = rtdbServerTimestamp();
+      if (userSnap.exists()) {
+        const u = userSnap.val() as Record<string, unknown>;
+        const effectiveAdmin =
+          Boolean(u.isAdmin) ||
+          isDesignatedAdminAccount({
+            email: typeof u.email === 'string' ? u.email : undefined,
+            phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
+          });
+        const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
+        if (!effectiveAdmin && userStatus === 'active') {
+          updates[`lobbyPresence/${uid}/isOnline`] = true;
+        }
+      }
+    } else if (userSnap.exists()) {
+      const u = userSnap.val() as Record<string, unknown>;
+      const docIsAdmin = Boolean(u.isAdmin);
+      const effectiveAdmin =
+        docIsAdmin ||
+        isDesignatedAdminAccount({
+          email: typeof u.email === 'string' ? u.email : undefined,
+          phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
+        });
+      const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
+      if (!effectiveAdmin && userStatus === 'active') {
+        updates[`lobbyPresence/${uid}`] = {
+          userId: uid,
+          displayName: String(u.displayName ?? 'Player'),
+          handle: String(u.handle ?? '@player'),
+          currentTier,
+          balanceETB: Number(u.balanceETB ?? 0),
+          wins: Number(u.wins ?? 0),
+          isOnline: true,
+          isAdmin: false,
+          status: userStatus,
+          lastActiveAtMs: nowServerMs,
+          updatedAt: rtdbServerTimestamp(),
+        };
+      }
     }
     await update(ref(rtdb), updates);
   } catch (err) {

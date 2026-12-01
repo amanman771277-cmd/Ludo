@@ -644,6 +644,15 @@ export async function updateUserTierInFirestore(uid: string, currentTier: number
       const presenceRef = doc(db!, 'lobbyPresence', uid);
       const [userSnap, presenceSnap] = await Promise.all([tx.get(userRef), tx.get(presenceRef)]);
       if (!userSnap.exists()) return;
+      const u = userSnap.data() as Record<string, unknown>;
+      const docIsAdmin = Boolean(u.isAdmin);
+      const effectiveAdmin =
+        docIsAdmin ||
+        isDesignatedAdminAccount({
+          email: typeof u.email === 'string' ? u.email : undefined,
+          phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
+        });
+      const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
 
       tx.update(userRef, {
         currentTier,
@@ -653,6 +662,21 @@ export async function updateUserTierInFirestore(uid: string, currentTier: number
       if (presenceSnap.exists()) {
         tx.update(presenceRef, {
           currentTier,
+          ...(!effectiveAdmin && userStatus === 'active' ? { isOnline: true } : {}),
+          lastActiveAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (!effectiveAdmin && userStatus === 'active') {
+        tx.set(presenceRef, {
+          userId: uid,
+          displayName: String(u.displayName ?? 'Player'),
+          handle: String(u.handle ?? '@player'),
+          currentTier,
+          balanceETB: Number(u.balanceETB ?? 0),
+          wins: Number(u.wins ?? 0),
+          isOnline: true,
+          isAdmin: false,
+          status: userStatus,
           lastActiveAtMs: Date.now(),
           updatedAt: serverTimestamp(),
         });
