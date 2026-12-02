@@ -21,6 +21,7 @@ import {
   BOOTSTRAP_ADMIN_EMAILS,
   DESIGNATED_ADMIN_PHONE,
 } from '../firebase';
+import { extractSmsRecordFields } from '../shared/smsParser';
 
 export const LOBBY_PRESENCE_TTL_MS = 300_000;
 
@@ -33,7 +34,7 @@ export const DEFAULT_SYSTEM_CONFIG: SystemConfig = {
   stakeTiers: [100, 200, 500, 1000],
   minDepositETB: 100,
   maxDepositETB: 50000,
-  commissionRate: 0.1,
+  commissionRate: 0.05,
   withdrawalCooldownMs: 2 * 60 * 60 * 1000,
   withdrawalRefundWindowMs: 24 * 60 * 60 * 1000,
 };
@@ -146,14 +147,22 @@ export function normalizeMatchState(raw: unknown): MatchState | null {
     }));
 
   const stakeETB = Number(d.stakeETB ?? 0);
-  const poolETB = Number(d.poolETB ?? stakeETB * 2);
-  const commissionETB = Number(d.commissionETB ?? 0);
-  const winnerPayoutETB = Number(d.winnerPayoutETB ?? Math.max(0, poolETB - commissionETB));
+  const poolETB = Math.round(Number(d.poolETB ?? stakeETB * 2) * 100) / 100;
+  const commissionETB = Math.round(Number(d.commissionETB ?? 0) * 100) / 100;
+  const winnerPayoutETB =
+    Math.round(Number(d.winnerPayoutETB ?? Math.max(0, poolETB - commissionETB)) * 100) / 100;
+  const rawCommissionRate =
+    typeof d.commissionRate === 'number' && Number.isFinite(d.commissionRate)
+      ? d.commissionRate
+      : poolETB > 0 && commissionETB >= 0
+        ? Math.round((commissionETB / poolETB) * 10000) / 10000
+        : undefined;
 
   return {
     id,
     stakeETB,
     poolETB,
+    ...(rawCommissionRate !== undefined ? { commissionRate: rawCommissionRate } : {}),
     commissionETB,
     winnerPayoutETB,
     players: {
@@ -407,15 +416,16 @@ export function mapDocToLedger(id: string, data: Record<string, unknown>): Ledge
 }
 
 export function mapDocToSmsLog(id: string, data: Record<string, unknown>): SmsLogRecord {
+  const parsed = extractSmsRecordFields(id, data);
   return {
     id,
-    channel: String(data.channel ?? 'Telebirr'),
-    referenceId: String(data.referenceId ?? ''),
-    amount: Number(data.amount ?? 0),
-    rawText: String(data.rawText ?? ''),
-    matched: Boolean(data.matched),
-    matchedDepositId: typeof data.matchedDepositId === 'string' ? data.matchedDepositId : null,
-    receivedAt: Number(data.receivedAtMs ?? Date.now()),
+    channel: parsed.channel,
+    referenceId: parsed.referenceId,
+    amount: parsed.amount,
+    rawText: parsed.rawText,
+    matched: parsed.matched,
+    matchedDepositId: parsed.matchedDepositId,
+    receivedAt: parsed.receivedAtMs,
   };
 }
 

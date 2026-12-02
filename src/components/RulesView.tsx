@@ -1,12 +1,14 @@
 import { useI18n } from '../i18n/LanguageContext';
+import { calculateMatchEconomics } from '../shared/feeCalculator';
 import type { SystemConfig } from '../shared/types';
 
 export function RulesView({ config }: { config: SystemConfig }) {
   const { copy } = useI18n();
-  const commissionPct = Math.round(config.commissionRate * 100);
-  const examplePool = 200;
-  const exampleFee = Math.round(examplePool * config.commissionRate);
-  const exampleWin = examplePool - exampleFee;
+  const example = calculateMatchEconomics(100, config.commissionRate);
+  const commissionPct = example.commissionPercent;
+  const examplePool = example.poolETB;
+  const exampleFee = example.commissionETB;
+  const exampleWin = example.winnerPayoutETB;
 
   return (
     <section className="mx-auto max-w-[960px] space-y-6 px-4 sm:px-6 py-6 sm:py-8">

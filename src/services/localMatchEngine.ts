@@ -3,6 +3,7 @@ import {
   chooseBotToken,
   getLegalTokenIndices,
 } from '../shared/ludoEngine';
+import { calculateMatchEconomics } from '../shared/feeCalculator';
 import type { MatchState, PlayerSeatColor, UserProfile } from '../shared/types';
 import { makeDocId, normalizeMatchState } from './dbMappers';
 
@@ -24,15 +25,15 @@ export function createClientMatchState(input: {
   commissionRate: number;
   nowMs?: number;
 }): MatchState {
-  const poolETB = input.stakeETB * 2;
-  const commissionETB = Math.round(poolETB * input.commissionRate * 100) / 100;
-  const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
+  const economics = calculateMatchEconomics(input.stakeETB, input.commissionRate);
+  const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
   const now = input.nowMs ?? Date.now();
 
   return {
     id: makeDocId('match'),
-    stakeETB: input.stakeETB,
+    stakeETB: economics.stakeETB,
     poolETB,
+    commissionRate,
     commissionETB,
     winnerPayoutETB,
     players: {

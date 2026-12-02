@@ -10,6 +10,7 @@ import type {
   WithdrawalRequest,
 } from '../shared/types';
 import { PayoutAccountsPanel } from './PayoutAccountsPanel';
+import { auth } from '../firebase';
 import {
   checkTxReferenceDuplicateInFirestore,
   createWithdrawalInFirestore,
@@ -375,6 +376,7 @@ export function WalletView({
     e.preventDefault();
     setOcrError(null);
     setDepositSuccess(null);
+    setDepositConfirmedBanner(null);
     setSubmittingDeposit(true);
 
     const txCodeToSubmit = (manualTxCode || ocrResult?.transactionCode || '').trim().toUpperCase();
@@ -453,9 +455,40 @@ export function WalletView({
           return;
         }
 
+        if (createdDeposit.status === 'Verified') {
+          setDepositConfirmedBanner(copy.wallet.depositConfirmedImmediate);
+          setDepositSuccess(null);
+          setScreenshotDataUrl('');
+          setUploadedUrl('');
+          setUploadProvider(null);
+          setOcrResult(null);
+          setManualTxCode('');
+          setDuplicateDetected(false);
+          return;
+        }
+
+        if (createdDeposit.status === 'Rejected') {
+          setDepositSuccess(null);
+          setDepositConfirmedBanner(null);
+          if (createdDeposit.duplicateDetected) {
+            setDuplicateDetected(true);
+          }
+          setOcrError(
+            `${copy.wallet.depositRejectedBannerPrefix} ${createdDeposit.transactionCode} ${copy.wallet.depositRejectedBannerSuffix}${createdDeposit.adminNote ? ` (${tDynamic(createdDeposit.adminNote)})` : ''}`
+          );
+          return;
+        }
+
         let matchedImmediately = false;
+        let rejectedImmediately = false;
+        let duplicateImmediately = false;
+        let mismatchReason: string | undefined;
+
         if (authToken) {
           try {
+            const firebaseIdToken = auth?.currentUser
+              ? await auth.currentUser.getIdToken().catch(() => undefined)
+              : undefined;
             const notifyRes = await fetch('/api/deposits/firebase-notify', {
               method: 'POST',
               headers: {
@@ -465,20 +498,41 @@ export function WalletView({
               body: JSON.stringify({
                 depositId: createdDeposit.id,
                 transactionCode: createdDeposit.transactionCode,
+                ...(firebaseIdToken ? { firebaseIdToken } : {}),
               }),
             });
             if (notifyRes.ok) {
-              const notifyData = (await notifyRes.json()) as { matched?: boolean };
+              const notifyData = (await notifyRes.json()) as {
+                matched?: boolean;
+                rejected?: boolean;
+                duplicate?: boolean;
+                mismatchReason?: string;
+              };
               matchedImmediately = Boolean(notifyData.matched);
+              rejectedImmediately = Boolean(notifyData.rejected);
+              duplicateImmediately = Boolean(notifyData.duplicate);
+              mismatchReason = notifyData.mismatchReason;
             }
           } catch {
-            // Non-fatal: RTDB/Firestore admin listener still processes matches
+            // Non-fatal: background reconciler still processes matches
           }
         }
 
         if (matchedImmediately) {
           setDepositConfirmedBanner(copy.wallet.depositConfirmedImmediate);
           setDepositSuccess(null);
+        } else if (rejectedImmediately) {
+          setDepositSuccess(null);
+          setDepositConfirmedBanner(null);
+          if (duplicateImmediately) {
+            setDuplicateDetected(true);
+          }
+          setOcrError(
+            mismatchReason
+              ? `${copy.wallet.depositRejectedBannerPrefix} ${createdDeposit.transactionCode} ${copy.wallet.depositRejectedBannerSuffix} (${tDynamic(mismatchReason)})`
+              : `${copy.wallet.depositRejectedBannerPrefix} ${createdDeposit.transactionCode} ${copy.wallet.depositRejectedBannerSuffix}`
+          );
+          return;
         } else {
           setDepositSuccess(
             finalReceiptUrl
@@ -516,10 +570,14 @@ export function WalletView({
         }),
       });
       const data = (await res.json()) as {
+        deposit?: DepositRecord;
         user?: UserProfile;
         deposits?: DepositRecord[];
         ledger?: LedgerEntry[];
         autoMatched?: boolean;
+        rejected?: boolean;
+        duplicate?: boolean;
+        mismatchReason?: string;
         error?: string;
       };
 
@@ -540,6 +598,18 @@ export function WalletView({
       if (data.autoMatched) {
         setDepositConfirmedBanner(copy.wallet.depositConfirmedImmediate);
         setDepositSuccess(null);
+      } else if (data.rejected) {
+        setDepositSuccess(null);
+        setDepositConfirmedBanner(null);
+        if (data.duplicate) {
+          setDuplicateDetected(true);
+        }
+        setOcrError(
+          data.mismatchReason
+            ? `${copy.wallet.depositRejectedBannerPrefix} ${txCodeToSubmit} ${copy.wallet.depositRejectedBannerSuffix} (${tDynamic(data.mismatchReason)})`
+            : `${copy.wallet.depositRejectedBannerPrefix} ${txCodeToSubmit} ${copy.wallet.depositRejectedBannerSuffix}`
+        );
+        return;
       } else {
         setDepositSuccess(
           attachedScreenshot

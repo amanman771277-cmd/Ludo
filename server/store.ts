@@ -4,6 +4,7 @@ import {
   parseBankSmsPayload,
   verifyDepositMatch,
 } from '../src/shared/smsParser.ts';
+import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import type {
   AdminDashboardPayload,
   ChallengeInvite,
@@ -38,7 +39,7 @@ export class ClubStore {
     stakeTiers: [100, 200, 500, 1000],
     minDepositETB: 100,
     maxDepositETB: 50000,
-    commissionRate: 0.1,
+    commissionRate: 0.05,
     withdrawalCooldownMs: 2 * 60 * 60 * 1000, // 2 hours (7,200,000 ms)
     withdrawalRefundWindowMs: WITHDRAWAL_REFUND_WINDOW_MS,
   };
@@ -552,16 +553,23 @@ export class ClubStore {
     referenceId?: string;
     amount?: number;
     rawText: string;
+    receivedAt?: number;
   }): {
     smsLog: SmsLogRecord;
     matchedDeposit: DepositRecord | null;
+    rejectedDeposit: DepositRecord | null;
     creditedUser: UserProfile | null;
+    rejectedUser: UserProfile | null;
     duplicate?: boolean;
     mismatchReason?: string;
   } {
     const parsed = parseBankSmsPayload(input);
     const cleanRef = parsed.referenceId;
     const compactRef = parsed.compactRef;
+    const nowMs =
+      typeof input.receivedAt === 'number' && Number.isFinite(input.receivedAt) && input.receivedAt > 0
+        ? Math.trunc(input.receivedAt)
+        : Date.now();
 
     // Duplicate transaction reference credit guard
     if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
@@ -584,12 +592,14 @@ export class ClubStore {
           matched: Boolean(existingVerifiedDeposit || existingMatchedSms?.matched),
           matchedDepositId:
             existingVerifiedDeposit?.id ?? existingMatchedSms?.matchedDepositId ?? null,
-          receivedAt: existingMatchedSms?.receivedAt ?? Date.now(),
+          receivedAt: existingMatchedSms?.receivedAt ?? nowMs,
         };
         return {
           smsLog: dupLog,
           matchedDeposit: null,
+          rejectedDeposit: null,
           creditedUser: null,
+          rejectedUser: null,
           duplicate: true,
           mismatchReason: 'Transaction reference has already been matched and credited.',
         };
@@ -604,11 +614,13 @@ export class ClubStore {
       rawText: parsed.rawText,
       matched: false,
       matchedDepositId: null,
-      receivedAt: Date.now(),
+      receivedAt: nowMs,
     };
 
     let matchedDeposit: DepositRecord | null = null;
+    let rejectedDeposit: DepositRecord | null = null;
     let creditedUser: UserProfile | null = null;
+    let rejectedUser: UserProfile | null = null;
     let mismatchReason: string | undefined;
 
     if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
@@ -628,6 +640,7 @@ export class ClubStore {
 
         if (check.ok) {
           pending.status = 'Verified';
+          pending.mismatchFlag = false;
           pending.reviewedAt = Date.now();
           pending.adminNote = `Auto-approved via ${smsLog.channel} SMS (${cleanRef})`;
           this.usedTransactionCodes.add(cleanRef);
@@ -654,11 +667,31 @@ export class ClubStore {
           smsLog.matchedDepositId = pending.id;
           matchedDeposit = pending;
         } else {
-          mismatchReason = check.message;
+          mismatchReason = check.message ?? 'SMS verification failed.';
+          pending.status = 'Rejected';
           pending.mismatchFlag = true;
-          if (!pending.adminNote && check.message) {
-            pending.adminNote = check.message.slice(0, 240);
+          pending.reviewedAt = Date.now();
+          pending.adminNote = mismatchReason.slice(0, 240);
+          this.usedTransactionCodes.delete(pending.transactionCode);
+          this.usedTransactionCodes.delete(compactRef);
+
+          const user = this.users.get(pending.userId) ?? null;
+          if (user) {
+            this.ledger.unshift({
+              id: `led_${crypto.randomBytes(4).toString('hex')}`,
+              userId: user.id,
+              type: 'deposit',
+              amountETB: 0,
+              description: `Deposit rejected (${pending.transactionCode}): ${mismatchReason}`.slice(
+                0,
+                240
+              ),
+              status: 'Rejected',
+              createdAt: Date.now(),
+            });
+            rejectedUser = user;
           }
+          rejectedDeposit = pending;
         }
       }
     }
@@ -666,12 +699,22 @@ export class ClubStore {
     this.smsLogs.unshift(smsLog);
     this.smsLogs = this.smsLogs.slice(0, 100);
 
-    return { smsLog, matchedDeposit, creditedUser, duplicate: false, mismatchReason };
+    return {
+      smsLog,
+      matchedDeposit,
+      rejectedDeposit,
+      creditedUser,
+      rejectedUser,
+      duplicate: false,
+      mismatchReason,
+    };
   }
 
   tryMatchNewDepositWithUnmatchedSms(deposit: DepositRecord): {
     matchedSms: SmsLogRecord | null;
     creditedUser: UserProfile | null;
+    rejected?: boolean;
+    duplicate?: boolean;
     mismatchReason?: string;
   } {
     if (deposit.status !== 'Pending Review') {
@@ -694,10 +737,27 @@ export class ClubStore {
         (s) => s.matched && compactTransactionRef(s.referenceId) === compactRef
       );
     if (alreadyCredited) {
+      const reason = 'Transaction reference has already been credited.';
+      deposit.status = 'Rejected';
+      deposit.duplicateDetected = true;
+      deposit.mismatchFlag = true;
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = reason;
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: deposit.userId,
+        type: 'deposit',
+        amountETB: 0,
+        description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
       return {
         matchedSms: null,
         creditedUser: null,
-        mismatchReason: 'Transaction reference has already been credited.',
+        rejected: true,
+        duplicate: true,
+        mismatchReason: reason,
       };
     }
 
@@ -711,13 +771,18 @@ export class ClubStore {
         deposit,
       });
       if (!check.ok) {
-        if (check.reason === 'amount_mismatch' || check.reason === 'channel_mismatch') {
+        if (
+          check.reason === 'amount_mismatch' ||
+          check.reason === 'channel_mismatch' ||
+          check.reason === 'invalid_amount'
+        ) {
           firstMismatchReason = check.message;
         }
         continue;
       }
 
       deposit.status = 'Verified';
+      deposit.mismatchFlag = false;
       deposit.reviewedAt = Date.now();
       deposit.adminNote = `Auto-approved via ${smsLog.channel} SMS (${smsLog.referenceId})`;
       this.usedTransactionCodes.add(deposit.transactionCode);
@@ -745,11 +810,33 @@ export class ClubStore {
     }
 
     if (firstMismatchReason) {
+      deposit.status = 'Rejected';
       deposit.mismatchFlag = true;
+      deposit.reviewedAt = Date.now();
       deposit.adminNote = firstMismatchReason.slice(0, 240);
+      this.usedTransactionCodes.delete(deposit.transactionCode);
+      this.usedTransactionCodes.delete(compactRef);
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: deposit.userId,
+        type: 'deposit',
+        amountETB: 0,
+        description: `Deposit rejected (${deposit.transactionCode}): ${firstMismatchReason}`.slice(
+          0,
+          240
+        ),
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+      return {
+        matchedSms: null,
+        creditedUser: null,
+        rejected: true,
+        mismatchReason: firstMismatchReason,
+      };
     }
 
-    return { matchedSms: null, creditedUser: null, mismatchReason: firstMismatchReason };
+    return { matchedSms: null, creditedUser: null };
   }
 
   recordMatchSettlement(match: MatchState, winnerColor: PlayerSeatColor) {
@@ -760,9 +847,12 @@ export class ClubStore {
     const winnerUser = this.users.get(winnerSeat.userId);
     const loserUser = this.users.get(loserSeat.userId);
 
+    const feePct = getMatchCommissionPercent(match, this.config.commissionRate);
+
     if (winnerUser && !winnerUser.isBot) {
       winnerUser.lockedStakeETB = Math.max(0, winnerUser.lockedStakeETB - match.stakeETB);
-      winnerUser.balanceETB += match.winnerPayoutETB;
+      winnerUser.balanceETB =
+        Math.round((winnerUser.balanceETB + match.winnerPayoutETB) * 100) / 100;
       winnerUser.wins += 1;
       winnerUser.matchesPlayed += 1;
       winnerUser.matchStats = this.computeMatchStats(
@@ -786,7 +876,7 @@ export class ClubStore {
         userId: winnerUser.id,
         type: 'match_win',
         amountETB: match.winnerPayoutETB,
-        description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (10% fee: ${match.commissionETB} ETB)`,
+        description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (${feePct}% fee: ${match.commissionETB} ETB)`,
         status: 'Credited',
         createdAt: Date.now(),
       });
@@ -814,7 +904,8 @@ export class ClubStore {
       ].slice(0, 100);
     }
 
-    this.totalCommissionEarnedETB += match.commissionETB;
+    this.totalCommissionEarnedETB =
+      Math.round((this.totalCommissionEarnedETB + match.commissionETB) * 100) / 100;
     this.completedMatchesCount += 1;
     this.recentMatches.unshift({
       id: match.id,

@@ -31,6 +31,7 @@ import {
   performRealtimeMatchMove,
   performRealtimeMatchRoll,
   reconcileExpiredWithdrawalsInFirestore,
+  reconcilePendingDepositInBackend,
   reconcilePendingDepositWithSmsInFirestore,
   resolveGoogleRedirectResult,
   saveRealtimeMatchState,
@@ -139,7 +140,7 @@ export default function App() {
     stakeTiers: [100, 200, 500, 1000],
     minDepositETB: 100,
     maxDepositETB: 50000,
-    commissionRate: 0.1,
+    commissionRate: 0.05,
     withdrawalCooldownMs: 7_200_000,
     withdrawalRefundWindowMs: 86_400_000,
   });
@@ -164,6 +165,8 @@ export default function App() {
   adminTokenRef.current = adminToken;
   const userRef = useRef<UserProfile | null>(null);
   userRef.current = user;
+  const depositsRef = useRef<DepositRecord[]>(deposits);
+  depositsRef.current = deposits;
   const activeViewRef = useRef<AppView>(activeView);
   activeViewRef.current = activeView;
   const authModalOpenRef = useRef(authModalOpen);
@@ -807,10 +810,77 @@ export default function App() {
         showToast(
           `${copyRef.current.app.depositConfirmedToastPrefix} ${dep.requestedAmountETB.toLocaleString()} ${copyRef.current.app.depositConfirmedToastSuffix}`
         );
+      } else if (prevStatus === 'Pending Review' && dep.status === 'Rejected') {
+        showToast(
+          `${copyRef.current.wallet.depositRejectedBannerPrefix} ${dep.transactionCode} ${copyRef.current.wallet.depositRejectedBannerSuffix}${dep.adminNote ? ` (${tDynamicRef.current(dep.adminNote)})` : ''}`,
+          'error'
+        );
       }
       globalSeenDepositsRef.current.set(dep.id, dep.status);
     }
   }, [user?.id, user?.authProvider, deposits, showToast]);
+
+  // Automatic self-reconciliation for Google/RTDB user's pending deposits against incoming SMS / sms_webhooks
+  const runPendingDepositReconciliation = useCallback(async () => {
+    const activeUser = userRef.current;
+    if (!activeUser || activeUser.authProvider !== 'google') return;
+    const pendingDeps = toSafeArray<DepositRecord>(depositsRef.current).filter(
+      (d) => d.status === 'Pending Review'
+    );
+    if (pendingDeps.length === 0) return;
+
+    const fbIdToken = auth?.currentUser
+      ? await auth.currentUser.getIdToken().catch(() => undefined)
+      : undefined;
+    const token = authTokenRef.current;
+
+    for (const dep of pendingDeps) {
+      try {
+        if (token) {
+          const notifyRes = await fetch('/api/deposits/firebase-notify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              depositId: dep.id,
+              transactionCode: dep.transactionCode,
+              ...(fbIdToken ? { firebaseIdToken: fbIdToken } : {}),
+            }),
+          });
+          if (notifyRes.ok) {
+            const notifyData = (await notifyRes.json()) as {
+              matched?: boolean;
+              rejected?: boolean;
+            };
+            if (notifyData.matched || notifyData.rejected) continue;
+          }
+        }
+        await reconcilePendingDepositInBackend(dep);
+      } catch {
+        // Non-fatal; retried on next tick or WS sms:check_pending trigger
+      }
+    }
+  }, []);
+
+  const hasPendingDeposits = useMemo(
+    () =>
+      Boolean(
+        user?.authProvider === 'google' &&
+          toSafeArray<DepositRecord>(deposits).some((d) => d.status === 'Pending Review')
+      ),
+    [user?.authProvider, deposits]
+  );
+
+  useEffect(() => {
+    if (!hasPendingDeposits) return;
+    void runPendingDepositReconciliation();
+    const timer = setInterval(() => {
+      void runPendingDepositReconciliation();
+    }, 4500);
+    return () => clearInterval(timer);
+  }, [hasPendingDeposits, runPendingDepositReconciliation]);
 
   // Admin live auto-reconciler for reverse-order SMS + pending deposit matching in Firebase/RTDB
   useEffect(() => {
@@ -925,13 +995,14 @@ export default function App() {
           won,
           payoutETB: won ? activeMatch.winnerPayoutETB : 0,
           commissionETB: activeMatch.commissionETB,
+          commissionRate: activeMatch.commissionRate ?? config.commissionRate,
           opponentName,
           winnerName: winnerSeat.displayName,
           winnerColor: activeMatch.winner!,
         }).catch(() => {});
       })();
     }
-  }, [activeMatch, user?.id, user?.authProvider]);
+  }, [activeMatch, config.commissionRate, user?.id, user?.authProvider]);
 
   // Live RTDB challenges & active match listeners (works seamlessly alongside or without Express WS)
   useEffect(() => {
@@ -1534,6 +1605,8 @@ export default function App() {
                 receivedAt: sms.receivedAt,
               }).catch(() => {});
             }
+          } else if (msg.type === 'sms:check_pending') {
+            void runPendingDepositReconciliation();
           } else if (msg.type === 'toast:error') {
             const p = msg.payload as { message: string };
             showToast(p.message, 'error');
@@ -2306,6 +2379,7 @@ export default function App() {
           <MatchArena
             match={activeMatch}
             currentUserId={user?.id ?? ''}
+            commissionRate={config.commissionRate}
             isRtdbMatch={isRtdbMatchId(activeMatch?.id)}
             onRoll={(matchId) => {
               void handleRollDie(matchId);
@@ -2393,7 +2467,15 @@ export default function App() {
             onReturnToLobby={() => navigate('lobby')}
             onReturnToArena={() => navigate('arena')}
             onAdminAuthenticated={handleAdminAuthenticated}
-            onAdminDashboardUpdate={setAdminDashboard}
+            onAdminDashboardUpdate={(next) => {
+              setAdminDashboard(next);
+              if (next?.config) {
+                setConfig({
+                  ...next.config,
+                  stakeTiers: toSafeArray<number>(next.config.stakeTiers),
+                });
+              }
+            }}
             onAdminLogout={() => {
               if (isFirebaseAdmin) {
                 void signOutFirebase();

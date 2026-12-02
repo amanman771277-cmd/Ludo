@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   compactTransactionRef,
+  extractSmsRecordFields,
   parseBankSmsPayload,
   verifyDepositMatch,
+  type NormalizedStoredSmsRecord,
 } from '../src/shared/smsParser.ts';
 import type { SmsLogRecord } from '../src/shared/types.ts';
 
@@ -32,10 +34,22 @@ function extractRtdbUrl(raw: string | undefined): string {
   return match ? match[0].replace(/\/+$/, '') : '';
 }
 
-function readAppletConfig(): { apiKey?: string; projectId?: string; databaseURL?: string } {
+function readAppletConfig(): {
+  apiKey?: string;
+  appId?: string;
+  projectId?: string;
+  databaseURL?: string;
+  firestoreDatabaseId?: string;
+} {
   try {
     const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
-    return JSON.parse(raw) as { apiKey?: string; projectId?: string; databaseURL?: string };
+    return JSON.parse(raw) as {
+      apiKey?: string;
+      appId?: string;
+      projectId?: string;
+      databaseURL?: string;
+      firestoreDatabaseId?: string;
+    };
   } catch {
     return {};
   }
@@ -97,15 +111,13 @@ function parseJwtExpiryMs(token: string): number {
   return Date.now() + 30 * 60_000;
 }
 
-export async function registerAdminFirebaseIdToken(
-  idToken: string,
-  expectedUid?: string
-): Promise<boolean> {
+async function verifyFirebaseIdTokenWithLookup(
+  idToken: string
+): Promise<{ localId: string; email?: string; emailVerified?: boolean } | null> {
   const cleanToken = String(idToken ?? '').trim();
-  if (!cleanToken || !getResolvedRtdbUrl()) return false;
-
+  if (!cleanToken) return null;
   const apiKey = getFirebaseWebApiKey();
-  if (!apiKey) return false;
+  if (!apiKey) return null;
 
   try {
     const lookupRes = await fetch(
@@ -116,19 +128,38 @@ export async function registerAdminFirebaseIdToken(
         body: JSON.stringify({ idToken: cleanToken }),
       }
     );
-    if (!lookupRes.ok) return false;
+    if (!lookupRes.ok) return null;
     const data = (await lookupRes.json()) as {
       users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
     };
     const fbUser = data.users?.[0];
-    if (!fbUser?.localId) return false;
-    if (expectedUid && fbUser.localId !== expectedUid) return false;
+    if (!fbUser?.localId) return null;
+    return {
+      localId: fbUser.localId,
+      email: fbUser.email,
+      emailVerified: fbUser.emailVerified,
+    };
+  } catch {
+    return null;
+  }
+}
 
-    const email = (fbUser.email ?? '').trim().toLowerCase();
-    const isAdminEmail = Boolean(fbUser.emailVerified && ADMIN_EMAILS.has(email));
+export async function registerAdminFirebaseIdToken(
+  idToken: string,
+  expectedUid?: string
+): Promise<boolean> {
+  const cleanToken = String(idToken ?? '').trim();
+  if (!cleanToken || !getResolvedRtdbUrl()) return false;
 
-    if (!isAdminEmail) {
-      // Check RTDB profile phoneNumber == 0977127799 using the caller's own token
+  const fbUser = await verifyFirebaseIdTokenWithLookup(cleanToken);
+  if (!fbUser) return false;
+  if (expectedUid && fbUser.localId !== expectedUid) return false;
+
+  const email = (fbUser.email ?? '').trim().toLowerCase();
+  const isAdminEmail = Boolean(fbUser.emailVerified && ADMIN_EMAILS.has(email));
+
+  if (!isAdminEmail) {
+    try {
       const rtdbUrl = getResolvedRtdbUrl();
       const userSnap = await fetch(
         `${rtdbUrl}/users/${encodeURIComponent(fbUser.localId)}.json?auth=${encodeURIComponent(cleanToken)}`
@@ -138,28 +169,32 @@ export async function registerAdminFirebaseIdToken(
       if (!profile || (profile.phoneNumber !== '0977127799' && !profile.isAdmin)) {
         return false;
       }
+    } catch {
+      return false;
     }
-
-    cachedAdminToken = {
-      idToken: cleanToken,
-      expiresAtMs: parseJwtExpiryMs(cleanToken),
-      uid: fbUser.localId,
-    };
-    return true;
-  } catch {
-    return false;
   }
+
+  cachedAdminToken = {
+    idToken: cleanToken,
+    expiresAtMs: parseJwtExpiryMs(cleanToken),
+    uid: fbUser.localId,
+  };
+  return true;
 }
 
 async function rtdbGetWithEtag<T>(
-  nodePath: string
+  nodePath: string,
+  authOverride?: string
 ): Promise<{ ok: boolean; status: number; data: T | null; etag: string | null }> {
   const baseUrl = getResolvedRtdbUrl();
-  const auth = getActiveRtdbAuthParam();
+  const auth = authOverride ?? getActiveRtdbAuthParam();
   if (!baseUrl || !auth) return { ok: false, status: 0, data: null, etag: null };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
-  const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
+  const url = cleanPath
+    ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
+    : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
+  const res = await fetch(url, {
     headers: { 'X-Firebase-ETag': 'true' },
   });
   if (!res.ok) {
@@ -170,13 +205,38 @@ async function rtdbGetWithEtag<T>(
   return { ok: true, status: res.status, data, etag };
 }
 
+async function rtdbQueryEqualTo<T>(
+  nodePath: string,
+  orderByChild: string,
+  equalToValue: string,
+  authOverride?: string
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const baseUrl = getResolvedRtdbUrl();
+  const auth = authOverride ?? getActiveRtdbAuthParam();
+  if (!baseUrl || !auth) return { ok: false, status: 0, data: null };
+
+  const cleanPath = nodePath.replace(/^\/+/, '');
+  const params = new URLSearchParams({
+    orderBy: JSON.stringify(orderByChild),
+    equalTo: JSON.stringify(equalToValue),
+    auth,
+  });
+  const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`);
+  if (!res.ok) {
+    return { ok: false, status: res.status, data: null };
+  }
+  const data = (await res.json()) as T | null;
+  return { ok: true, status: res.status, data };
+}
+
 async function rtdbPutIfMatch(
   nodePath: string,
   payload: unknown,
-  etag?: string | null
+  etag?: string | null,
+  authOverride?: string
 ): Promise<{ ok: boolean; status: number }> {
   const baseUrl = getResolvedRtdbUrl();
-  const auth = getActiveRtdbAuthParam();
+  const auth = authOverride ?? getActiveRtdbAuthParam();
   if (!baseUrl || !auth) return { ok: false, status: 0 };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
@@ -194,17 +254,36 @@ async function rtdbPutIfMatch(
 
 async function rtdbPatch(
   nodePath: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  authOverride?: string
 ): Promise<{ ok: boolean; status: number }> {
   const baseUrl = getResolvedRtdbUrl();
-  const auth = getActiveRtdbAuthParam();
+  const auth = authOverride ?? getActiveRtdbAuthParam();
+  if (!baseUrl || !auth) return { ok: false, status: 0 };
+
+  const cleanPath = nodePath.replace(/^\/+/, '');
+  const url = cleanPath
+    ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
+    : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return { ok: res.ok, status: res.status };
+}
+
+async function rtdbDelete(
+  nodePath: string,
+  authOverride?: string
+): Promise<{ ok: boolean; status: number }> {
+  const baseUrl = getResolvedRtdbUrl();
+  const auth = authOverride ?? getActiveRtdbAuthParam();
   if (!baseUrl || !auth) return { ok: false, status: 0 };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    method: 'DELETE',
   });
   return { ok: res.ok, status: res.status };
 }
@@ -217,11 +296,95 @@ export interface RtdbSmsMatchOutcome {
   synced: boolean;
   duplicate: boolean;
   matchedDepositId: string | null;
+  rejectedDepositId?: string | null;
   creditedUserId: string | null;
+  rejectedUserId?: string | null;
   creditedAmountETB: number;
   newBalanceETB: number | null;
   mismatchReason?: string;
   smsLog: SmsLogRecord;
+}
+
+interface RtdbSmsCandidate extends NormalizedStoredSmsRecord {
+  source: 'smsLogs' | 'sms_webhooks' | 'memory';
+  rawData?: Record<string, unknown>;
+}
+
+function collectNormalizedCandidates(
+  rawMap: Record<string, Record<string, unknown>> | null | undefined,
+  source: 'smsLogs' | 'sms_webhooks'
+): RtdbSmsCandidate[] {
+  if (!rawMap || typeof rawMap !== 'object') return [];
+  const results: RtdbSmsCandidate[] = [];
+  for (const [id, data] of Object.entries(rawMap)) {
+    if (!data || typeof data !== 'object') continue;
+    const normalized = extractSmsRecordFields(id, data);
+    results.push({ ...normalized, source, rawData: data });
+  }
+  return results;
+}
+
+function isTxCodeUsedByOtherOrVerified(
+  txData: Record<string, unknown> | null | undefined,
+  currentDepositId: string | null,
+  allDeposits: Array<[string, Record<string, unknown>]>
+): boolean {
+  if (!txData || typeof txData !== 'object') return false;
+  if (txData.status === 'Verified') return true;
+  const linkedDepId = typeof txData.depositId === 'string' ? txData.depositId : '';
+  if (!linkedDepId) return true;
+  if (currentDepositId && linkedDepId === currentDepositId) return false;
+  const linkedDep = allDeposits.find(([id]) => id === linkedDepId)?.[1];
+  if (!linkedDep) return true;
+  return linkedDep.status !== 'Rejected';
+}
+
+async function markSmsMatchedInRtdb(params: {
+  smsId: string;
+  compactRef: string;
+  depId: string;
+  nowMs: number;
+  allSmsLogs?: RtdbSmsCandidate[];
+  allSmsWebhooks?: RtdbSmsCandidate[];
+  authOverride?: string;
+}) {
+  const updates: Record<string, unknown> = {};
+  const matchingLogIds = new Set<string>([params.smsId]);
+  const matchingWebhookIds = new Set<string>([params.smsId]);
+
+  for (const item of params.allSmsLogs ?? []) {
+    if (item.id === params.smsId || (params.compactRef && item.compactRef === params.compactRef)) {
+      matchingLogIds.add(item.id);
+    }
+  }
+  for (const item of params.allSmsWebhooks ?? []) {
+    if (item.id === params.smsId || (params.compactRef && item.compactRef === params.compactRef)) {
+      matchingWebhookIds.add(item.id);
+    }
+  }
+
+  // Only update nodes that exist (avoid creating partial stub records under non-admin auth)
+  const existingLogIds = new Set((params.allSmsLogs ?? []).map((s) => s.id));
+  const existingWebhookIds = new Set((params.allSmsWebhooks ?? []).map((s) => s.id));
+
+  for (const id of matchingLogIds) {
+    if (existingLogIds.size === 0 || existingLogIds.has(id)) {
+      updates[`smsLogs/${id}/matched`] = true;
+      updates[`smsLogs/${id}/matchedDepositId`] = params.depId;
+      updates[`smsLogs/${id}/updatedAt`] = params.nowMs;
+    }
+  }
+  for (const id of matchingWebhookIds) {
+    if (existingWebhookIds.size === 0 || existingWebhookIds.has(id)) {
+      updates[`sms_webhooks/${id}/matched`] = true;
+      updates[`sms_webhooks/${id}/matchedDepositId`] = params.depId;
+      updates[`sms_webhooks/${id}/updatedAt`] = params.nowMs;
+    }
+  }
+
+  if (Object.keys(updates).length > 0) {
+    await rtdbPatch('', updates, params.authOverride).catch(() => {});
+  }
 }
 
 async function approveDepositAtomicallyInRtdb(params: {
@@ -230,6 +393,10 @@ async function approveDepositAtomicallyInRtdb(params: {
   channel: string;
   referenceId: string;
   compactRef: string;
+  allDeposits?: Array<[string, Record<string, unknown>]>;
+  allSmsLogs?: RtdbSmsCandidate[];
+  allSmsWebhooks?: RtdbSmsCandidate[];
+  authOverride?: string;
 }): Promise<{
   approved: boolean;
   alreadyReviewed?: boolean;
@@ -238,7 +405,7 @@ async function approveDepositAtomicallyInRtdb(params: {
   newBalanceETB: number | null;
 }> {
   const depPath = `deposits/${params.depId}`;
-  const depGet = await rtdbGetWithEtag<Record<string, unknown>>(depPath);
+  const depGet = await rtdbGetWithEtag<Record<string, unknown>>(depPath, params.authOverride);
   if (!depGet.ok || !depGet.data) {
     return { approved: false, userId: '', amountETB: 0, newBalanceETB: null };
   }
@@ -259,9 +426,16 @@ async function approveDepositAtomicallyInRtdb(params: {
   if (!Number.isFinite(amountETB) || amountETB <= 0) {
     return { approved: false, userId, amountETB: 0, newBalanceETB: null };
   }
+
   if (params.compactRef.length >= 4) {
-    const txCodeCheck = await rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${params.compactRef}`);
-    if (txCodeCheck.ok && txCodeCheck.data !== null) {
+    const txCodeCheck = await rtdbGetWithEtag<Record<string, unknown>>(
+      `txCodes/${params.compactRef}`,
+      params.authOverride
+    );
+    if (
+      txCodeCheck.ok &&
+      isTxCodeUsedByOtherOrVerified(txCodeCheck.data, params.depId, params.allDeposits ?? [])
+    ) {
       return {
         approved: false,
         alreadyReviewed: true,
@@ -271,19 +445,23 @@ async function approveDepositAtomicallyInRtdb(params: {
       };
     }
   }
+
   const nowMs = Date.now();
-  const adminNote = `Auto-approved via ${params.channel} SMS (${params.referenceId})`;
+  const displayChannel = params.channel === 'Unknown' ? 'Bank' : params.channel;
+  const adminNote = `Auto-approved via ${displayChannel} SMS (${params.referenceId})`;
 
   const putDep = await rtdbPutIfMatch(
     depPath,
     {
       ...dep,
       status: 'Verified',
+      mismatchFlag: false,
       reviewedAtMs: nowMs,
       adminNote,
       updatedAt: nowMs,
     },
-    depGet.etag
+    depGet.etag,
+    params.authOverride
   );
 
   if (!putDep.ok) {
@@ -296,11 +474,13 @@ async function approveDepositAtomicallyInRtdb(params: {
     };
   }
 
-  // Atomically credit user balance using ETag retry loop
   let newBalanceETB: number | null = null;
   if (userId) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const userGet = await rtdbGetWithEtag<Record<string, unknown>>(`users/${userId}`);
+      const userGet = await rtdbGetWithEtag<Record<string, unknown>>(
+        `users/${userId}`,
+        params.authOverride
+      );
       if (!userGet.ok || !userGet.data) break;
       const curBal = Number(userGet.data.balanceETB ?? 0);
       const nextBal = Math.round((curBal + amountETB) * 100) / 100;
@@ -312,7 +492,8 @@ async function approveDepositAtomicallyInRtdb(params: {
           lastDepositAtMs: nowMs,
           updatedAt: nowMs,
         },
-        userGet.etag
+        userGet.etag,
+        params.authOverride
       );
       if (userPut.ok) {
         newBalanceETB = nextBal;
@@ -328,7 +509,7 @@ async function approveDepositAtomicallyInRtdb(params: {
         userId,
         type: 'deposit',
         amountETB,
-        description: `Verified deposit via ${params.channel} SMS (${params.referenceId}) · 2h cooldown started`.slice(
+        description: `Auto-verified deposit via ${displayChannel} SMS (${params.referenceId}) · 2h cooldown started`.slice(
           0,
           240
         ),
@@ -344,24 +525,32 @@ async function approveDepositAtomicallyInRtdb(params: {
         depositId: params.depId,
         userId,
         referenceId: params.compactRef,
+        status: 'Verified',
         createdAt: nowMs,
         updatedAt: nowMs,
       };
     }
 
-    const presenceGet = await rtdbGetWithEtag<Record<string, unknown>>(`lobbyPresence/${userId}`);
+    const presenceGet = await rtdbGetWithEtag<Record<string, unknown>>(
+      `lobbyPresence/${userId}`,
+      params.authOverride
+    );
     if (presenceGet.ok && presenceGet.data && newBalanceETB !== null) {
       updates[`lobbyPresence/${userId}/balanceETB`] = newBalanceETB;
       updates[`lobbyPresence/${userId}/updatedAt`] = nowMs;
     }
 
-    await rtdbPatch('', updates);
+    await rtdbPatch('', updates, params.authOverride);
   }
 
-  await rtdbPatch(`smsLogs/${params.smsId}`, {
-    matched: true,
-    matchedDepositId: params.depId,
-    updatedAt: nowMs,
+  await markSmsMatchedInRtdb({
+    smsId: params.smsId,
+    compactRef: params.compactRef,
+    depId: params.depId,
+    nowMs,
+    allSmsLogs: params.allSmsLogs,
+    allSmsWebhooks: params.allSmsWebhooks,
+    authOverride: params.authOverride,
   });
 
   return {
@@ -370,6 +559,83 @@ async function approveDepositAtomicallyInRtdb(params: {
     amountETB,
     newBalanceETB,
   };
+}
+
+async function rejectDepositAtomicallyInRtdb(params: {
+  depId: string;
+  compactRef: string;
+  reason: string;
+  duplicateDetected?: boolean;
+  authOverride?: string;
+}): Promise<{ rejected: boolean; userId: string }> {
+  const depPath = `deposits/${params.depId}`;
+  const depGet = await rtdbGetWithEtag<Record<string, unknown>>(depPath, params.authOverride);
+  if (!depGet.ok || !depGet.data || depGet.data.status !== 'Pending Review') {
+    return { rejected: false, userId: String(depGet.data?.userId ?? '') };
+  }
+
+  const dep = depGet.data;
+  const userId = String(dep.userId ?? '');
+  const txCode = String(dep.transactionCode ?? '');
+  const nowMs = Date.now();
+  const cleanReason = params.reason.slice(0, 240);
+
+  const putDep = await rtdbPutIfMatch(
+    depPath,
+    {
+      ...dep,
+      status: 'Rejected',
+      mismatchFlag: true,
+      duplicateDetected: Boolean(params.duplicateDetected || dep.duplicateDetected),
+      reviewedAtMs: nowMs,
+      adminNote: cleanReason,
+      updatedAt: nowMs,
+    },
+    depGet.etag,
+    params.authOverride
+  );
+  if (!putDep.ok) {
+    return { rejected: false, userId };
+  }
+
+  if (userId) {
+    const ledId = makeServerId('led');
+    await rtdbPatch(
+      '',
+      {
+        [`ledger/${ledId}`]: {
+          id: ledId,
+          userId,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${txCode}): ${cleanReason}`.slice(0, 240),
+          status: 'Rejected',
+          createdAtMs: nowMs,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+      },
+      params.authOverride
+    );
+  }
+
+  // Only release txCodes lock if it belonged to this rejected deposit and was never verified
+  if (params.compactRef.length >= 4 && !params.duplicateDetected) {
+    const txSnap = await rtdbGetWithEtag<Record<string, unknown>>(
+      `txCodes/${params.compactRef}`,
+      params.authOverride
+    );
+    if (
+      txSnap.ok &&
+      txSnap.data &&
+      txSnap.data.depositId === params.depId &&
+      txSnap.data.status !== 'Verified'
+    ) {
+      await rtdbDelete(`txCodes/${params.compactRef}`, params.authOverride).catch(() => {});
+    }
+  }
+
+  return { rejected: true, userId };
 }
 
 export async function ingestAndMatchSmsInRtdb(input: {
@@ -404,11 +670,16 @@ export async function ingestAndMatchSmsInRtdb(input: {
   };
 
   if (!compactRef || compactRef.length < 4 || parsed.referenceId === 'UNREADABLE') {
-    await rtdbPatch(`smsLogs/${smsId}`, {
+    const invalidPayload = {
       ...baseSmsLog,
+      compactRef: '',
       receivedAtMs,
       createdAt: receivedAtMs,
       updatedAt: receivedAtMs,
+    };
+    await rtdbPatch('', {
+      [`smsLogs/${smsId}`]: invalidPayload,
+      [`sms_webhooks/${smsId}`]: invalidPayload,
     });
     return {
       synced: true,
@@ -422,25 +693,50 @@ export async function ingestAndMatchSmsInRtdb(input: {
     };
   }
 
-  const [depositsRes, smsLogsRes, txCodeRes] = await Promise.all([
+  const [depositsRes, smsLogsRes, smsWebhooksRes, txCodeRes] = await Promise.all([
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('smsLogs'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('sms_webhooks'),
     rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${compactRef}`),
   ]);
 
-  if (!depositsRes.ok || !smsLogsRes.ok) {
+  if (!depositsRes.ok || (!smsLogsRes.ok && !smsWebhooksRes.ok)) {
     return null;
   }
 
   const allDeposits = depositsRes.data ? Object.entries(depositsRes.data) : [];
-  const allSmsLogs = smsLogsRes.data ? Object.entries(smsLogsRes.data) : [];
+  const allSmsLogs = collectNormalizedCandidates(smsLogsRes.data, 'smsLogs');
+  const allSmsWebhooks = collectNormalizedCandidates(smsWebhooksRes.data, 'sms_webhooks');
+  const combinedSms = [...allSmsLogs, ...allSmsWebhooks];
+
+  // Backfill any unparsed raw sms_webhooks records so indexed queries find them later
+  const backfillUpdates: Record<string, unknown> = {};
+  for (const wh of allSmsWebhooks) {
+    if (wh.needsNormalization && wh.compactRef.length >= 4) {
+      backfillUpdates[`sms_webhooks/${wh.id}/channel`] = wh.channel;
+      backfillUpdates[`sms_webhooks/${wh.id}/referenceId`] = wh.referenceId;
+      backfillUpdates[`sms_webhooks/${wh.id}/compactRef`] = wh.compactRef;
+      backfillUpdates[`sms_webhooks/${wh.id}/amount`] = wh.amount;
+      backfillUpdates[`sms_webhooks/${wh.id}/rawText`] = wh.rawText;
+      backfillUpdates[`sms_webhooks/${wh.id}/receivedAtMs`] = wh.receivedAtMs;
+      backfillUpdates[`sms_webhooks/${wh.id}/matched`] = wh.matched;
+    }
+  }
+  if (Object.keys(backfillUpdates).length > 0) {
+    await rtdbPatch('', backfillUpdates).catch(() => {});
+  }
+
+  // Match against Pending Review deposit with matching compactRef
+  const pendingEntry = allDeposits.find(
+    ([, d]) =>
+      d &&
+      d.status === 'Pending Review' &&
+      compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
+  );
 
   // Strict Duplicate Ref Guard: never credit the same Ref twice
-  const alreadyMatchedSms = allSmsLogs.find(
-    ([, s]) =>
-      s &&
-      Boolean(s.matched) &&
-      compactTransactionRef(String(s.referenceId ?? '')) === compactRef
+  const alreadyMatchedSms = combinedSms.find(
+    (s) => s.matched && s.compactRef === compactRef
   );
   const alreadyVerifiedDep = allDeposits.find(
     ([, d]) =>
@@ -448,20 +744,33 @@ export async function ingestAndMatchSmsInRtdb(input: {
       d.status === 'Verified' &&
       compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
   );
-  const alreadyUsedTxCode = txCodeRes.ok && txCodeRes.data !== null;
+  const alreadyUsedTxCode =
+    txCodeRes.ok &&
+    isTxCodeUsedByOtherOrVerified(txCodeRes.data, pendingEntry?.[0] ?? null, allDeposits);
 
   if (alreadyMatchedSms || alreadyVerifiedDep || alreadyUsedTxCode) {
     const existingDepId =
       alreadyVerifiedDep?.[0] ??
-      (typeof alreadyMatchedSms?.[1]?.matchedDepositId === 'string'
-        ? alreadyMatchedSms[1].matchedDepositId
-        : null) ??
+      alreadyMatchedSms?.matchedDepositId ??
       (typeof txCodeRes.data?.depositId === 'string' ? txCodeRes.data.depositId : null);
+
+    // If a duplicate Pending Review deposit somehow exists for an already-credited Ref, reject it clearly!
+    if (pendingEntry) {
+      await rejectDepositAtomicallyInRtdb({
+        depId: pendingEntry[0],
+        compactRef,
+        reason: 'This CBE / Telebirr Transaction ID has already been used.',
+        duplicateDetected: true,
+      });
+    }
+
     return {
       synced: true,
       duplicate: true,
       matchedDepositId: existingDepId,
+      rejectedDepositId: pendingEntry?.[0] ?? null,
       creditedUserId: null,
+      rejectedUserId: pendingEntry ? String(pendingEntry[1]?.userId ?? '') : null,
       creditedAmountETB: 0,
       newBalanceETB: null,
       mismatchReason: 'Transaction reference has already been matched and credited.',
@@ -474,43 +783,39 @@ export async function ingestAndMatchSmsInRtdb(input: {
   }
 
   // Reuse existing unmatched SMS log if the same forwarder retries the exact same Ref
-  const existingUnmatchedEntry = allSmsLogs.find(
-    ([, s]) =>
-      s &&
-      !s.matched &&
-      compactTransactionRef(String(s.referenceId ?? '')) === compactRef
+  const existingUnmatchedEntry = combinedSms.find(
+    (s) => !s.matched && s.compactRef === compactRef
   );
-  const effectiveSmsId = existingUnmatchedEntry?.[0] ?? smsId;
+  const effectiveSmsId = existingUnmatchedEntry?.id ?? smsId;
   const effectiveSmsLog: SmsLogRecord = {
     ...baseSmsLog,
     id: effectiveSmsId,
   };
 
-  // Persist incoming SMS log once
-  const existingSameSms = smsLogsRes.data?.[effectiveSmsId];
-  if (!existingSameSms) {
-    await rtdbPutIfMatch(`smsLogs/${effectiveSmsId}`, {
-      id: effectiveSmsId,
-      channel: parsed.channel.slice(0, 40),
-      referenceId: parsed.referenceId.slice(0, 64),
-      compactRef,
-      amount: parsed.amount,
-      rawText: parsed.rawText.slice(0, 1000),
-      matched: false,
-      matchedDepositId: null,
-      receivedAtMs,
-      createdAt: receivedAtMs,
-      updatedAt: receivedAtMs,
-    });
+  // Persist incoming SMS record into both smsLogs and sms_webhooks
+  const storedRecord = {
+    id: effectiveSmsId,
+    channel: parsed.channel.slice(0, 40),
+    referenceId: parsed.referenceId.slice(0, 64),
+    compactRef,
+    amount: parsed.amount,
+    rawText: parsed.rawText.slice(0, 1000),
+    matched: false,
+    matchedDepositId: null,
+    receivedAtMs,
+    createdAt: receivedAtMs,
+    updatedAt: receivedAtMs,
+  };
+  const smsPersistUpdates: Record<string, unknown> = {};
+  if (!smsLogsRes.data?.[effectiveSmsId]) {
+    smsPersistUpdates[`smsLogs/${effectiveSmsId}`] = storedRecord;
   }
-
-  // Match against Pending Review deposit with matching compactRef
-  const pendingEntry = allDeposits.find(
-    ([, d]) =>
-      d &&
-      d.status === 'Pending Review' &&
-      compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
-  );
+  if (!smsWebhooksRes.data?.[effectiveSmsId]) {
+    smsPersistUpdates[`sms_webhooks/${effectiveSmsId}`] = storedRecord;
+  }
+  if (Object.keys(smsPersistUpdates).length > 0) {
+    await rtdbPatch('', smsPersistUpdates);
+  }
 
   if (!pendingEntry) {
     return {
@@ -538,20 +843,22 @@ export async function ingestAndMatchSmsInRtdb(input: {
   });
 
   if (!check.ok) {
-    const nowMs = Date.now();
-    await rtdbPatch(`deposits/${depId}`, {
-      mismatchFlag: true,
-      adminNote: (check.message ?? 'SMS details mismatch').slice(0, 240),
-      updatedAt: nowMs,
+    const reason = check.message ?? 'SMS details mismatch';
+    const rejection = await rejectDepositAtomicallyInRtdb({
+      depId,
+      compactRef,
+      reason,
     });
     return {
       synced: true,
       duplicate: false,
       matchedDepositId: null,
+      rejectedDepositId: rejection.rejected ? depId : null,
       creditedUserId: null,
+      rejectedUserId: rejection.userId || null,
       creditedAmountETB: 0,
       newBalanceETB: null,
-      mismatchReason: check.message,
+      mismatchReason: reason,
       smsLog: effectiveSmsLog,
     };
   }
@@ -562,6 +869,9 @@ export async function ingestAndMatchSmsInRtdb(input: {
     channel: parsed.channel,
     referenceId: parsed.referenceId,
     compactRef,
+    allDeposits,
+    allSmsLogs,
+    allSmsWebhooks,
   });
 
   if (!approval.approved) {
@@ -595,9 +905,12 @@ export async function ingestAndMatchSmsInRtdb(input: {
 }
 
 export async function reconcileDepositWithUnmatchedSmsInRtdb(
-  depositId: string
+  depositId: string,
+  extraSmsCandidates: SmsLogRecord[] = []
 ): Promise<{
   matched: boolean;
+  rejected?: boolean;
+  duplicate?: boolean;
   depositId: string;
   creditedUserId?: string;
   amountETB?: number;
@@ -605,25 +918,54 @@ export async function reconcileDepositWithUnmatchedSmsInRtdb(
 } | null> {
   if (!isRtdbBridgeReady() || !depositId) return null;
 
-  const [depRes, depositsRes, smsLogsRes] = await Promise.all([
+  const [depRes, depositsRes, smsLogsRes, smsWebhooksRes] = await Promise.all([
     rtdbGetWithEtag<Record<string, unknown>>(`deposits/${depositId}`),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('smsLogs'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('sms_webhooks'),
   ]);
 
-  if (!depRes.ok || !depRes.data || !smsLogsRes.ok) return null;
+  if (!depRes.ok || !depRes.data || (!smsLogsRes.ok && !smsWebhooksRes.ok)) return null;
   const dep = depRes.data;
-  if (dep.status !== 'Pending Review') {
-    return { matched: false, depositId };
+  if (dep.status === 'Verified') {
+    return {
+      matched: true,
+      depositId,
+      creditedUserId: String(dep.userId ?? ''),
+      amountETB: Number(dep.requestedAmountETB ?? 0),
+    };
+  }
+  if (dep.status === 'Rejected') {
+    return {
+      matched: false,
+      rejected: true,
+      duplicate: Boolean(dep.duplicateDetected),
+      depositId,
+      mismatchReason: typeof dep.adminNote === 'string' ? dep.adminNote : undefined,
+    };
   }
 
   const compactRef = compactTransactionRef(String(dep.transactionCode ?? ''));
   if (!compactRef || compactRef.length < 4) return { matched: false, depositId };
 
   const allDeposits = depositsRes.ok && depositsRes.data ? Object.entries(depositsRes.data) : [];
-  const allSmsLogs = smsLogsRes.data ? Object.entries(smsLogsRes.data) : [];
+  const allSmsLogs = collectNormalizedCandidates(smsLogsRes.data, 'smsLogs');
+  const allSmsWebhooks = collectNormalizedCandidates(smsWebhooksRes.data, 'sms_webhooks');
 
-  // Duplicate guard
+  const memoryCandidates: RtdbSmsCandidate[] = extraSmsCandidates.map((s) => ({
+    ...extractSmsRecordFields(s.id, s as unknown as Record<string, unknown>),
+    source: 'memory',
+  }));
+
+  const seenIds = new Set<string>();
+  const combinedCandidates: RtdbSmsCandidate[] = [];
+  for (const item of [...allSmsLogs, ...allSmsWebhooks, ...memoryCandidates]) {
+    if (seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    combinedCandidates.push(item);
+  }
+
+  const txCodeRes = await rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${compactRef}`);
   const alreadyVerifiedOther = allDeposits.some(
     ([id, d]) =>
       id !== depositId &&
@@ -631,27 +973,36 @@ export async function reconcileDepositWithUnmatchedSmsInRtdb(
       d.status === 'Verified' &&
       compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
   );
-  const alreadyMatchedSms = allSmsLogs.some(
-    ([, s]) =>
-      s &&
-      Boolean(s.matched) &&
-      compactTransactionRef(String(s.referenceId ?? '')) === compactRef
+  const alreadyMatchedSms = combinedCandidates.some(
+    (s) => s.matched && s.compactRef === compactRef
   );
-  if (alreadyVerifiedOther || alreadyMatchedSms) {
+  const alreadyUsedTx =
+    txCodeRes.ok && isTxCodeUsedByOtherOrVerified(txCodeRes.data, depositId, allDeposits);
+
+  if (alreadyVerifiedOther || alreadyMatchedSms || alreadyUsedTx) {
+    const dupReason = 'Transaction reference has already been credited.';
+    await rejectDepositAtomicallyInRtdb({
+      depId: depositId,
+      compactRef,
+      reason: dupReason,
+      duplicateDetected: true,
+    });
     return {
       matched: false,
+      rejected: true,
+      duplicate: true,
       depositId,
-      mismatchReason: 'Transaction reference has already been credited.',
+      mismatchReason: dupReason,
     };
   }
 
   let firstMismatchReason: string | undefined;
-  for (const [smsId, s] of allSmsLogs) {
-    if (!s || Boolean(s.matched)) continue;
+  for (const s of combinedCandidates) {
+    if (s.matched) continue;
     const check = verifyDepositMatch({
-      smsChannel: String(s.channel ?? ''),
-      smsRef: String(s.referenceId ?? ''),
-      smsAmount: Number(s.amount ?? 0),
+      smsChannel: s.channel,
+      smsRef: s.referenceId,
+      smsAmount: s.amount,
       deposit: {
         status: String(dep.status ?? ''),
         transactionCode: String(dep.transactionCode ?? ''),
@@ -660,18 +1011,45 @@ export async function reconcileDepositWithUnmatchedSmsInRtdb(
       },
     });
     if (!check.ok) {
-      if (check.reason === 'amount_mismatch' || check.reason === 'channel_mismatch') {
+      if (
+        check.reason === 'amount_mismatch' ||
+        check.reason === 'channel_mismatch' ||
+        check.reason === 'invalid_amount'
+      ) {
         firstMismatchReason = check.message;
       }
       continue;
     }
 
+    if (s.source === 'memory') {
+      const persisted = {
+        id: s.id,
+        channel: s.channel.slice(0, 40),
+        referenceId: s.referenceId.slice(0, 64),
+        compactRef: s.compactRef,
+        amount: s.amount,
+        rawText: s.rawText.slice(0, 1000),
+        matched: false,
+        matchedDepositId: null,
+        receivedAtMs: s.receivedAtMs,
+        createdAt: s.receivedAtMs,
+        updatedAt: s.receivedAtMs,
+      };
+      await rtdbPatch('', {
+        [`smsLogs/${s.id}`]: persisted,
+        [`sms_webhooks/${s.id}`]: persisted,
+      });
+    }
+
     const approval = await approveDepositAtomicallyInRtdb({
       depId: depositId,
-      smsId,
-      channel: String(s.channel ?? 'Telebirr'),
-      referenceId: String(s.referenceId ?? dep.transactionCode ?? ''),
+      smsId: s.id,
+      channel: s.channel,
+      referenceId: s.referenceId || String(dep.transactionCode ?? ''),
       compactRef,
+      allDeposits,
+      allSmsLogs,
+      allSmsWebhooks,
     });
     if (approval.approved) {
       return {
@@ -684,14 +1062,256 @@ export async function reconcileDepositWithUnmatchedSmsInRtdb(
   }
 
   if (firstMismatchReason) {
-    await rtdbPatch(`deposits/${depositId}`, {
-      mismatchFlag: true,
-      adminNote: firstMismatchReason.slice(0, 240),
-      updatedAt: Date.now(),
+    await rejectDepositAtomicallyInRtdb({
+      depId: depositId,
+      compactRef,
+      reason: firstMismatchReason,
     });
+    return {
+      matched: false,
+      rejected: true,
+      depositId,
+      mismatchReason: firstMismatchReason,
+    };
   }
 
-  return { matched: false, depositId, mismatchReason: firstMismatchReason };
+  return { matched: false, depositId };
+}
+
+export async function reconcileDepositWithUserTokenInRtdb(params: {
+  depositId: string;
+  transactionCode: string;
+  firebaseIdToken: string;
+  extraSmsCandidates?: SmsLogRecord[];
+}): Promise<{
+  matched: boolean;
+  rejected?: boolean;
+  duplicate?: boolean;
+  depositId: string;
+  creditedUserId?: string;
+  amountETB?: number;
+  mismatchReason?: string;
+  matchedSms?: SmsLogRecord;
+} | null> {
+  const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl || !params.firebaseIdToken || !params.depositId) return null;
+
+  const fbUser = await verifyFirebaseIdTokenWithLookup(params.firebaseIdToken);
+  if (!fbUser) return null;
+
+  const depRes = await rtdbGetWithEtag<Record<string, unknown>>(
+    `deposits/${params.depositId}`,
+    params.firebaseIdToken
+  );
+  if (!depRes.ok || !depRes.data) return null;
+  const dep = depRes.data;
+  if (String(dep.userId ?? '') !== fbUser.localId) return null;
+
+  if (dep.status === 'Verified') {
+    return {
+      matched: true,
+      depositId: params.depositId,
+      creditedUserId: fbUser.localId,
+      amountETB: Number(dep.requestedAmountETB ?? 0),
+    };
+  }
+  if (dep.status === 'Rejected') {
+    return {
+      matched: false,
+      rejected: true,
+      duplicate: Boolean(dep.duplicateDetected),
+      depositId: params.depositId,
+      mismatchReason: typeof dep.adminNote === 'string' ? dep.adminNote : undefined,
+    };
+  }
+
+  const normCode = String(dep.transactionCode ?? params.transactionCode ?? '').trim().toUpperCase();
+  const compactRef = compactTransactionRef(normCode);
+  if (!compactRef || compactRef.length < 4) return { matched: false, depositId: params.depositId };
+
+  const [
+    depositsByCompact,
+    depositsByNorm,
+    txCodeRes,
+    smsLogsCompact,
+    smsLogsRef,
+    smsWhCompact,
+    smsWhRef,
+  ] = await Promise.all([
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+      'deposits',
+      'compactCode',
+      compactRef,
+      params.firebaseIdToken
+    ),
+    normCode && normCode !== compactRef
+      ? rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+          'deposits',
+          'transactionCode',
+          normCode,
+          params.firebaseIdToken
+        )
+      : Promise.resolve({ ok: true, status: 200, data: null }),
+    rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${compactRef}`, params.firebaseIdToken),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+      'smsLogs',
+      'compactRef',
+      compactRef,
+      params.firebaseIdToken
+    ),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+      'smsLogs',
+      'referenceId',
+      normCode,
+      params.firebaseIdToken
+    ),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+      'sms_webhooks',
+      'compactRef',
+      compactRef,
+      params.firebaseIdToken
+    ),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>(
+      'sms_webhooks',
+      'referenceId',
+      normCode,
+      params.firebaseIdToken
+    ),
+  ]);
+
+  const depositMap = new Map<string, Record<string, unknown>>();
+  for (const res of [depositsByCompact, depositsByNorm]) {
+    if (res.ok && res.data) {
+      for (const [id, d] of Object.entries(res.data)) {
+        depositMap.set(id, d);
+      }
+    }
+  }
+  const allDeposits = Array.from(depositMap.entries());
+
+  const allSmsLogs = [
+    ...collectNormalizedCandidates(smsLogsCompact.data, 'smsLogs'),
+    ...collectNormalizedCandidates(smsLogsRef.data, 'smsLogs'),
+  ];
+  const allSmsWebhooks = [
+    ...collectNormalizedCandidates(smsWhCompact.data, 'sms_webhooks'),
+    ...collectNormalizedCandidates(smsWhRef.data, 'sms_webhooks'),
+  ];
+  const memoryCandidates: RtdbSmsCandidate[] = (params.extraSmsCandidates ?? []).map((s) => ({
+    ...extractSmsRecordFields(s.id, s as unknown as Record<string, unknown>),
+    source: 'memory',
+  }));
+
+  const seenIds = new Set<string>();
+  const combined: RtdbSmsCandidate[] = [];
+  for (const item of [...allSmsLogs, ...allSmsWebhooks, ...memoryCandidates]) {
+    if (seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    combined.push(item);
+  }
+
+  const alreadyVerifiedOther = allDeposits.some(
+    ([id, d]) =>
+      id !== params.depositId &&
+      d &&
+      d.status === 'Verified' &&
+      compactTransactionRef(String(d.transactionCode ?? '')) === compactRef
+  );
+  const alreadyMatchedSms = combined.some((s) => s.matched && s.compactRef === compactRef);
+  const alreadyUsedTx =
+    txCodeRes.ok && isTxCodeUsedByOtherOrVerified(txCodeRes.data, params.depositId, allDeposits);
+
+  if (alreadyVerifiedOther || alreadyMatchedSms || alreadyUsedTx) {
+    const dupReason = 'Transaction reference has already been credited.';
+    await rejectDepositAtomicallyInRtdb({
+      depId: params.depositId,
+      compactRef,
+      reason: dupReason,
+      duplicateDetected: true,
+      authOverride: params.firebaseIdToken,
+    });
+    return {
+      matched: false,
+      rejected: true,
+      duplicate: true,
+      depositId: params.depositId,
+      mismatchReason: dupReason,
+    };
+  }
+
+  let firstMismatchReason: string | undefined;
+  for (const s of combined) {
+    if (s.matched) continue;
+    const check = verifyDepositMatch({
+      smsChannel: s.channel,
+      smsRef: s.referenceId,
+      smsAmount: s.amount,
+      deposit: {
+        status: String(dep.status ?? ''),
+        transactionCode: String(dep.transactionCode ?? ''),
+        requestedAmountETB: Number(dep.requestedAmountETB ?? 0),
+        paymentMethod: String(dep.paymentMethod ?? ''),
+      },
+    });
+    if (!check.ok) {
+      if (
+        check.reason === 'amount_mismatch' ||
+        check.reason === 'channel_mismatch' ||
+        check.reason === 'invalid_amount'
+      ) {
+        firstMismatchReason = check.message;
+      }
+      continue;
+    }
+
+    const approval = await approveDepositAtomicallyInRtdb({
+      depId: params.depositId,
+      smsId: s.id,
+      channel: s.channel,
+      referenceId: s.referenceId || normCode,
+      compactRef,
+      allDeposits,
+      allSmsLogs,
+      allSmsWebhooks,
+      authOverride: params.firebaseIdToken,
+    });
+
+    if (approval.approved) {
+      return {
+        matched: true,
+        depositId: params.depositId,
+        creditedUserId: approval.userId,
+        amountETB: approval.amountETB,
+        matchedSms: {
+          id: s.id,
+          channel: s.channel,
+          referenceId: s.referenceId,
+          amount: s.amount,
+          rawText: s.rawText,
+          matched: true,
+          matchedDepositId: params.depositId,
+          receivedAt: s.receivedAtMs,
+        },
+      };
+    }
+  }
+
+  if (firstMismatchReason) {
+    await rejectDepositAtomicallyInRtdb({
+      depId: params.depositId,
+      compactRef,
+      reason: firstMismatchReason,
+      authOverride: params.firebaseIdToken,
+    });
+    return {
+      matched: false,
+      rejected: true,
+      depositId: params.depositId,
+      mismatchReason: firstMismatchReason,
+    };
+  }
+
+  return { matched: false, depositId: params.depositId };
 }
 
 export async function checkTxRefUsedInRtdb(rawCode: string): Promise<boolean> {
@@ -700,21 +1320,245 @@ export async function checkTxRefUsedInRtdb(rawCode: string): Promise<boolean> {
   const norm = String(rawCode ?? '').trim().toUpperCase().replace(/\s+/g, '');
   if (!compact || compact.length < 5 || compact === 'UNREADABLE') return false;
 
-  const [txCompact, txNorm, depositsRes] = await Promise.all([
-    rtdbGetWithEtag<unknown>(`txCodes/${compact}`),
-    norm && norm !== compact ? rtdbGetWithEtag<unknown>(`txCodes/${norm}`) : Promise.resolve(null),
+  const [txCompact, txNorm, depositsRes, smsLogsRes, smsWhRes] = await Promise.all([
+    rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${compact}`),
+    norm && norm !== compact
+      ? rtdbGetWithEtag<Record<string, unknown>>(`txCodes/${norm}`)
+      : Promise.resolve(null),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('smsLogs'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('sms_webhooks'),
   ]);
 
-  if (txCompact.ok && txCompact.data !== null) return true;
-  if (txNorm && txNorm.ok && txNorm.data !== null) return true;
-  if (depositsRes.ok && depositsRes.data) {
-    return Object.values(depositsRes.data).some(
-      (d) =>
+  const allDeposits = depositsRes.ok && depositsRes.data ? Object.entries(depositsRes.data) : [];
+  if (txCompact.ok && isTxCodeUsedByOtherOrVerified(txCompact.data, null, allDeposits)) {
+    return true;
+  }
+  if (txNorm && txNorm.ok && isTxCodeUsedByOtherOrVerified(txNorm.data, null, allDeposits)) {
+    return true;
+  }
+  if (
+    allDeposits.some(
+      ([, d]) =>
         d &&
         compactTransactionRef(String(d.transactionCode ?? '')) === compact &&
         d.status !== 'Rejected'
-    );
+    )
+  ) {
+    return true;
   }
-  return false;
+  const allSms = [
+    ...collectNormalizedCandidates(smsLogsRes.data, 'smsLogs'),
+    ...collectNormalizedCandidates(smsWhRes.data, 'sms_webhooks'),
+  ];
+  return allSms.some((s) => s.matched && s.compactRef === compact);
+}
+
+export async function fetchSystemConfigFromRtdb(): Promise<{
+  stakeTiers?: number[];
+  minDepositETB?: number;
+  maxDepositETB?: number;
+  commissionRate?: number;
+  updatedAtMs?: number;
+} | null> {
+  const rtdbUrl = getResolvedRtdbUrl();
+  if (!rtdbUrl) return null;
+  try {
+    const authParam = getActiveRtdbAuthParam();
+    const authQuery = authParam ? `?auth=${encodeURIComponent(authParam)}` : '';
+    const res = await fetch(`${rtdbUrl}/systemSettings/club.json${authQuery}`);
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') return null;
+
+    const result: {
+      stakeTiers?: number[];
+      minDepositETB?: number;
+      maxDepositETB?: number;
+      commissionRate?: number;
+      updatedAtMs?: number;
+    } = {};
+
+    if (Array.isArray(raw.stakeTiers) || (raw.stakeTiers && typeof raw.stakeTiers === 'object')) {
+      const tiers = Object.values(raw.stakeTiers as Record<string, unknown>)
+        .map(Number)
+        .filter((n) => Number.isFinite(n) && n >= 10);
+      if (tiers.length > 0) {
+        result.stakeTiers = Array.from(new Set(tiers)).sort((a, b) => a - b);
+      }
+    }
+    const minDep = Number(raw.minDepositETB);
+    if (Number.isFinite(minDep) && minDep >= 10) result.minDepositETB = Math.round(minDep);
+    const maxDep = Number(raw.maxDepositETB);
+    if (Number.isFinite(maxDep) && maxDep >= (result.minDepositETB ?? 10)) {
+      result.maxDepositETB = Math.round(maxDep);
+    }
+    const comm = Number(raw.commissionRate);
+    if (Number.isFinite(comm) && comm >= 0 && comm <= 0.3) {
+      result.commissionRate = Math.round(comm * 10000) / 10000;
+    }
+    const updated = Number(raw.updatedAt);
+    if (Number.isFinite(updated) && updated > 0) {
+      result.updatedAtMs = updated;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+interface FirestoreRestValue {
+  integerValue?: string | number;
+  doubleValue?: number;
+  stringValue?: string;
+  timestampValue?: string;
+  arrayValue?: { values?: FirestoreRestValue[] };
+}
+
+function readFirestoreRestNumber(val?: FirestoreRestValue): number | null {
+  if (!val || typeof val !== 'object') return null;
+  if (typeof val.doubleValue === 'number' && Number.isFinite(val.doubleValue)) {
+    return val.doubleValue;
+  }
+  if (val.integerValue !== undefined) {
+    const n = Number(val.integerValue);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+export async function fetchSystemConfigFromFirestore(): Promise<{
+  stakeTiers?: number[];
+  minDepositETB?: number;
+  maxDepositETB?: number;
+  commissionRate?: number;
+  updatedAtMs?: number;
+} | null> {
+  const applet = readAppletConfig();
+  const envProjectId =
+    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) || cleanEnv(process.env.FIREBASE_PROJECT_ID);
+  const projectId =
+    cleanEnv(applet.projectId) || (envProjectId !== 'remixed-project-id' ? envProjectId : '');
+  if (!projectId) return null;
+
+  const rawDbId =
+    cleanEnv(applet.firestoreDatabaseId) || cleanEnv(process.env.VITE_FIREBASE_DATABASE_ID);
+  const dbId =
+    rawDbId && !rawDbId.includes('://') && /^[a-z0-9-]+$/i.test(rawDbId) ? rawDbId : '(default)';
+
+  try {
+    const res = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/systemSettings/club`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (!res.ok) return null;
+    const doc = (await res.json()) as {
+      fields?: Record<string, FirestoreRestValue>;
+      updateTime?: string;
+    } | null;
+    const fields = doc?.fields;
+    if (!fields || typeof fields !== 'object') return null;
+
+    const result: {
+      stakeTiers?: number[];
+      minDepositETB?: number;
+      maxDepositETB?: number;
+      commissionRate?: number;
+      updatedAtMs?: number;
+    } = {};
+
+    const tierValues = fields.stakeTiers?.arrayValue?.values;
+    if (Array.isArray(tierValues)) {
+      const tiers = tierValues
+        .map((v) => readFirestoreRestNumber(v))
+        .filter((n): n is number => n !== null && Number.isFinite(n) && n >= 10);
+      if (tiers.length > 0) {
+        result.stakeTiers = Array.from(new Set(tiers)).sort((a, b) => a - b);
+      }
+    }
+
+    const minDep = readFirestoreRestNumber(fields.minDepositETB);
+    if (minDep !== null && minDep >= 10) result.minDepositETB = Math.round(minDep);
+
+    const maxDep = readFirestoreRestNumber(fields.maxDepositETB);
+    if (maxDep !== null && maxDep >= (result.minDepositETB ?? 10)) {
+      result.maxDepositETB = Math.round(maxDep);
+    }
+
+    const comm = readFirestoreRestNumber(fields.commissionRate);
+    if (comm !== null && Number.isFinite(comm) && comm >= 0 && comm <= 0.3) {
+      result.commissionRate = Math.round(comm * 10000) / 10000;
+    }
+
+    const updatedRaw = fields.updatedAt?.timestampValue || doc?.updateTime;
+    if (typeof updatedRaw === 'string' && updatedRaw.trim()) {
+      const parsedMs = Date.parse(updatedRaw);
+      if (Number.isFinite(parsedMs) && parsedMs > 0) {
+        result.updatedAtMs = parsedMs;
+      }
+    }
+
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSystemConfigFromFirebase(): Promise<{
+  stakeTiers?: number[];
+  minDepositETB?: number;
+  maxDepositETB?: number;
+  commissionRate?: number;
+  updatedAtMs?: number;
+} | null> {
+  const applet = readAppletConfig();
+  const hasProvisionedApplet = Boolean(
+    applet.apiKey &&
+      applet.projectId &&
+      applet.appId &&
+      applet.projectId !== 'remixed-project-id'
+  );
+  const appletRtdbUrl = extractRtdbUrl(applet.databaseURL);
+
+  if (hasProvisionedApplet && !appletRtdbUrl) {
+    return fetchSystemConfigFromFirestore();
+  }
+
+  if (getResolvedRtdbUrl()) {
+    const rtdbCfg = await fetchSystemConfigFromRtdb();
+    if (rtdbCfg) return rtdbCfg;
+  }
+  return fetchSystemConfigFromFirestore();
+}
+
+export async function syncSystemConfigToRtdb(config: {
+  stakeTiers: number[];
+  minDepositETB: number;
+  maxDepositETB: number;
+  commissionRate: number;
+}): Promise<boolean> {
+  if (!isRtdbBridgeReady()) return false;
+  const rtdbUrl = getResolvedRtdbUrl();
+  const authParam = getActiveRtdbAuthParam();
+  if (!rtdbUrl || !authParam) return false;
+
+  try {
+    const res = await fetch(
+      `${rtdbUrl}/systemSettings/club.json?auth=${encodeURIComponent(authParam)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          stakeTiers: config.stakeTiers,
+          minDepositETB: config.minDepositETB,
+          maxDepositETB: config.maxDepositETB,
+          commissionRate: config.commissionRate,
+          updatedAt: { '.sv': 'timestamp' },
+        }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
 }

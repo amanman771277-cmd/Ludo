@@ -33,6 +33,11 @@ import {
   signInWithGoogleRedirect,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
+import {
+  getCommissionPercent,
+  getMatchCommissionPercent,
+  sanitizeCommissionRate,
+} from '../shared/feeCalculator';
 import type {
   AdminDashboardPayload,
   DepositRecord,
@@ -136,7 +141,7 @@ export function AdminView({
   const [newTierInput, setNewTierInput] = useState('2500');
   const [minDepositDraft, setMinDepositDraft] = useState('100');
   const [maxDepositDraft, setMaxDepositDraft] = useState('50000');
-  const [commissionDraft, setCommissionDraft] = useState('10');
+  const [commissionDraft, setCommissionDraft] = useState('5');
 
   const [smsChannel, setSmsChannel] = useState('Telebirr');
   const [smsRefInput, setSmsRefInput] = useState('');
@@ -144,12 +149,18 @@ export function AdminView({
   const [smsRawInput, setSmsRawInput] = useState('');
   const [submittingSms, setSubmittingSms] = useState(false);
 
+  const activeCommissionPct = getCommissionPercent(dashboard?.config?.commissionRate ?? 0.05);
+
   useEffect(() => {
     if (!dashboard) return;
     setMinDepositDraft(String(dashboard.config.minDepositETB));
     setMaxDepositDraft(String(dashboard.config.maxDepositETB));
-    setCommissionDraft(String(Math.round(dashboard.config.commissionRate * 100)));
-  }, [dashboard]);
+    setCommissionDraft(String(getCommissionPercent(dashboard.config.commissionRate)));
+  }, [
+    dashboard?.config?.minDepositETB,
+    dashboard?.config?.maxDepositETB,
+    dashboard?.config?.commissionRate,
+  ]);
 
   useEffect(() => {
     if ((!adminToken && !isFirebaseAdmin) || !dashboard) {
@@ -388,15 +399,40 @@ export function AdminView({
     ).sort((a, b) => a - b);
     const minDep = Math.max(10, Math.round(Number(minDepositDraft) || 100));
     const maxDep = Math.max(minDep, Math.round(Number(maxDepositDraft) || 50000));
-    const comm = Math.min(0.3, Math.max(0, (Number(commissionDraft) || 10) / 100));
+    const parsedComm = Number(commissionDraft);
+    const comm =
+      commissionDraft.trim() === '' || !Number.isFinite(parsedComm)
+        ? dashboard.config.commissionRate
+        : sanitizeCommissionRate(parsedComm / 100);
+    const finalTiers = cleanedTiers.length > 0 ? cleanedTiers : safeStakeTiers;
 
     if (isFirebaseAdmin) {
       await adminUpdateSystemConfigInFirestore({
-        stakeTiers: cleanedTiers.length > 0 ? cleanedTiers : safeStakeTiers,
+        stakeTiers: finalTiers,
         minDepositETB: minDep,
         maxDepositETB: maxDep,
         commissionRate: comm,
       });
+      if (adminToken) {
+        void fetch('/api/admin/config', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            stakeTiers: finalTiers,
+            minDepositETB: minDep,
+            maxDepositETB: maxDep,
+            commissionRate: comm,
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { dashboard?: AdminDashboardPayload } | null) => {
+            if (d?.dashboard) onAdminDashboardUpdate(d.dashboard);
+          })
+          .catch(() => {});
+      }
       setActionMessage(copy.admin.configSavedMsg);
       return;
     }
@@ -408,10 +444,10 @@ export function AdminView({
         Authorization: `Bearer ${adminToken}`,
       },
       body: JSON.stringify({
-        stakeTiers: nextTiers ?? safeStakeTiers,
-        minDepositETB: Number(minDepositDraft),
-        maxDepositETB: Number(maxDepositDraft),
-        commissionRate: Number(commissionDraft) / 100,
+        stakeTiers: finalTiers,
+        minDepositETB: minDep,
+        maxDepositETB: maxDep,
+        commissionRate: comm,
       }),
     });
     const data = (await res.json()) as { dashboard?: AdminDashboardPayload; error?: string };
@@ -767,7 +803,9 @@ export function AdminView({
 
             <div className="rounded-xl border border-[#D4AF37]/30 bg-[#182922] p-5">
               <div className="flex items-center justify-between text-xs text-[#D4AF37]">
-                <span>{copy.admin.commissionEarned}</span>
+                <span>
+                  {activeCommissionPct}% {copy.admin.commissionEarned}
+                </span>
                 <TrendingUp className="h-4 w-4 text-[#D4AF37]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#D4AF37] tabular-nums">
@@ -815,10 +853,10 @@ export function AdminView({
                     <td className="px-5 py-3 text-right text-[#CBD5CF] whitespace-nowrap">{m.stakeETB} ETB</td>
                     <td className="px-5 py-3 text-right text-[#CBD5CF] whitespace-nowrap">{m.poolETB} ETB</td>
                     <td className="px-5 py-3 text-right text-[#D4AF37] whitespace-nowrap">
-                      +{m.commissionETB} ETB
+                      +{m.commissionETB} ETB ({getMatchCommissionPercent(m, dashboard.config.commissionRate)}%)
                     </td>
                     <td className="px-5 py-3 text-right text-[#4ADE80] whitespace-nowrap">
-                      {m.poolETB - m.commissionETB} ETB
+                      {Math.round((m.poolETB - m.commissionETB) * 100) / 100} ETB
                     </td>
                   </tr>
                 ))}

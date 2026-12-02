@@ -7,10 +7,12 @@ import { LudoBoard } from './LudoBoard';
 import { VictoryConfetti } from './VictoryConfetti';
 import { soundFX } from '../utils/sound';
 import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
+import { getMatchCommissionPercent } from '../shared/feeCalculator';
 
 interface MatchArenaProps {
   match: MatchState | null;
   currentUserId: string;
+  commissionRate?: number;
   isRtdbMatch?: boolean;
   onRoll: (matchId: string) => void;
   onMoveToken: (matchId: string, tokenIndex: number) => void;
@@ -52,6 +54,7 @@ function DieFace({ value, rolling }: { value: number | null; rolling: boolean })
 export function MatchArena({
   match: propMatch,
   currentUserId,
+  commissionRate = 0.05,
   isRtdbMatch = false,
   onRoll,
   onMoveToken,
@@ -303,6 +306,8 @@ export function MatchArena({
           ? copy.arena.wonByHome
           : null;
 
+  const matchFeePct = getMatchCommissionPercent(match, commissionRate);
+
   return (
     <section className="mx-auto max-w-[1380px] px-3 py-3 sm:px-6 sm:py-6">
       <VictoryConfetti triggerKey={celebrationKey} winnerColor={match.winner} />
@@ -320,11 +325,9 @@ export function MatchArena({
             <span>
               {copy.arena.poolWord} {match.poolETB} ETB
             </span>
-            <span aria-hidden="true" className="hidden sm:inline">
-              ·
-            </span>
-            <span className="hidden sm:inline">
-              {copy.arena.feeLabel} {match.commissionETB} ETB
+            <span aria-hidden="true">·</span>
+            <span>
+              {matchFeePct}% {copy.arena.feeWord} {match.commissionETB} ETB
             </span>
             <span aria-hidden="true">·</span>
             <span className="text-[#D4AF37]">
@@ -483,7 +486,7 @@ export function MatchArena({
                         )}
                         <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
                           {copy.arena.creditedPrefix}
-                          {match.winnerPayoutETB} ETB (10% {copy.arena.feeWord}: {match.commissionETB}{' '}
+                          {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}: {match.commissionETB}{' '}
                           ETB)
                         </p>
                       </div>

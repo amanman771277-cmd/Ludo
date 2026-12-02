@@ -72,6 +72,10 @@ import {
 } from './dbMappers';
 import * as rtdbService from './rtdbService';
 import {
+  getMatchCommissionPercent,
+  sanitizeCommissionRate,
+} from '../shared/feeCalculator';
+import {
   compactTransactionRef,
   parseBankSmsPayload,
   verifyDepositMatch,
@@ -383,7 +387,10 @@ export function subscribeSystemSettings(
           stakeTiers: parsedTiers.length > 0 ? parsedTiers : DEFAULT_SYSTEM_CONFIG.stakeTiers,
           minDepositETB: Number(d.minDepositETB ?? DEFAULT_SYSTEM_CONFIG.minDepositETB),
           maxDepositETB: Number(d.maxDepositETB ?? DEFAULT_SYSTEM_CONFIG.maxDepositETB),
-          commissionRate: Number(d.commissionRate ?? DEFAULT_SYSTEM_CONFIG.commissionRate),
+          commissionRate: sanitizeCommissionRate(
+            d.commissionRate,
+            DEFAULT_SYSTEM_CONFIG.commissionRate
+          ),
           withdrawalCooldownMs: Number(
             d.withdrawalCooldownMs ?? DEFAULT_SYSTEM_CONFIG.withdrawalCooldownMs
           ),
@@ -1119,6 +1126,7 @@ export async function syncMatchSettlementInFirestore(input: {
   won: boolean;
   payoutETB: number;
   commissionETB: number;
+  commissionRate?: number;
   opponentName: string;
   winnerName: string;
   winnerColor: PlayerSeatColor;
@@ -1128,6 +1136,11 @@ export async function syncMatchSettlementInFirestore(input: {
   const nowMs = Date.now();
   const ledId = makeDocId('led');
   const rmId = makeDocId('rm');
+  const feePct = getMatchCommissionPercent({
+    poolETB: input.stakeETB * 2,
+    commissionETB: input.commissionETB,
+    commissionRate: input.commissionRate,
+  });
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1194,7 +1207,7 @@ export async function syncMatchSettlementInFirestore(input: {
           userId: input.uid,
           type: 'match_win',
           amountETB: input.payoutETB,
-          description: `Won ${input.stakeETB} ETB match vs ${input.opponentName} (10% fee: ${input.commissionETB} ETB)`.slice(
+          description: `Won ${input.stakeETB} ETB match vs ${input.opponentName} (${feePct}% fee: ${input.commissionETB} ETB)`.slice(
             0,
             240
           ),
@@ -1775,7 +1788,8 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
           updatedAt: serverTimestamp(),
         });
       } else {
-        mismatchReason = check.message;
+        mismatchReason = check.message ?? 'SMS mismatch';
+        await adminReviewDepositInFirestore(pendingDoc.id, 'reject', mismatchReason);
       }
     }
 
@@ -1840,6 +1854,18 @@ export async function reconcilePendingDepositWithSmsInFirestore(
   }
 
   return { matched: false, mismatchReason: firstMismatchReason };
+}
+
+export async function reconcilePendingDepositInBackend(deposit: DepositRecord): Promise<{
+  matched: boolean;
+  rejected?: boolean;
+  duplicate?: boolean;
+  mismatchReason?: string;
+}> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.reconcilePendingDepositRtdb(deposit);
+  }
+  return { matched: false };
 }
 
 // --- Serverless Realtime Match & Challenge Fallback Helpers (for RTDB deployments without WS server) ---

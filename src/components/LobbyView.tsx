@@ -15,6 +15,7 @@ import { useI18n } from '../i18n/LanguageContext';
 import type { ChallengeInvite, SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
 import { toSafeArray } from '../services/dbMappers';
+import { calculateMatchEconomics, getCommissionPercent } from '../shared/feeCalculator';
 
 interface LobbyViewProps {
   user: UserProfile | null;
@@ -56,9 +57,8 @@ export function LobbyView({
     sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
 
   const activeTier = user ? user.currentTier : publicTier;
-  const poolETB = activeTier * 2;
-  const commissionETB = Math.round(poolETB * (config?.commissionRate ?? 0.1) * 100) / 100;
-  const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
+  const activeEconomics = calculateMatchEconomics(activeTier, config?.commissionRate);
+  const { poolETB, commissionETB, winnerPayoutETB, commissionPercent } = activeEconomics;
   const canAffordTier = user ? user.balanceETB >= activeTier : true;
   const insufficientBalance = Boolean(user && !canAffordTier);
   const balanceShortfallETB = user
@@ -67,7 +67,9 @@ export function LobbyView({
 
   return (
     <section className="mx-auto max-w-[1380px] space-y-6 sm:space-y-8 px-4 sm:px-6 py-6 sm:py-8">
-      {safeIncomingChallenges.map((chg) => (
+      {safeIncomingChallenges.map((chg) => {
+        const chgEconomics = calculateMatchEconomics(chg.stakeETB, config?.commissionRate);
+        return (
         <div
           key={chg.id}
           className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D4AF37] bg-[#182922] p-5"
@@ -77,9 +79,9 @@ export function LobbyView({
               {copy.lobby.incomingTitle}: {chg.fromUserName}
             </p>
             <p className="mt-1 font-mono text-xs text-[#D4AF37] tabular-nums">
-              {copy.lobby.stakeWord} {chg.stakeETB} ETB · {copy.lobby.poolWord}{' '}
-              {chg.stakeETB * 2} ETB · {copy.lobby.payoutLabel}{' '}
-              {Math.round(chg.stakeETB * 2 * (1 - config.commissionRate))} ETB
+              {copy.lobby.stakeWord} {chgEconomics.stakeETB} ETB · {copy.lobby.poolWord}{' '}
+              {chgEconomics.poolETB} ETB · {copy.lobby.payoutLabel}{' '}
+              {chgEconomics.winnerPayoutETB} ETB
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -101,7 +103,8 @@ export function LobbyView({
             </button>
           </div>
         </div>
-      ))}
+        );
+      })}
 
       <div className="relative overflow-hidden rounded-2xl border border-[#D4AF37]/25 bg-[#111D17]">
         <img
@@ -129,7 +132,7 @@ export function LobbyView({
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {copy.lobby.platformCommission} {Math.round(config.commissionRate * 100)}%
+                  {copy.lobby.platformCommission} {getCommissionPercent(config?.commissionRate)}%
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{copy.lobby.cooldownBadge}</span>
@@ -179,7 +182,7 @@ export function LobbyView({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              {copy.lobby.commissionLabel} ({Math.round(config.commissionRate * 100)}%):{' '}
+              {copy.lobby.commissionLabel} ({commissionPercent}%):{' '}
               <strong className="text-[#F3F6F4]">{commissionETB} ETB</strong>
             </span>
             <span aria-hidden="true">·</span>
@@ -193,8 +196,7 @@ export function LobbyView({
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
           {safeStakeTiers.map((tier) => {
             const isSelected = activeTier === tier;
-            const tierPool = tier * 2;
-            const tierWin = Math.round(tierPool * (1 - (config?.commissionRate ?? 0.1)));
+            const tierWin = calculateMatchEconomics(tier, config?.commissionRate).winnerPayoutETB;
             const onlineCount = safeTierCounts[tier] ?? 0;
             const tierAffordable = !user || user.balanceETB >= tier;
 

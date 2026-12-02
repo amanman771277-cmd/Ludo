@@ -73,7 +73,7 @@ export interface SystemConfig {
   stakeTiers: number[];
   minDepositETB: number;
   maxDepositETB: number;
-  commissionRate: number; // e.g., 0.10 = 10%
+  commissionRate: number; // e.g., 0.05 = 5%
   withdrawalCooldownMs: number; // 2 * 60 * 60 * 1000 = 7,200,000 ms
   withdrawalRefundWindowMs: number; // 24 * 60 * 60 * 1000 = 86,400,000 ms
 }
@@ -185,6 +185,7 @@ export interface MatchState {
   id: string;
   stakeETB: number;
   poolETB: number;
+  commissionRate?: number;
   commissionETB: number;
   winnerPayoutETB: number;
   players: Record<PlayerSeatColor, MatchPlayerSeat>;

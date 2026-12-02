@@ -9,10 +9,13 @@ import { analyzePaymentScreenshot } from './server/geminiOcr.ts';
 import { isSafeReceiptReference, uploadReceiptToCloudinary } from './server/cloudinary.ts';
 import {
   checkTxRefUsedInRtdb,
+  fetchSystemConfigFromFirebase,
   ingestAndMatchSmsInRtdb,
   isRtdbBridgeReady,
   reconcileDepositWithUnmatchedSmsInRtdb,
+  reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
+  syncSystemConfigToRtdb,
 } from './server/rtdbBridge.ts';
 import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './server/store.ts';
 import {
@@ -20,6 +23,10 @@ import {
   chooseBotToken,
   getLegalTokenIndices,
 } from './src/shared/ludoEngine.ts';
+import {
+  calculateMatchEconomics,
+  sanitizeCommissionRate,
+} from './src/shared/feeCalculator.ts';
 import { compactTransactionRef } from './src/shared/smsParser.ts';
 import type {
   ChallengeInvite,
@@ -223,14 +230,14 @@ function createAndStartMatch(
     });
   }
 
-  const poolETB = stakeETB * 2;
-  const commissionETB = Math.round(poolETB * store.config.commissionRate * 100) / 100;
-  const winnerPayoutETB = Math.round((poolETB - commissionETB) * 100) / 100;
+  const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
+  const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
 
   const match: MatchState = {
     id: `match_${crypto.randomBytes(5).toString('hex')}`,
-    stakeETB,
+    stakeETB: economics.stakeETB,
     poolETB,
+    commissionRate,
     commissionETB,
     winnerPayoutETB,
     players: {
@@ -555,7 +562,75 @@ async function startServer() {
   app.use(express.text({ type: ['text/plain', 'text/*'], limit: '2mb' }));
 
   // --- Auth & Bootstrap REST Routes ---
-  app.get('/api/bootstrap', (req, res) => {
+  let lastFirebaseConfigSyncAt = 0;
+  let lastLocalAdminConfigAt = 0;
+  let activeConfigSyncPromise: Promise<boolean> | null = null;
+
+  const syncServerConfigFromFirebase = async (force = false): Promise<boolean> => {
+    const now = Date.now();
+    if (!force && now - lastFirebaseConfigSyncAt < 3000) return false;
+    if (activeConfigSyncPromise && !force) {
+      return activeConfigSyncPromise;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      lastFirebaseConfigSyncAt = Date.now();
+      const remote = await fetchSystemConfigFromFirebase().catch(() => null);
+      if (!remote) return false;
+      if (
+        lastLocalAdminConfigAt > 0 &&
+        (!remote.updatedAtMs || remote.updatedAtMs <= lastLocalAdminConfigAt)
+      ) {
+        return false;
+      }
+
+      let changed = false;
+      if (remote.stakeTiers && remote.stakeTiers.length > 0) {
+        const sameTiers =
+          remote.stakeTiers.length === store.config.stakeTiers.length &&
+          remote.stakeTiers.every((t, idx) => t === store.config.stakeTiers[idx]);
+        if (!sameTiers) {
+          store.config.stakeTiers = remote.stakeTiers;
+          changed = true;
+        }
+      }
+      if (typeof remote.minDepositETB === 'number' && remote.minDepositETB !== store.config.minDepositETB) {
+        store.config.minDepositETB = remote.minDepositETB;
+        changed = true;
+      }
+      if (typeof remote.maxDepositETB === 'number' && remote.maxDepositETB !== store.config.maxDepositETB) {
+        store.config.maxDepositETB = remote.maxDepositETB;
+        changed = true;
+      }
+      if (typeof remote.commissionRate === 'number') {
+        const nextRate = sanitizeCommissionRate(remote.commissionRate, store.config.commissionRate);
+        if (nextRate !== store.config.commissionRate) {
+          store.config.commissionRate = nextRate;
+          changed = true;
+        }
+      }
+      return changed;
+    })();
+
+    activeConfigSyncPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (activeConfigSyncPromise === run) {
+        activeConfigSyncPromise = null;
+      }
+    }
+  };
+
+  void syncServerConfigFromFirebase(true).then((changed) => {
+    if (changed) {
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+    }
+  });
+
+  app.get('/api/bootstrap', async (req, res) => {
+    await syncServerConfigFromFirebase();
     reconcileExpiredWithdrawals();
     const token = extractBearerToken(req);
     const user = store.getUserForSessionToken(token);
@@ -969,6 +1044,7 @@ async function startServer() {
     return store.deposits.some(
       (d) =>
         d.id !== excludeDepositId &&
+        d.status !== 'Rejected' &&
         (normalizeTransactionRef(d.transactionCode) === normalized ||
           compactTransactionRef(d.transactionCode) === compact)
     );
@@ -1130,8 +1206,6 @@ async function startServer() {
       }
     }
 
-    store.usedTransactionCodes.add(normalizedCode);
-
     const mismatchFlag =
       typeof extractedAmountETB === 'number' &&
       extractedAmountETB > 0 &&
@@ -1173,6 +1247,11 @@ async function startServer() {
     });
 
     const reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit);
+    if (deposit.status !== 'Rejected') {
+      store.usedTransactionCodes.add(normalizedCode);
+      store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+    }
+
     if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
       notifyOrQueueWalletUpdate(
         reverseMatch.creditedUser,
@@ -1183,6 +1262,15 @@ async function startServer() {
         }
       );
       broadcastLobbyState();
+    } else if (reverseMatch.rejected) {
+      notifyOrQueueWalletUpdate(
+        user,
+        `Deposit ${deposit.transactionCode} was rejected${reverseMatch.mismatchReason ? `: ${reverseMatch.mismatchReason}` : '.'}`,
+        {
+          deposits: store.getUserDeposits(user.id),
+          ledger: store.getUserLedger(user.id),
+        }
+      );
     }
 
     broadcastAdminDashboard();
@@ -1192,15 +1280,19 @@ async function startServer() {
       deposits: store.getUserDeposits(user.id),
       ledger: store.getUserLedger(user.id),
       autoMatched: Boolean(reverseMatch.matchedSms),
+      rejected: Boolean(reverseMatch.rejected),
+      duplicate: Boolean(reverseMatch.duplicate),
+      mismatchReason: reverseMatch.mismatchReason,
     });
   });
 
   app.post('/api/deposits/firebase-notify', async (req, res) => {
     const user = requireSessionUser(req, res);
     if (!user) return;
-    const { depositId, transactionCode } = (req.body ?? {}) as {
+    const { depositId, transactionCode, firebaseIdToken } = (req.body ?? {}) as {
       depositId?: string;
       transactionCode?: string;
+      firebaseIdToken?: string;
     };
     const cleanDepId = String(depositId ?? '').trim();
     if (!cleanDepId || !/^[a-zA-Z0-9_-]+$/.test(cleanDepId)) {
@@ -1208,32 +1300,74 @@ async function startServer() {
       return;
     }
 
-    let matched = false;
-    let mismatchReason: string | undefined;
-
-    if (isRtdbBridgeReady()) {
-      const outcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId).catch(() => null);
-      if (outcome) {
-        matched = outcome.matched;
-        mismatchReason = outcome.mismatchReason;
-        if (outcome.matched && outcome.creditedUserId) {
-          sendToUser(outcome.creditedUserId, 'wallet:updated', {
-            notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${String(transactionCode ?? '')}).`,
-          });
-        }
+    const depCompact = transactionCode ? compactTransactionRef(transactionCode) : '';
+    const extraSmsCandidates: SmsLogRecord[] = [];
+    const seenCandidateIds = new Set<string>();
+    for (const s of [...pendingFirebaseSmsLogs.values(), ...store.smsLogs]) {
+      if (seenCandidateIds.has(s.id)) continue;
+      if (!depCompact || compactTransactionRef(s.referenceId) === depCompact) {
+        seenCandidateIds.add(s.id);
+        extraSmsCandidates.push(s);
       }
     }
 
-    // If bridge isn't ready yet, nudge any connected Firebase Admin sockets with matching queued SMS
-    if (!matched && transactionCode) {
-      const depCompact = compactTransactionRef(transactionCode);
-      const candidate =
-        Array.from(pendingFirebaseSmsLogs.values()).find(
-          (s) => !s.matched && compactTransactionRef(s.referenceId) === depCompact
-        ) ??
-        store.smsLogs.find(
-          (s) => compactTransactionRef(s.referenceId) === depCompact
-        );
+    let outcome: {
+      matched: boolean;
+      rejected?: boolean;
+      duplicate?: boolean;
+      creditedUserId?: string;
+      amountETB?: number;
+      mismatchReason?: string;
+      matchedSms?: SmsLogRecord;
+    } | null = null;
+
+    if (isRtdbBridgeReady()) {
+      outcome = await reconcileDepositWithUnmatchedSmsInRtdb(
+        cleanDepId,
+        extraSmsCandidates
+      ).catch(() => null);
+    }
+
+    if (!outcome && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+      outcome = await reconcileDepositWithUserTokenInRtdb({
+        depositId: cleanDepId,
+        transactionCode: String(transactionCode ?? ''),
+        firebaseIdToken: firebaseIdToken.trim(),
+        extraSmsCandidates,
+      }).catch(() => null);
+    }
+
+    const matched = Boolean(outcome?.matched);
+    const rejected = Boolean(outcome?.rejected);
+    const duplicate = Boolean(outcome?.duplicate);
+    const mismatchReason = outcome?.mismatchReason;
+
+    if (matched) {
+      if (depCompact) {
+        for (const s of pendingFirebaseSmsLogs.values()) {
+          if (compactTransactionRef(s.referenceId) === depCompact) {
+            pendingFirebaseSmsLogs.delete(s.id);
+          }
+        }
+        for (const s of store.smsLogs) {
+          if (compactTransactionRef(s.referenceId) === depCompact) {
+            s.matched = true;
+            s.matchedDepositId = cleanDepId;
+          }
+        }
+      }
+      if (outcome?.creditedUserId) {
+        sendToUser(outcome.creditedUserId, 'wallet:updated', {
+          notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${String(transactionCode ?? '')}).`,
+        });
+      }
+      broadcastAdminDashboard();
+    } else if (rejected) {
+      broadcastAdminDashboard();
+    } else if (depCompact) {
+      const candidate = extraSmsCandidates.find(
+        (s) => !s.matched && compactTransactionRef(s.referenceId) === depCompact
+      );
       if (candidate) {
         for (const client of clients) {
           if (client.isAdmin) {
@@ -1243,7 +1377,13 @@ async function startServer() {
       }
     }
 
-    res.json({ ok: true, matched, mismatchReason });
+    res.json({
+      ok: true,
+      matched,
+      rejected,
+      duplicate,
+      mismatchReason,
+    });
   });
 
   // --- Withdrawal Request with Server-Enforced 2-Hour Cooldown & Immediate Escrow Hold ---
@@ -1368,7 +1508,8 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/dashboard', requireAdminAuth, (_req, res) => {
+  app.get('/api/admin/dashboard', requireAdminAuth, async (_req, res) => {
+    await syncServerConfigFromFirebase();
     reconcileExpiredWithdrawals();
     res.json(store.getAdminDashboard());
   });
@@ -1538,7 +1679,7 @@ async function startServer() {
     res.json({ withdrawal: wd, dashboard: store.getAdminDashboard() });
   });
 
-  app.post('/api/admin/config', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/config', requireAdminAuth, async (req, res) => {
     const { stakeTiers, minDepositETB, maxDepositETB, commissionRate } = req.body as {
       stakeTiers?: number[];
       minDepositETB?: number;
@@ -1567,8 +1708,13 @@ async function startServer() {
     ) {
       store.config.maxDepositETB = Math.round(maxDepositETB);
     }
-    if (typeof commissionRate === 'number' && commissionRate >= 0 && commissionRate <= 0.3) {
-      store.config.commissionRate = commissionRate;
+    if (typeof commissionRate === 'number' && Number.isFinite(commissionRate) && commissionRate >= 0 && commissionRate <= 0.3) {
+      store.config.commissionRate = sanitizeCommissionRate(commissionRate, store.config.commissionRate);
+    }
+
+    const syncedToRtdb = await syncSystemConfigToRtdb(store.config).catch(() => false);
+    if (!syncedToRtdb) {
+      lastLocalAdminConfigAt = Date.now();
     }
 
     broadcastLobbyState();
@@ -1806,8 +1952,8 @@ async function startServer() {
         referenceId: referenceId || undefined,
         amount: numericAmount,
         rawText: combinedRawText,
+        receivedAt: receivedAtMs,
       });
-      result.smsLog.receivedAt = receivedAtMs;
 
       if (result.creditedUser && result.matchedDeposit) {
         notifyOrQueueWalletUpdate(
@@ -1816,6 +1962,15 @@ async function startServer() {
           {
             deposits: store.getUserDeposits(result.creditedUser.id),
             ledger: store.getUserLedger(result.creditedUser.id),
+          }
+        );
+      } else if (result.rejectedUser && result.rejectedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.rejectedUser,
+          `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+          {
+            deposits: store.getUserDeposits(result.rejectedUser.id),
+            ledger: store.getUserLedger(result.rejectedUser.id),
           }
         );
       }
@@ -1836,9 +1991,19 @@ async function startServer() {
           sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
             notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
           });
+        } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+          sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+            notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+          });
         }
       } else {
         enqueuePendingFirebaseSms(result.smsLog);
+        // Zero-data trigger so connected players with a pending deposit immediately self-reconcile
+        for (const client of clients) {
+          if (client.userId && !client.isAdmin) {
+            sendWs(client.ws, 'sms:check_pending', { receivedAt: receivedAtMs });
+          }
+        }
       }
 
       // Also notify any live connected Admin WebSocket clients (for Firestore / fallback sync)
@@ -1853,12 +2018,15 @@ async function startServer() {
       const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
       const finalMatchedDepositId =
         rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
+      const finalRejectedDepositId =
+        rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null;
       const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
 
       res.status(200).json({
         ok: true,
         smsLog: finalSmsLog,
         matchedDepositId: finalMatchedDepositId,
+        rejectedDepositId: finalRejectedDepositId,
         duplicate: isDuplicate,
         mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
         rtdbSynced: Boolean(rtdbOutcome?.synced),
@@ -1944,6 +2112,15 @@ async function startServer() {
           ledger: store.getUserLedger(result.creditedUser.id),
         }
       );
+    } else if (result.rejectedUser && result.rejectedDeposit) {
+      notifyOrQueueWalletUpdate(
+        result.rejectedUser,
+        `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+        {
+          deposits: store.getUserDeposits(result.rejectedUser.id),
+          ledger: store.getUserLedger(result.rejectedUser.id),
+        }
+      );
     }
 
     const rtdbOutcome = await ingestAndMatchSmsInRtdb({
@@ -1955,10 +2132,24 @@ async function startServer() {
       receivedAt: result.smsLog.receivedAt,
     }).catch(() => null);
 
-    if (rtdbOutcome?.synced && rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
-      sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
-        notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
-      });
+    if (rtdbOutcome?.synced) {
+      pendingFirebaseSmsLogs.delete(result.smsLog.id);
+      if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+        sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+          notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+        });
+      } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+        sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+          notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+        });
+      }
+    } else {
+      enqueuePendingFirebaseSms(result.smsLog);
+      for (const client of clients) {
+        if (client.userId && !client.isAdmin) {
+          sendWs(client.ws, 'sms:check_pending', { receivedAt: result.smsLog.receivedAt });
+        }
+      }
     }
 
     broadcastLobbyState();
@@ -1967,6 +2158,7 @@ async function startServer() {
     res.status(201).json({
       smsLog: rtdbOutcome?.smsLog ?? result.smsLog,
       matchedDepositId: rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null,
+      rejectedDepositId: rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null,
       duplicate: Boolean(rtdbOutcome?.duplicate || result.duplicate),
       mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
       dashboard: store.getAdminDashboard(),
@@ -1993,6 +2185,11 @@ async function startServer() {
 
         if (msg.type === 'session:hello') {
           reconcileExpiredWithdrawals();
+          void syncServerConfigFromFirebase().then((changed) => {
+            if (changed) {
+              broadcastLobbyState();
+            }
+          });
           const token = typeof payload.token === 'string' ? payload.token : undefined;
           const user = store.getUserForSessionToken(token);
           if (!user) {
@@ -2112,82 +2309,90 @@ async function startServer() {
 
         if (msg.type === 'match:start_bot') {
           const stakeETB = Number(payload.stakeETB);
-          if (!store.config.stakeTiers.includes(stakeETB)) {
-            sendWs(ws, 'toast:error', { message: 'Invalid stake tier selected.' });
-            return;
-          }
-          if (sender.balanceETB < stakeETB) {
-            sendWs(ws, 'toast:error', {
-              message: `Insufficient balance for ${stakeETB} ETB stake.`,
-            });
-            return;
-          }
-          if (store.getActiveMatchForUser(sender.id)) {
-            sendWs(ws, 'toast:error', { message: 'Finish or forfeit your current match first.' });
-            return;
-          }
-          const bot = store.users.get('bot_club')!;
-          createAndStartMatch(sender, bot, stakeETB);
+          void (async () => {
+            await syncServerConfigFromFirebase(true);
+            if (!meta.userId || meta.userId !== sender.id) return;
+            if (!store.config.stakeTiers.includes(stakeETB)) {
+              sendWs(ws, 'toast:error', { message: 'Invalid stake tier selected.' });
+              return;
+            }
+            if (sender.balanceETB < stakeETB) {
+              sendWs(ws, 'toast:error', {
+                message: `Insufficient balance for ${stakeETB} ETB stake.`,
+              });
+              return;
+            }
+            if (store.getActiveMatchForUser(sender.id)) {
+              sendWs(ws, 'toast:error', { message: 'Finish or forfeit your current match first.' });
+              return;
+            }
+            const bot = store.users.get('bot_club')!;
+            createAndStartMatch(sender, bot, stakeETB);
+          })();
           return;
         }
 
         if (msg.type === 'challenge:send') {
           const toUserId = typeof payload.toUserId === 'string' ? payload.toUserId : '';
           const stakeETB = Number(payload.stakeETB);
-          const target = store.users.get(toUserId);
+          void (async () => {
+            await syncServerConfigFromFirebase(true);
+            if (!meta.userId || meta.userId !== sender.id) return;
+            const target = store.users.get(toUserId);
 
-          if (!target || !target.online || target.status !== 'active') {
-            sendWs(ws, 'toast:error', { message: 'Selected player is no longer online.' });
-            return;
-          }
-          if (!store.config.stakeTiers.includes(stakeETB)) {
-            sendWs(ws, 'toast:error', { message: 'Invalid stake tier.' });
-            return;
-          }
-          if (sender.balanceETB < stakeETB) {
-            sendWs(ws, 'toast:error', {
-              message: `You need at least ${stakeETB} ETB to send this challenge.`,
-            });
-            return;
-          }
-          if (!target.isBot && target.balanceETB < stakeETB) {
-            sendWs(ws, 'toast:error', {
-              message: `${target.displayName} does not have sufficient balance for ${stakeETB} ETB.`,
-            });
-            return;
-          }
-          if (store.getActiveMatchForUser(sender.id)) {
-            sendWs(ws, 'toast:error', { message: 'You are already in an active match.' });
-            return;
-          }
+            if (!target || !target.online || target.status !== 'active') {
+              sendWs(ws, 'toast:error', { message: 'Selected player is no longer online.' });
+              return;
+            }
+            if (!store.config.stakeTiers.includes(stakeETB)) {
+              sendWs(ws, 'toast:error', { message: 'Invalid stake tier.' });
+              return;
+            }
+            if (sender.balanceETB < stakeETB) {
+              sendWs(ws, 'toast:error', {
+                message: `You need at least ${stakeETB} ETB to send this challenge.`,
+              });
+              return;
+            }
+            if (!target.isBot && target.balanceETB < stakeETB) {
+              sendWs(ws, 'toast:error', {
+                message: `${target.displayName} does not have sufficient balance for ${stakeETB} ETB.`,
+              });
+              return;
+            }
+            if (store.getActiveMatchForUser(sender.id)) {
+              sendWs(ws, 'toast:error', { message: 'You are already in an active match.' });
+              return;
+            }
 
-          // If target is the Club Bot, start directly
-          if (target.isBot) {
-            createAndStartMatch(sender, target, stakeETB);
-            return;
-          }
+            // If target is the Club Bot, start directly
+            if (target.isBot) {
+              createAndStartMatch(sender, target, stakeETB);
+              return;
+            }
 
-          if (!hasActiveUserSocket(target.id)) {
-            sendWs(ws, 'toast:error', {
-              message: `${target.displayName} is not currently connected to the match table.`,
-            });
-            return;
-          }
+            if (!hasActiveUserSocket(target.id)) {
+              sendWs(ws, 'toast:error', {
+                message: `${target.displayName} is not currently connected to the match table.`,
+              });
+              return;
+            }
 
-          const invite: ChallengeInvite = {
-            id: `chg_${crypto.randomBytes(4).toString('hex')}`,
-            fromUserId: sender.id,
-            fromUserName: sender.displayName,
-            toUserId: target.id,
-            toUserName: target.displayName,
-            stakeETB,
-            status: 'pending',
-            createdAt: Date.now(),
-          };
-          store.challenges.set(invite.id, invite);
+            const invite: ChallengeInvite = {
+              id: `chg_${crypto.randomBytes(4).toString('hex')}`,
+              fromUserId: sender.id,
+              fromUserName: sender.displayName,
+              toUserId: target.id,
+              toUserName: target.displayName,
+              stakeETB,
+              status: 'pending',
+              createdAt: Date.now(),
+            };
+            store.challenges.set(invite.id, invite);
 
-          sendWs(ws, 'challenge:sent', invite);
-          sendToUser(target.id, 'challenge:incoming', invite);
+            sendWs(ws, 'challenge:sent', invite);
+            sendToUser(target.id, 'challenge:incoming', invite);
+          })();
           return;
         }
 
@@ -2200,24 +2405,30 @@ async function startServer() {
             return;
           }
 
-          const challenger = store.users.get(invite.fromUserId);
           if (!accept) {
             invite.status = 'declined';
             sendToUser(invite.fromUserId, 'challenge:declined', invite);
             return;
           }
 
-          if (!challenger || challenger.balanceETB < invite.stakeETB || sender.balanceETB < invite.stakeETB) {
-            invite.status = 'expired';
-            sendWs(ws, 'toast:error', {
-              message: 'Insufficient balance from one of the players to lock stakes.',
-            });
-            return;
-          }
+          void (async () => {
+            await syncServerConfigFromFirebase(true);
+            if (!meta.userId || meta.userId !== sender.id || invite.status !== 'pending') {
+              return;
+            }
+            const challenger = store.users.get(invite.fromUserId);
+            if (!challenger || challenger.balanceETB < invite.stakeETB || sender.balanceETB < invite.stakeETB) {
+              invite.status = 'expired';
+              sendWs(ws, 'toast:error', {
+                message: 'Insufficient balance from one of the players to lock stakes.',
+              });
+              return;
+            }
 
-          invite.status = 'accepted';
-          sendToUser(invite.fromUserId, 'challenge:accepted', invite);
-          createAndStartMatch(challenger, sender, invite.stakeETB);
+            invite.status = 'accepted';
+            sendToUser(invite.fromUserId, 'challenge:accepted', invite);
+            createAndStartMatch(challenger, sender, invite.stakeETB);
+          })();
           return;
         }
 

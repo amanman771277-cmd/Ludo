@@ -31,15 +31,15 @@
     "txCodes": {
       "$code": {
         ".read": "auth != null && (!data.exists() || data.child('userId').val() == auth.uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))",
-        ".write": "auth != null && (!data.exists() && newData.child('userId').val() == auth.uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
+        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid) || (data.exists() && data.child('userId').val() == auth.uid && data.child('status').val() != 'Verified' && ((!newData.exists() && root.child('deposits').child(data.child('depositId').val()).child('status').val() == 'Rejected') || (newData.exists() && newData.child('userId').val() == auth.uid && newData.child('depositId').val() == data.child('depositId').val()))) || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
       }
     },
     "deposits": {
       ".indexOn": ["userId", "transactionCode", "compactCode"],
-      ".read": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (query.orderByChild == 'userId' && query.equalTo == auth.uid) || (query.orderByChild == 'transactionCode'))",
+      ".read": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (query.orderByChild == 'userId' && query.equalTo == auth.uid) || (query.orderByChild == 'transactionCode' && query.equalTo != null) || (query.orderByChild == 'compactCode' && query.equalTo != null))",
       "$depId": {
         ".read": "auth != null && (data.child('userId').val() == auth.uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))",
-        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'Pending Review') || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
+        ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && (newData.child('status').val() == 'Pending Review' || newData.child('status').val() == 'Verified' || newData.child('status').val() == 'Rejected')) || (data.exists() && data.child('userId').val() == auth.uid && data.child('status').val() == 'Pending Review' && (newData.child('status').val() == 'Verified' || newData.child('status').val() == 'Rejected') && newData.child('userId').val() == data.child('userId').val() && newData.child('requestedAmountETB').val() == data.child('requestedAmountETB').val() && newData.child('transactionCode').val() == data.child('transactionCode').val()) || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
       }
     },
     "withdrawals": {
@@ -59,9 +59,18 @@
       }
     },
     "smsLogs": {
-      ".indexOn": ["receivedAtMs", "referenceId", "compactRef"],
-      ".read": "auth != null && ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799')",
-      ".write": "auth != null && ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799')"
+      ".indexOn": ["receivedAtMs", "referenceId", "compactRef", "matched"],
+      ".read": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (query.orderByChild == 'compactRef' && query.equalTo != null) || (query.orderByChild == 'referenceId' && query.equalTo != null))",
+      "$smsId": {
+        ".write": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (data.exists() && data.child('matched').val() != true && newData.child('matched').val() == true && newData.child('matchedDepositId').isString() && (!data.child('referenceId').exists() || newData.child('referenceId').val() == data.child('referenceId').val()) && (!data.child('amount').exists() || newData.child('amount').val() == data.child('amount').val())))"
+      }
+    },
+    "sms_webhooks": {
+      ".indexOn": ["compactRef", "referenceId", "receivedAtMs", "matched"],
+      ".read": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (query.orderByChild == 'compactRef' && query.equalTo != null) || (query.orderByChild == 'referenceId' && query.equalTo != null))",
+      "$smsId": {
+        ".write": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (data.exists() && data.child('matched').val() != true && newData.child('matched').val() == true && newData.child('matchedDepositId').isString() && (!data.child('referenceId').exists() || newData.child('referenceId').val() == data.child('referenceId').val()) && (!data.child('amount').exists() || newData.child('amount').val() == data.child('amount').val()) && (!data.child('text').exists() || newData.child('text').val() == data.child('text').val())))"
+      }
     },
     "recentMatches": {
       ".indexOn": ["endedAtMs"],

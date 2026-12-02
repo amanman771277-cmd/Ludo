@@ -128,8 +128,8 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
   m = trimmed.match(/^Escrowed stake for ([\d,.]+) ETB match vs (.+)$/);
   if (m) return `ከ${m[2]} ጋር ለ${m[1]} ETB ጨዋታ የተያዘ መደብ`;
 
-  m = trimmed.match(/^Won ([\d,.]+) ETB match vs (.+) \(10% fee: ([\d,.]+) ETB\)$/);
-  if (m) return `ከ${m[2]} ጋር የ${m[1]} ETB ጨዋታ ድል (10% ክፍያ፡ ${m[3]} ETB)`;
+  m = trimmed.match(/^Won ([\d,.]+) ETB match vs (.+) \((\d+(?:\.\d+)?)% fee: ([\d,.]+) ETB\)$/);
+  if (m) return `ከ${m[2]} ጋር የ${m[1]} ETB ጨዋታ ድል (${m[3]}% ክፍያ፡ ${m[4]} ETB)`;
 
   m = trimmed.match(/^Deposit queued for review \((.+)\)$/);
   if (m) return `ማስገቢያ ለማረጋገጫ ተልኳል (${m[1]})`;
@@ -176,8 +176,24 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
   m = trimmed.match(/^Minimum withdrawal is (\d+) ETB\.$/);
   if (m) return `ዝቅተኛ ማውጫ መጠን ${m[1]} ETB ነው።`;
 
+  m = trimmed.match(/^Auto-verified deposit via (.+) SMS \((.+)\) · 2h cooldown started$/);
+  if (m) return `ማስገቢያው በ${m[1]} SMS (${m[2]}) በራስ-ሰር ጸድቋል · የ2 ሰዓት ገደብ ተጀምሯል`;
+
+  m = trimmed.match(/^Auto-approved via (.+) SMS \((.+)\)$/);
+  if (m) return `በ${m[1]} SMS (${m[2]}) በራስ-ሰር ጸድቋል`;
+
+  m = trimmed.match(/^SMS reports ([\d,.]+) ETB, but deposit requested ([\d,.]+) ETB\.$/);
+  if (m) return `SMS የ${m[1]} ETB ያሳያል፤ ነገር ግን የተጠየቀው ${m[2]} ETB ነው።`;
+
+  m = trimmed.match(/^SMS channel \((.+)\) does not match selected method \((.+)\)\.$/);
+  if (m) return `የSMS መንገድ (${m[1]}) ከተመረጠው (${m[2]}) ጋር አይመሳሰልም።`;
+
   m = trimmed.match(/^Your ([\d,]+) ETB withdrawal request expired after 24 hours without processing and was automatically returned to your Available Balance\.$/);
   if (m) return `የ${m[1]} ETB የማውጣት ጥያቄዎ 24 ሰዓት ስላለፈው በራስ-ሰር ወደ ቀሪ ሂሳብዎ ተመልሷል።`;
+
+  if (trimmed === 'Transaction reference has already been credited.') {
+    return 'ይህ የትራንዛክሽን መለያ ቁጥር ቀደም ብሎ ተረጋግጦ ገብቷል።';
+  }
 
   return text;
 }
