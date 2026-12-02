@@ -195,5 +195,9 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
     return 'ይህ የትራንዛክሽን መለያ ቁጥር ቀደም ብሎ ተረጋግጦ ገብቷል።';
   }
 
+  if (trimmed === 'Transaction ID not found in received bank SMS records.') {
+    return 'ይህ የትራንዛክሽን መለያ ቁጥር በደረሱ የባንክ SMS መዝገቦች ውስጥ አልተገኘም።';
+  }
+
   return text;
 }

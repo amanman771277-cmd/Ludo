@@ -106,7 +106,7 @@ export function applyClientRoll(
       diceValue: roll,
       phase: 'MOVE',
       legalTokenIndices: [],
-      turnDeadline: now + 1200,
+      turnDeadline: now + 750,
       updatedAt: now,
       moveLog: [
         {
@@ -129,7 +129,7 @@ export function applyClientRoll(
       diceValue: roll,
       phase: 'MOVE',
       legalTokenIndices: [],
-      turnDeadline: now + 1200,
+      turnDeadline: now + 750,
       updatedAt: now,
       moveLog: [
         {

@@ -136,8 +136,8 @@ export function Header({
   };
 
   return (
-    <header className="relative z-[100] md:sticky md:top-0 border-b border-white/10 bg-[#0A110E]/95 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1380px] items-center justify-between gap-2 sm:gap-6 px-3 sm:px-6 py-3 sm:py-4">
+    <header className="sticky top-0 z-[100] border-b border-white/10 bg-[#0A110E]/95 backdrop-blur-md">
+      <div className="mx-auto flex max-w-[1380px] items-center justify-between gap-2 sm:gap-6 px-3 sm:px-6 py-2.5 sm:py-3.5">
         <button
           type="button"
           onClick={() => {
@@ -373,7 +373,7 @@ export function Header({
       </div>
 
       {/* Compact mobile primary switch (Lobby / Arena) */}
-      <div className="flex md:hidden items-center justify-around gap-2 border-t border-white/5 px-4 py-2">
+      <div className="flex md:hidden items-center justify-around gap-2 border-t border-white/5 px-4 py-1.5">
         {primaryNavItems.map((item) => {
           const isActive = activeView === item.id;
           return (

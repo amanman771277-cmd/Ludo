@@ -1767,6 +1767,7 @@ export async function ingestAndMatchSmsLogInFirestore(input: {
         smsChannel: parsed.channel,
         smsRef: normRef,
         smsAmount: parsed.amount,
+        smsRawText: parsed.rawText,
         deposit: {
           status: String(depData.status ?? ''),
           transactionCode: String(depData.transactionCode ?? ''),
@@ -1831,6 +1832,7 @@ export async function reconcilePendingDepositWithSmsInFirestore(
       smsChannel: sms.channel,
       smsRef: sms.referenceId,
       smsAmount: sms.amount,
+      smsRawText: sms.rawText,
       deposit,
     });
     if (!check.ok) {
@@ -1866,6 +1868,19 @@ export async function reconcilePendingDepositInBackend(deposit: DepositRecord): 
     return rtdbService.reconcilePendingDepositRtdb(deposit);
   }
   return { matched: false };
+}
+
+export async function rejectUnmatchedDepositInBackend(
+  deposit: DepositRecord,
+  reason?: string
+): Promise<{ rejected: boolean; reason: string }> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.rejectUnmatchedDepositRtdb(deposit, reason);
+  }
+  return {
+    rejected: false,
+    reason: reason ?? 'Transaction ID not found in received bank SMS records.',
+  };
 }
 
 // --- Serverless Realtime Match & Challenge Fallback Helpers (for RTDB deployments without WS server) ---

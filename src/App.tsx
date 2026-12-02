@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { Check, Swords, X } from 'lucide-react';
 import { Header, type AppView } from './components/Header';
 import { LobbyView } from './components/LobbyView';
 import { MatchArena } from './components/MatchArena';
@@ -10,6 +11,7 @@ import { AdminView, type AdminLoginPayload } from './components/AdminView';
 import { AuthModal, type AuthModalMode } from './components/AuthModal';
 import { auth, databaseBackend, isFirebaseConfigured } from './firebase';
 import { useI18n } from './i18n/LanguageContext';
+import { calculateMatchEconomics } from './shared/feeCalculator';
 import {
   advanceExpiredRealtimeMatchTurn,
   bindRealtimeMatchSeatPresence,
@@ -846,6 +848,7 @@ export default function App() {
             body: JSON.stringify({
               depositId: dep.id,
               transactionCode: dep.transactionCode,
+              rejectIfNotFound: false,
               ...(fbIdToken ? { firebaseIdToken: fbIdToken } : {}),
             }),
           });
@@ -1164,7 +1167,7 @@ export default function App() {
 
       // 1. No valid moves -> auto-pass turn atomically
       if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
-        const delay = isMyTurn ? 950 : 1850;
+        const delay = isMyTurn ? 650 : 1250;
         const passTimer = setTimeout(() => {
           void passRealtimeMatchTurn(activeMatch.id, activeMatch.updatedAt)
             .then((next) => {
@@ -1189,7 +1192,7 @@ export default function App() {
               if (next && mountedRef.current) applyIncomingMatchState(next);
             })
             .catch(() => {});
-        }, 500);
+        }, 280);
         cleanups.push(() => clearTimeout(autoMoveTimer));
       }
 
@@ -1229,7 +1232,7 @@ export default function App() {
     if (activeMatch.phase === 'MOVE' && legalIndices.length === 0) {
       const t = setTimeout(() => {
         setActiveMatch(applyClientPassTurn(activeMatch));
-      }, 1000);
+      }, 750);
       cleanups.push(() => clearTimeout(t));
     } else if (
       activeMatch.phase === 'MOVE' &&
@@ -1240,14 +1243,14 @@ export default function App() {
       const t = setTimeout(() => {
         const next = applyClientMove(activeMatch, activeMatch.currentTurn, onlyToken);
         if (next) setActiveMatch(next);
-      }, 500);
+      }, 280);
       cleanups.push(() => clearTimeout(t));
     } else if (currentSeat?.isBot) {
       if (activeMatch.phase === 'ROLL') {
         const t = setTimeout(() => {
           const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
           if (next) setActiveMatch(next);
-        }, 550);
+        }, 380);
         cleanups.push(() => clearTimeout(t));
       } else if (activeMatch.phase === 'MOVE' && legalIndices.length > 0) {
         const t = setTimeout(() => {
@@ -1256,7 +1259,7 @@ export default function App() {
             const next = applyClientMove(activeMatch, activeMatch.currentTurn, tokenIdx);
             if (next) setActiveMatch(next);
           }
-        }, 650);
+        }, 380);
         cleanups.push(() => clearTimeout(t));
       }
     } else {
@@ -2119,6 +2122,54 @@ export default function App() {
     }
   };
 
+  const handleRespondChallenge = (challengeId: string, accept: boolean) => {
+    const targetInvite = toSafeArray<ChallengeInvite>(incomingChallenges).find(
+      (c) => c.id === challengeId
+    );
+    setIncomingChallenges((prev) =>
+      toSafeArray<ChallengeInvite>(prev).filter((c) => c.id !== challengeId)
+    );
+    if (!challengeId.startsWith('chal_') && sendWs('challenge:respond', { challengeId, accept })) {
+      return;
+    }
+
+    if (!user || !targetInvite) return;
+    if (!accept) {
+      void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch((err) =>
+        showToast(formatFirestoreUserError(err), 'error')
+      );
+      return;
+    }
+    if (user.balanceETB < targetInvite.stakeETB) {
+      showToast(
+        `${copyRef.current.app.insufficientBalanceStakePrefix} ${targetInvite.stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+        'error'
+      );
+      void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(() => {});
+      return;
+    }
+    const match = createClientMatchState({
+      redUser: { id: targetInvite.fromUserId, displayName: targetInvite.fromUserName },
+      yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
+      stakeETB: targetInvite.stakeETB,
+      commissionRate: config.commissionRate,
+      nowMs: getRealtimeServerNow(),
+    });
+    rtdbMatchIdsRef.current.add(match.id);
+    void (async () => {
+      try {
+        await saveRealtimeMatchState(match);
+        await updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
+        if (!mountedRef.current) return;
+        setRtdbActiveMatchId(match.id);
+        applyIncomingMatchState(match);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        showToast(formatFirestoreUserError(err), 'error');
+      }
+    })();
+  };
+
   if (!bootstrapReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
@@ -2127,26 +2178,88 @@ export default function App() {
     );
   }
 
+  const visibleIncomingChallenges =
+    activeView === 'arena' && activeMatch && activeMatch.phase !== 'FINISHED'
+      ? []
+      : toSafeArray<ChallengeInvite>(incomingChallenges);
+
   return (
     <div className="min-h-screen bg-[#0A110E] text-[#F3F6F4]">
-      <Header
-        activeView={activeView}
-        onNavigate={navigate}
-        user={user}
-        isAdmin={isAdminSession}
-        hasActiveMatch={Boolean(activeMatch && activeMatch.phase !== 'FINISHED')}
-        onQuickDeposit={() => {
-          if (!user) {
-            openAuthModal('login');
-            return;
-          }
-          navigate('wallet');
-        }}
-        onOpenLogin={() => openAuthModal('login')}
-        onLogout={() => {
-          void handleLogout();
-        }}
-      />
+      <div className="sticky top-0 z-[100]">
+        <Header
+          activeView={activeView}
+          onNavigate={navigate}
+          user={user}
+          isAdmin={isAdminSession}
+          hasActiveMatch={Boolean(activeMatch && activeMatch.phase !== 'FINISHED')}
+          onQuickDeposit={() => {
+            if (!user) {
+              openAuthModal('login');
+              return;
+            }
+            navigate('wallet');
+          }}
+          onOpenLogin={() => openAuthModal('login')}
+          onLogout={() => {
+            void handleLogout();
+          }}
+        />
+
+        {visibleIncomingChallenges.length > 0 && (
+          <div
+            role="region"
+            aria-live="polite"
+            data-testid="incoming-challenge-banner"
+            className="border-b border-[#D4AF37]/60 bg-[#13241D]/95 backdrop-blur-md shadow-lg"
+          >
+            <div className="mx-auto max-w-[1380px] divide-y divide-white/10 px-3 sm:px-6">
+              {visibleIncomingChallenges.map((chg) => {
+                const chgEconomics = calculateMatchEconomics(chg.stakeETB, config?.commissionRate);
+                return (
+                  <div
+                    key={chg.id}
+                    className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 py-2 sm:py-2.5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/15 text-[#D4AF37]">
+                        <Swords className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-display text-xs sm:text-sm font-bold text-[#F3F6F4] truncate">
+                          {copy.lobby.incomingTitle}: {chg.fromUserName}
+                        </p>
+                        <p className="font-mono text-[11px] sm:text-xs text-[#D4AF37] tabular-nums truncate">
+                          {copy.lobby.stakeWord} {chgEconomics.stakeETB} ETB · {copy.lobby.poolWord}{' '}
+                          {chgEconomics.poolETB} ETB · {copy.lobby.payoutLabel}{' '}
+                          {chgEconomics.winnerPayoutETB} ETB
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRespondChallenge(chg.id, false)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#E5ECE8] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        {copy.lobby.decline}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRespondChallenge(chg.id, true)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#D4AF37] px-3.5 py-1.5 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        {copy.lobby.accept}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
 
       {toast && (
         <div className="mx-auto mt-4 max-w-[1380px] px-4 sm:px-6">
@@ -2179,7 +2292,6 @@ export default function App() {
             onlineInTier={effectiveOnlineInTier}
             tierCounts={effectiveTierCounts}
             sentChallengeIds={sentChallengeIds}
-            incomingChallenges={incomingChallenges}
             onSelectTier={(tier) => {
               setPublicTier(tier);
               setUser((prev) => (prev ? { ...prev, currentTier: tier } : prev));
@@ -2315,55 +2427,6 @@ export default function App() {
               }
               const botMatch = createClientBotMatch(user, stakeETB, config.commissionRate);
               applyIncomingMatchState(botMatch);
-            }}
-            onRespondChallenge={(challengeId, accept) => {
-              const targetInvite = toSafeArray<ChallengeInvite>(incomingChallenges).find(
-                (c) => c.id === challengeId
-              );
-              setIncomingChallenges((prev) =>
-                toSafeArray<ChallengeInvite>(prev).filter((c) => c.id !== challengeId)
-              );
-              if (!challengeId.startsWith('chal_') && sendWs('challenge:respond', { challengeId, accept })) {
-                return;
-              }
-
-              if (!user || !targetInvite) return;
-              if (!accept) {
-                void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(
-                  (err) => showToast(formatFirestoreUserError(err), 'error')
-                );
-                return;
-              }
-              if (user.balanceETB < targetInvite.stakeETB) {
-                showToast(
-                  `${copyRef.current.app.insufficientBalanceStakePrefix} ${targetInvite.stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
-                  'error'
-                );
-                void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(
-                  () => {}
-                );
-                return;
-              }
-              const match = createClientMatchState({
-                redUser: { id: targetInvite.fromUserId, displayName: targetInvite.fromUserName },
-                yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
-                stakeETB: targetInvite.stakeETB,
-                commissionRate: config.commissionRate,
-                nowMs: getRealtimeServerNow(),
-              });
-              rtdbMatchIdsRef.current.add(match.id);
-              void (async () => {
-                try {
-                  await saveRealtimeMatchState(match);
-                  await updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
-                  if (!mountedRef.current) return;
-                  setRtdbActiveMatchId(match.id);
-                  applyIncomingMatchState(match);
-                } catch (err) {
-                  if (!mountedRef.current) return;
-                  showToast(formatFirestoreUserError(err), 'error');
-                }
-              })();
             }}
             onOpenWalletDeposit={() => {
               if (!user) {

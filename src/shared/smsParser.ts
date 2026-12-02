@@ -4,6 +4,7 @@ export interface ParsedBankSms {
   channel: ParsedSmsChannel;
   referenceId: string;
   compactRef: string;
+  candidateCompactRefs: string[];
   amount: number;
   rawText: string;
 }
@@ -92,6 +93,41 @@ export function arePaymentChannelsCompatible(
   return false;
 }
 
+const STANDALONE_TX_REF_REGEX =
+  /\b(FT[A-Z0-9]{5,24}|TB[-_A-Z0-9]{4,24}|CI[A-Z0-9]{5,24}|R(?=[A-Z0-9]*\d[A-Z0-9]*\d)[A-Z0-9]{5,24}|D[A-D][A-Z0-9]{5,24}|B[HIJL][A-Z0-9]{5,24}|TXN[-_A-Z0-9]{4,24})\b/i;
+
+const STANDALONE_TX_REF_GLOBAL_REGEX =
+  /\b(FT[A-Z0-9]{5,24}|TB[-_A-Z0-9]{4,24}|CI[A-Z0-9]{5,24}|R(?=[A-Z0-9]*\d[A-Z0-9]*\d)[A-Z0-9]{5,24}|D[A-D][A-Z0-9]{5,24}|B[HIJL][A-Z0-9]{5,24}|TXN[-_A-Z0-9]{4,24})\b/gi;
+
+const LABELED_TX_REF_GLOBAL_REGEX =
+  /(?:transaction\s*(?:number|id|no|code)|receipt\s*(?:no|number)|ref(?:erence)?(?:\s*no|\s*id|\s*number)?|txn(?:\s*id|\s*no)?|id|code)\s*(?:is|:|#|-)?\s*([A-Z0-9_-]{5,32})/gi;
+
+export function extractCandidateRefsFromText(rawText: string): string[] {
+  const text = String(rawText ?? '').trim();
+  if (!text) return [];
+  const seen = new Set<string>();
+  const addToken = (token: string | undefined) => {
+    if (!token) return;
+    const norm = normalizeTransactionRef(token);
+    const compact = compactTransactionRef(norm);
+    if (
+      compact.length >= 5 &&
+      norm !== 'UNREADABLE' &&
+      /[0-9]/.test(compact)
+    ) {
+      seen.add(compact);
+    }
+  };
+
+  for (const m of text.matchAll(STANDALONE_TX_REF_GLOBAL_REGEX)) {
+    addToken(m[1] || m[0]);
+  }
+  for (const m of text.matchAll(LABELED_TX_REF_GLOBAL_REGEX)) {
+    addToken(m[1]);
+  }
+  return Array.from(seen);
+}
+
 export function parseBankSmsPayload(input: {
   channel?: string;
   referenceId?: string;
@@ -101,13 +137,11 @@ export function parseBankSmsPayload(input: {
   const rawText = String(input.rawText ?? '').trim();
 
   let extractedRef = normalizeTransactionRef(input.referenceId ?? '');
-  if (!extractedRef && rawText) {
+  if ((!extractedRef || extractedRef === 'UNREADABLE') && rawText) {
     const refMatch =
+      rawText.match(STANDALONE_TX_REF_REGEX) ||
       rawText.match(
-        /\b(FT[A-Z0-9]{5,24}|TB[-_A-Z0-9]{4,24}|CI[A-Z0-9]{5,24}|D[A-D][A-Z0-9]{5,24}|B[HIJL][A-Z0-9]{5,24}|TXN[-_A-Z0-9]{4,24})\b/i
-      ) ||
-      rawText.match(
-        /(?:transaction\s*(?:number|id|no|code)|receipt\s*(?:no|number)|ref(?:erence)?(?:\s*no|\s*id)?|txn(?:\s*id|\s*no)?)\s*(?:is|:|#|-)?\s*([A-Z0-9_-]{5,32})/i
+        /(?:transaction\s*(?:number|id|no|code)|receipt\s*(?:no|number)|ref(?:erence)?(?:\s*no|\s*id|\s*number)?|txn(?:\s*id|\s*no)?)\s*(?:is|:|#|-)?\s*([A-Z0-9_-]{5,32})/i
       ) ||
       rawText.match(/\b(?:id|code)\s*(?:is|:|#)\s*([A-Z0-9_-]{5,32})/i);
     if (refMatch) {
@@ -122,7 +156,7 @@ export function parseBankSmsPayload(input: {
   const textChannel = normalizePaymentChannel(rawText);
   const refPrefixChannel: ParsedSmsChannel = /^FT[A-Z0-9]{4,}/i.test(cleanRef)
     ? 'CBE'
-    : /^(CI|TB|DA|DB|DC|DD|BI|BJ|BL)[A-Z0-9]{4,}/i.test(cleanRef)
+    : /^(CI|TB|R(?=[A-Z0-9]*\d)|DA|DB|DC|DD|BI|BJ|BL)[A-Z0-9]{4,}/i.test(cleanRef)
       ? 'Telebirr'
       : 'Unknown';
 
@@ -139,13 +173,21 @@ export function parseBankSmsPayload(input: {
       : input.amount
   );
   if (!Number.isFinite(extractedAmount) || extractedAmount <= 0) {
+    const textWithoutBalance = rawText.replace(
+      /(?:your\s+)?(?:current\s+)?(?:e-money\s+)?(?:available\s+)?(?:account\s+)?balance\s*(?:is|:)?\s*(?:ETB|Birr)?\s*[0-9,]+(?:\.\d{1,2})?\s*(?:ETB|Birr)?/gi,
+      ' '
+    );
+    const searchPool = textWithoutBalance.trim() || rawText;
     const amtMatch =
-      rawText.match(
-        /(?:received|credited(?:\s+with)?|deposited|transferred|amount)\s*(?:is|:|-)?\s*(?:ETB|Birr)?\s*([0-9,]+(?:\.\d{1,2})?)/i
+      searchPool.match(
+        /(?:received|credited(?:\s+(?:with|by|of))?|deposited(?:\s+of)?|transferred(?:\s+of)?|paid)\s*(?:is|:|-)?\s*(?:ETB|Birr)?\s*([0-9,]+(?:\.\d{1,2})?)/i
       ) ||
-      rawText.match(
-        /(?:received|credited(?:\s+with)?|deposited|transferred)\s+([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i
+      searchPool.match(
+        /(?:received|credited(?:\s+(?:with|by|of))?|deposited(?:\s+of)?|transferred(?:\s+of)?|paid)\s+([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i
       ) ||
+      searchPool.match(/amount\s*(?:is|:|-)?\s*(?:ETB|Birr)?\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
+      searchPool.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
+      searchPool.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i) ||
       rawText.match(/(?:ETB|Birr)\s*([0-9,]+(?:\.\d{1,2})?)/i) ||
       rawText.match(/([0-9,]+(?:\.\d{1,2})?)\s*(?:ETB|Birr)/i);
     extractedAmount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : 0;
@@ -156,14 +198,24 @@ export function parseBankSmsPayload(input: {
       ? Math.round(extractedAmount * 100) / 100
       : 0;
 
+  const finalRawText =
+    rawText ||
+    `${channel === 'Unknown' ? 'Bank' : channel} credit ${normalizedAmount > 0 ? normalizedAmount : ''} ETB Ref ${cleanRef || 'UNREADABLE'}`.trim();
+
+  const candidateCompactRefs = Array.from(
+    new Set([
+      ...(compactRef.length >= 4 && cleanRef !== 'UNREADABLE' ? [compactRef] : []),
+      ...extractCandidateRefsFromText(finalRawText),
+    ])
+  );
+
   return {
     channel,
     referenceId: cleanRef || 'UNREADABLE',
     compactRef,
+    candidateCompactRefs,
     amount: normalizedAmount,
-    rawText:
-      rawText ||
-      `${channel === 'Unknown' ? 'Bank' : channel} credit ${normalizedAmount > 0 ? normalizedAmount : ''} ETB Ref ${cleanRef || 'UNREADABLE'}`.trim(),
+    rawText: finalRawText,
   };
 }
 
@@ -206,6 +258,7 @@ export interface NormalizedStoredSmsRecord {
   channel: ParsedSmsChannel;
   referenceId: string;
   compactRef: string;
+  candidateCompactRefs: string[];
   amount: number;
   rawText: string;
   matched: boolean;
@@ -231,13 +284,17 @@ export function extractSmsRecordFields(
     raw.sms,
     raw.content,
     raw.msg,
+    raw.msg_text,
+    raw.sms_body,
     raw.smsText,
     raw.fullText,
     raw.payload,
     nested?.rawText,
     nested?.text,
     nested?.message,
-    nested?.body
+    nested?.body,
+    nested?.msg_text,
+    nested?.sms_body
   );
 
   const rawChannelInput = pickFirstRecordString(
@@ -245,6 +302,7 @@ export function extractSmsRecordFields(
     raw.from,
     raw.sender,
     raw.senderName,
+    raw.senderAddress,
     raw.address,
     raw.source,
     raw.provider,
@@ -261,19 +319,27 @@ export function extractSmsRecordFields(
     raw.txRef,
     raw.txnId,
     raw.transactionId,
+    raw.transaction_id,
     raw.txId,
+    raw.tx_id,
     raw.refNo,
+    raw.ref_id,
     nested?.referenceId,
     nested?.transactionCode,
-    nested?.ref
+    nested?.ref,
+    nested?.transaction_id,
+    nested?.ref_id
   );
 
   const rawAmountInput = pickFirstRecordString(
     raw.amount,
     raw.amountETB,
+    raw.amount_etb,
     raw.amt,
+    raw.value,
     nested?.amount,
-    nested?.amountETB
+    nested?.amountETB,
+    nested?.amount_etb
   );
 
   const parsed = parseBankSmsPayload({
@@ -282,6 +348,18 @@ export function extractSmsRecordFields(
     amount: rawAmountInput || undefined,
     rawText: rawTextInput,
   });
+
+  const candidateSet = new Set<string>();
+  if (parsed.compactRef && parsed.compactRef.length >= 4 && parsed.referenceId !== 'UNREADABLE') {
+    candidateSet.add(parsed.compactRef);
+  }
+  const explicitCompact = compactTransactionRef(rawRefInput);
+  if (explicitCompact && explicitCompact.length >= 4 && rawRefInput.toUpperCase() !== 'UNREADABLE') {
+    candidateSet.add(explicitCompact);
+  }
+  for (const extraRef of extractCandidateRefsFromText(rawTextInput)) {
+    candidateSet.add(extraRef);
+  }
 
   const receivedAtMs = parseRecordTimestampMs(
     raw.receivedAtMs,
@@ -298,6 +376,7 @@ export function extractSmsRecordFields(
   const needsNormalization =
     !raw.compactRef ||
     !raw.referenceId ||
+    String(raw.referenceId).toUpperCase() === 'UNREADABLE' ||
     typeof raw.amount !== 'number' ||
     !raw.channel ||
     !raw.rawText;
@@ -307,6 +386,7 @@ export function extractSmsRecordFields(
     channel: parsed.channel,
     referenceId: parsed.referenceId,
     compactRef: parsed.compactRef,
+    candidateCompactRefs: Array.from(candidateSet),
     amount: parsed.amount,
     rawText: parsed.rawText.slice(0, 1000),
     matched: Boolean(raw.matched),
@@ -316,28 +396,64 @@ export function extractSmsRecordFields(
   };
 }
 
+export function doesSmsRecordMatchRef(
+  sms: { referenceId?: string; compactRef?: string; rawText?: string; candidateCompactRefs?: string[] },
+  targetRef: string
+): boolean {
+  const targetCompact = compactTransactionRef(targetRef);
+  if (!targetCompact || targetCompact.length < 4 || targetCompact === 'UNREADABLE') {
+    return false;
+  }
+  if (compactTransactionRef(sms.compactRef || sms.referenceId || '') === targetCompact) {
+    return true;
+  }
+  if (Array.isArray(sms.candidateCompactRefs) && sms.candidateCompactRefs.includes(targetCompact)) {
+    return true;
+  }
+  if (sms.rawText) {
+    return extractCandidateRefsFromText(sms.rawText).includes(targetCompact);
+  }
+  return false;
+}
+
 export function verifyDepositMatch(params: {
   smsChannel: string;
   smsRef: string;
   smsAmount: number;
+  smsCandidateRefs?: string[];
+  smsRawText?: string;
   deposit: {
     status: string;
     transactionCode: string;
     requestedAmountETB: number;
-    paymentMethod: string;
+    paymentMethod?: string;
   };
 }): DepositMatchCheckResult {
   const smsCompact = compactTransactionRef(params.smsRef);
   const depCompact = compactTransactionRef(params.deposit.transactionCode);
 
-  if (!smsCompact || smsCompact.length < 4 || params.smsRef === 'UNREADABLE') {
+  const allSmsRefs = new Set<string>();
+  if (smsCompact && smsCompact.length >= 4 && params.smsRef !== 'UNREADABLE') {
+    allSmsRefs.add(smsCompact);
+  }
+  for (const r of params.smsCandidateRefs ?? []) {
+    const c = compactTransactionRef(r);
+    if (c && c.length >= 4) allSmsRefs.add(c);
+  }
+  if (params.smsRawText) {
+    for (const r of extractCandidateRefsFromText(params.smsRawText)) {
+      allSmsRefs.add(r);
+    }
+  }
+
+  if (allSmsRefs.size === 0) {
     return {
       ok: false,
       reason: 'invalid_ref',
       message: 'SMS does not contain a valid Transaction Reference ID.',
     };
   }
-  if (!depCompact || smsCompact !== depCompact) {
+  if (!depCompact || !allSmsRefs.has(depCompact)) {
     return {
       ok: false,
       reason: 'ref_mismatch',
@@ -366,14 +482,6 @@ export function verifyDepositMatch(params: {
       ok: false,
       reason: 'amount_mismatch',
       message: `Amount mismatch: deposit requested ${reqAmt} ETB, SMS received ${smsAmt} ETB.`,
-    };
-  }
-
-  if (!arePaymentChannelsCompatible(params.smsChannel, params.deposit.paymentMethod)) {
-    return {
-      ok: false,
-      reason: 'channel_mismatch',
-      message: `Channel mismatch: deposit selected ${params.deposit.paymentMethod}, SMS came from ${params.smsChannel}.`,
     };
   }
 

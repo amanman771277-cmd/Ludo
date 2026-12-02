@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   Bot,
-  Check,
   Lock,
   LogIn,
   Send,
@@ -9,10 +8,9 @@ import {
   UserCheck,
   UserPlus,
   Wallet,
-  X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
-import type { ChallengeInvite, SystemConfig, UserProfile } from '../shared/types';
+import type { SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
 import { toSafeArray } from '../services/dbMappers';
 import { calculateMatchEconomics, getCommissionPercent } from '../shared/feeCalculator';
@@ -24,12 +22,10 @@ interface LobbyViewProps {
   onlineInTier: UserProfile[];
   tierCounts: Record<number, number>;
   sentChallengeIds: Set<string>;
-  incomingChallenges: ChallengeInvite[];
   onSelectTier: (tier: number) => void;
   onOpenAuth: (mode?: AuthModalMode) => void;
   onSendChallenge: (toUserId: string, stakeETB: number) => void;
   onPlayBot: (stakeETB: number) => void;
-  onRespondChallenge: (challengeId: string, accept: boolean) => void;
   onOpenWalletDeposit: () => void;
 }
 
@@ -40,18 +36,15 @@ export function LobbyView({
   onlineInTier,
   tierCounts,
   sentChallengeIds,
-  incomingChallenges,
   onSelectTier,
   onOpenAuth,
   onSendChallenge,
   onPlayBot,
-  onRespondChallenge,
   onOpenWalletDeposit,
 }: LobbyViewProps) {
   const { copy } = useI18n();
   const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
   const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier);
-  const safeIncomingChallenges = toSafeArray<ChallengeInvite>(incomingChallenges);
   const safeTierCounts = tierCounts && typeof tierCounts === 'object' ? tierCounts : {};
   const safeSentChallengeIds =
     sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
@@ -67,44 +60,6 @@ export function LobbyView({
 
   return (
     <section className="mx-auto max-w-[1380px] space-y-6 sm:space-y-8 px-4 sm:px-6 py-6 sm:py-8">
-      {safeIncomingChallenges.map((chg) => {
-        const chgEconomics = calculateMatchEconomics(chg.stakeETB, config?.commissionRate);
-        return (
-        <div
-          key={chg.id}
-          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D4AF37] bg-[#182922] p-5"
-        >
-          <div className="min-w-0">
-            <p className="font-display text-base font-bold text-[#F3F6F4]">
-              {copy.lobby.incomingTitle}: {chg.fromUserName}
-            </p>
-            <p className="mt-1 font-mono text-xs text-[#D4AF37] tabular-nums">
-              {copy.lobby.stakeWord} {chgEconomics.stakeETB} ETB · {copy.lobby.poolWord}{' '}
-              {chgEconomics.poolETB} ETB · {copy.lobby.payoutLabel}{' '}
-              {chgEconomics.winnerPayoutETB} ETB
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => onRespondChallenge(chg.id, false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-xs font-semibold text-[#E5ECE8] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-              {copy.lobby.decline}
-            </button>
-            <button
-              type="button"
-              onClick={() => onRespondChallenge(chg.id, true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Check className="h-3.5 w-3.5" />
-              {copy.lobby.accept}
-            </button>
-          </div>
-        </div>
-        );
-      })}
 
       <div className="relative overflow-hidden rounded-2xl border border-[#D4AF37]/25 bg-[#111D17]">
         <img

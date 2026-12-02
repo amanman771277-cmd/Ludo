@@ -30,12 +30,33 @@ const PIP_MAP: Record<number, number[]> = {
   6: [0, 2, 3, 5, 6, 8],
 };
 
-function DieFace({ value, rolling }: { value: number | null; rolling: boolean }) {
+function DieFace({
+  value,
+  rolling,
+  canRoll = false,
+  onClick,
+  ariaLabel,
+}: {
+  value: number | null;
+  rolling: boolean;
+  canRoll?: boolean;
+  onClick?: () => void;
+  ariaLabel?: string;
+}) {
   const pips = value ? PIP_MAP[value] ?? [] : [];
   return (
-    <div
-      className={`grid h-13 w-13 sm:h-16 sm:w-16 shrink-0 grid-cols-3 grid-rows-3 gap-1 sm:gap-1.5 rounded-xl border border-[#D4AF37]/60 bg-[#F8FAFC] p-2 sm:p-2.5 shadow-inner ${
+    <button
+      type="button"
+      disabled={!canRoll}
+      onClick={canRoll ? onClick : undefined}
+      aria-label={ariaLabel}
+      data-testid="dice-face"
+      className={`grid h-13 w-13 sm:h-16 sm:w-16 shrink-0 grid-cols-3 grid-rows-3 gap-1 sm:gap-1.5 rounded-xl border border-[#D4AF37]/60 bg-[#F8FAFC] p-2 sm:p-2.5 shadow-inner transition-transform touch-manipulation ${
         rolling ? 'animate-dice-tumble' : ''
+      } ${
+        canRoll
+          ? 'cursor-pointer ring-2 ring-[#D4AF37]/40 hover:ring-[#D4AF37] active:scale-95'
+          : 'cursor-default'
       }`}
     >
       {Array.from({ length: 9 }).map((_, idx) => (
@@ -47,7 +68,7 @@ function DieFace({ value, rolling }: { value: number | null; rolling: boolean })
           ) : null}
         </div>
       ))}
-    </div>
+    </button>
   );
 }
 
@@ -76,6 +97,7 @@ export function MatchArena({
   const isPawnAnimatingRef = useRef(false);
   const queuedMatchRef = useRef<MatchState | null>(null);
   const presentedMatchRef = useRef<MatchState | null>(presentedMatch);
+  const lastLocalRollAtRef = useRef(0);
   presentedMatchRef.current = presentedMatch;
 
   const match = propMatch ? presentedMatch ?? propMatch : null;
@@ -139,12 +161,12 @@ export function MatchArena({
     }
   }, []);
 
-  // Safety watchdog so animation lock can never stall past 1.4s
+  // Safety watchdog so animation lock can never stall past 1.55s
   useEffect(() => {
     if (!isPawnAnimating) return;
     const t = setTimeout(() => {
       handleAnimatingChange(false);
-    }, 1400);
+    }, 1550);
     return () => clearTimeout(t);
   }, [isPawnAnimating, handleAnimatingChange]);
 
@@ -156,7 +178,9 @@ export function MatchArena({
   // Safety clear if a transient network glitch took longer than 1.5s
   useEffect(() => {
     if (!actionBusy) return;
-    const t = setTimeout(() => setActionBusy(false), 1500);
+    const t = setTimeout(() => {
+      setActionBusy(false);
+    }, 1500);
     return () => clearTimeout(t);
   }, [actionBusy]);
 
@@ -175,9 +199,9 @@ export function MatchArena({
     const isAutoMovingSingle = match.phase === 'MOVE' && safeLegalTokenIndices.length === 1;
     const rawDelayMs = Math.max(400, match.turnDeadline - referenceNow + 500);
     const delayMs = isAutoPassing
-      ? 1350
+      ? 900
       : isAutoMovingSingle
-        ? Math.min(rawDelayMs, 1150)
+        ? Math.min(rawDelayMs, 750)
         : rawDelayMs;
 
     let repeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -207,7 +231,9 @@ export function MatchArena({
   useEffect(() => {
     if (!match?.diceValue) return;
     setRollingAnim(true);
-    soundFX.playDiceRoll();
+    if (Date.now() - lastLocalRollAtRef.current > 900) {
+      soundFX.playDiceRoll();
+    }
     const t = setTimeout(() => setRollingAnim(false), 300);
     return () => clearTimeout(t);
   }, [match?.diceValue, match?.updatedAt]);
@@ -278,7 +304,9 @@ export function MatchArena({
 
   const handleRollClick = () => {
     if (!canRoll) return;
+    lastLocalRollAtRef.current = Date.now();
     setActionBusy(true);
+    soundFX.playDiceRoll();
     onRoll(match.id);
   };
 
@@ -418,106 +446,114 @@ export function MatchArena({
         <div className="space-y-3 sm:space-y-4 lg:col-span-5">
           {/* Unified Turn Timer & Dice Roll Box */}
           <div className="rounded-xl border border-[#D4AF37]/30 bg-[#13201A] p-3.5 sm:p-4">
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <span className="font-medium text-[#E5ECE8] truncate">
-                {match.phase === 'FINISHED'
-                  ? copy.arena.gameComplete
-                  : isPawnAnimating
-                    ? copy.arena.movingPawn
-                    : noMovesAvailable
-                      ? `${copy.arena.rolledWord} ${match.diceValue ?? ''} · ${copy.arena.noMovesPassing}`
-                      : isMyTurn
-                        ? match.phase === 'MOVE'
-                          ? safeLegalTokenIndices.length === 1
-                            ? copy.arena.movingPawn
-                            : copy.arena.selectToken
-                          : copy.arena.yourTurn
-                        : `${match.players?.[match.currentTurn]?.displayName ?? copy.arena.opponentFallback}${copy.arena.turnSuffix}`}
-              </span>
-              {match.phase !== 'FINISHED' && !noMovesAvailable && (
-                <span
-                  className={`font-mono font-semibold tabular-nums shrink-0 ${
-                    secondsLeft <= 5 ? 'text-[#FCA5A5]' : 'text-[#D4AF37]'
-                  }`}
-                >
-                  {secondsLeft}s
-                </span>
-              )}
-            </div>
-
-            {match.phase !== 'FINISHED' && (
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  className={`h-full transition-all duration-200 ${
-                    secondsLeft <= 5 && !noMovesAvailable ? 'bg-[#EF233C]' : 'bg-[#D4AF37]'
-                  }`}
-                  style={{ width: `${noMovesAvailable ? 0 : timerPct}%` }}
-                />
-              </div>
-            )}
-
-            <div className="mt-3 flex items-center justify-between gap-4">
-              <DieFace value={match.diceValue} rolling={rollingAnim} />
-
-              <div className="flex-1 min-w-0">
-                {match.phase === 'FINISHED' && match.winner ? (
-                  <div
-                    data-testid="victory-celebration-card"
-                    className="animate-victory-pop relative overflow-hidden rounded-lg border border-[#D4AF37]/60 bg-gradient-to-br from-[#D4AF37]/20 via-[#182922] to-[#13201A] p-3.5"
-                  >
-                    <div
-                      aria-hidden="true"
-                      className="animate-victory-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#F3D778]/25 to-transparent"
-                    />
-                    <div className="relative flex items-start gap-2.5">
-                      <div className="animate-trophy-celebrate flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/20 text-[#D4AF37]">
-                        <Trophy className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="font-display font-bold text-sm sm:text-base text-[#F3D778] truncate">
-                          {isWinnerMe
-                            ? copy.arena.youWonBanner
-                            : `${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
-                        </div>
-                        {finishReasonText && (
-                          <p className="mt-0.5 text-[11px] text-[#FDE68A]">
-                            {finishReasonText}
-                          </p>
-                        )}
-                        <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
-                          {copy.arena.creditedPrefix}
-                          {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}: {match.commissionETB}{' '}
-                          ETB)
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!canRoll}
-                    onClick={handleRollClick}
-                    className={`w-full rounded-lg px-4 py-3 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                      canRoll
-                        ? 'bg-[#D4AF37] text-[#0A110E] hover:bg-[#E5C158] cursor-pointer'
-                        : 'bg-white/5 text-[#8E9F96] cursor-not-allowed'
-                    }`}
-                  >
-                    {isPawnAnimating
-                      ? copy.arena.movingPawn
-                      : canRoll
-                        ? copy.arena.rollDie
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="font-medium text-[#E5ECE8] truncate">
+                    {match.phase === 'FINISHED'
+                      ? copy.arena.gameComplete
+                      : isPawnAnimating
+                        ? copy.arena.movingPawn
                         : noMovesAvailable
-                          ? copy.arena.noMovesPassing
-                          : isMyTurn && match.phase === 'MOVE'
-                            ? safeLegalTokenIndices.length === 1
-                              ? copy.arena.movingPawn
-                              : copy.arena.clickHighlightedPawn
-                            : copy.arena.opponentTurn}
-                  </button>
+                          ? `${copy.arena.rolledWord} ${match.diceValue ?? ''} · ${copy.arena.noMovesPassing}`
+                          : isMyTurn
+                            ? match.phase === 'MOVE'
+                              ? safeLegalTokenIndices.length === 1
+                                ? copy.arena.movingPawn
+                                : copy.arena.selectToken
+                              : copy.arena.yourTurn
+                            : `${match.players?.[match.currentTurn]?.displayName ?? copy.arena.opponentFallback}${copy.arena.turnSuffix}`}
+                  </span>
+                  {match.phase !== 'FINISHED' && !noMovesAvailable && (
+                    <span
+                      className={`font-mono font-semibold tabular-nums shrink-0 ${
+                        secondsLeft <= 5 ? 'text-[#FCA5A5]' : 'text-[#D4AF37]'
+                      }`}
+                    >
+                      {secondsLeft}s
+                    </span>
+                  )}
+                </div>
+
+                {match.phase !== 'FINISHED' && (
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className={`h-full transition-all duration-200 ${
+                        secondsLeft <= 5 && !noMovesAvailable ? 'bg-[#EF233C]' : 'bg-[#D4AF37]'
+                      }`}
+                      style={{ width: `${noMovesAvailable ? 0 : timerPct}%` }}
+                    />
+                  </div>
                 )}
-              </div>
-            </div>
+
+                <div className="mt-3 flex items-center justify-between gap-4">
+                  <DieFace
+                    value={match.diceValue}
+                    rolling={rollingAnim}
+                    canRoll={canRoll}
+                    onClick={handleRollClick}
+                    ariaLabel={copy.arena.rollDie}
+                  />
+
+                  <div className="flex-1 min-w-0">
+                    {match.phase === 'FINISHED' && match.winner ? (
+                      <div
+                        data-testid="victory-celebration-card"
+                        className="animate-victory-pop relative overflow-hidden rounded-lg border border-[#D4AF37]/60 bg-gradient-to-br from-[#D4AF37]/20 via-[#182922] to-[#13201A] p-3.5"
+                      >
+                        <div
+                          aria-hidden="true"
+                          className="animate-victory-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#F3D778]/25 to-transparent"
+                        />
+                        <div className="relative flex items-start gap-2.5">
+                          <div className="animate-trophy-celebrate flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/20 text-[#D4AF37]">
+                            <Trophy className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="font-display font-bold text-sm sm:text-base text-[#F3D778] truncate">
+                              {isWinnerMe
+                                ? copy.arena.youWonBanner
+                                : `${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
+                            </div>
+                            {finishReasonText && (
+                              <p className="mt-0.5 text-[11px] text-[#FDE68A]">
+                                {finishReasonText}
+                              </p>
+                            )}
+                            <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
+                              {copy.arena.creditedPrefix}
+                              {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}: {match.commissionETB}{' '}
+                              ETB)
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!canRoll}
+                        onClick={handleRollClick}
+                        className={`w-full rounded-lg px-4 py-3 text-sm font-semibold transition-all whitespace-nowrap shrink-0 touch-manipulation ${
+                          canRoll
+                            ? 'bg-[#D4AF37] text-[#0A110E] hover:bg-[#E5C158] active:scale-[0.98] cursor-pointer'
+                            : 'bg-white/5 text-[#8E9F96] cursor-not-allowed'
+                        }`}
+                      >
+                        {isPawnAnimating
+                          ? copy.arena.movingPawn
+                          : actionBusy && isMyTurn && match.phase === 'ROLL'
+                            ? copy.arena.rolling
+                            : canRoll
+                              ? copy.arena.rollDie
+                              : noMovesAvailable
+                                ? copy.arena.noMovesPassing
+                                : isMyTurn && match.phase === 'MOVE'
+                                  ? safeLegalTokenIndices.length === 1
+                                    ? copy.arena.movingPawn
+                                    : copy.arena.clickHighlightedPawn
+                                  : copy.arena.opponentTurn}
+                      </button>
+                    )}
+                  </div>
+                </div>
 
             {match.phase === 'FINISHED' && (
               <button

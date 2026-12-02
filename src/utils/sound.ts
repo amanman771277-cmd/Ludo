@@ -27,17 +27,21 @@ class SoundFX {
       const ctx = this.getCtx();
       if (!ctx) return;
       const now = ctx.currentTime;
-      [0, 0.06, 0.12].forEach((offset, i) => {
+      [0, 0.045, 0.09].forEach((offset, i) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'triangle';
-        osc.frequency.setValueAtTime(220 + i * 70, now + offset);
+        osc.frequency.setValueAtTime(240 + i * 75, now + offset);
         gain.gain.setValueAtTime(0.08, now + offset);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.05);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.045);
         osc.connect(gain);
         gain.connect(ctx.destination);
+        osc.onended = () => {
+          osc.disconnect();
+          gain.disconnect();
+        };
         osc.start(now + offset);
-        osc.stop(now + offset + 0.055);
+        osc.stop(now + offset + 0.05);
       });
     } catch {
       // Ignore audio failures
@@ -53,13 +57,17 @@ class SoundFX {
       const gain = ctx.createGain();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(480, now);
-      osc.frequency.exponentialRampToValueAtTime(640, now + 0.07);
-      gain.gain.setValueAtTime(0.09, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      osc.frequency.exponentialRampToValueAtTime(640, now + 0.065);
+      gain.gain.setValueAtTime(0.085, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+        gain.disconnect();
+      };
       osc.start(now);
-      osc.stop(now + 0.095);
+      osc.stop(now + 0.09);
     } catch {
       // Ignore audio failures
     }
@@ -74,13 +82,17 @@ class SoundFX {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'triangle';
-        osc.frequency.setValueAtTime(freq, now + i * 0.08);
-        gain.gain.setValueAtTime(0.12, now + i * 0.08);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.08 + 0.15);
+        osc.frequency.setValueAtTime(freq, now + i * 0.075);
+        gain.gain.setValueAtTime(0.12, now + i * 0.075);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.075 + 0.14);
         osc.connect(gain);
         gain.connect(ctx.destination);
-        osc.start(now + i * 0.08);
-        osc.stop(now + i * 0.08 + 0.16);
+        osc.onended = () => {
+          osc.disconnect();
+          gain.disconnect();
+        };
+        osc.start(now + i * 0.075);
+        osc.stop(now + i * 0.075 + 0.15);
       });
     } catch {
       // Ignore audio failures
@@ -96,13 +108,17 @@ class SoundFX {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'triangle';
-        osc.frequency.setValueAtTime(freq, now + i * 0.1);
-        gain.gain.setValueAtTime(0.11, now + i * 0.1);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.1 + 0.35);
+        osc.frequency.setValueAtTime(freq, now + i * 0.09);
+        gain.gain.setValueAtTime(0.11, now + i * 0.09);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.34);
         osc.connect(gain);
         gain.connect(ctx.destination);
-        osc.start(now + i * 0.1);
-        osc.stop(now + i * 0.1 + 0.36);
+        osc.onended = () => {
+          osc.disconnect();
+          gain.disconnect();
+        };
+        osc.start(now + i * 0.09);
+        osc.stop(now + i * 0.09 + 0.35);
       });
     } catch {
       // Ignore audio failures

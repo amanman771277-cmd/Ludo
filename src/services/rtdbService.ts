@@ -1,9 +1,11 @@
 import {
   equalTo,
   get,
+  limitToLast,
   onDisconnect,
   onValue,
   orderByChild,
+  orderByKey,
   query,
   ref,
   remove,
@@ -57,6 +59,7 @@ import {
 } from '../shared/feeCalculator';
 import {
   compactTransactionRef,
+  doesSmsRecordMatchRef,
   extractSmsRecordFields,
   parseBankSmsPayload,
   verifyDepositMatch,
@@ -633,6 +636,8 @@ async function isTxCodeEntryActiveRtdb(
 
 async function querySmsCandidatesForRefRtdb(rawCode: string): Promise<ClientSmsCandidate[]> {
   if (!rtdb) return [];
+  const trimmed = String(rawCode ?? '').trim();
+  const rawLower = trimmed.toLowerCase();
   const norm = normalizeTxCode(rawCode);
   const compact = compactTransactionRef(rawCode);
   if (!compact || compact.length < 4 || norm === 'UNREADABLE') return [];
@@ -644,20 +649,44 @@ async function querySmsCandidatesForRefRtdb(rawCode: string): Promise<ClientSmsC
     get(query(ref(rtdb, 'sms_webhooks'), orderByChild('referenceId'), equalTo(norm)))
       .then((s) => ({ source: 'sms_webhooks' as const, val: s.val() }))
       .catch(() => ({ source: 'sms_webhooks' as const, val: null })),
+    get(query(ref(rtdb, 'sms_webhooks'), orderByKey(), limitToLast(300)))
+      .then((s) => ({ source: 'sms_webhooks' as const, val: s.val() }))
+      .catch(() => ({ source: 'sms_webhooks' as const, val: null })),
     get(query(ref(rtdb, 'smsLogs'), orderByChild('compactRef'), equalTo(compact)))
       .then((s) => ({ source: 'smsLogs' as const, val: s.val() }))
       .catch(() => ({ source: 'smsLogs' as const, val: null })),
     get(query(ref(rtdb, 'smsLogs'), orderByChild('referenceId'), equalTo(norm)))
       .then((s) => ({ source: 'smsLogs' as const, val: s.val() }))
       .catch(() => ({ source: 'smsLogs' as const, val: null })),
+    get(query(ref(rtdb, 'smsLogs'), orderByKey(), limitToLast(200)))
+      .then((s) => ({ source: 'smsLogs' as const, val: s.val() }))
+      .catch(() => ({ source: 'smsLogs' as const, val: null })),
   ];
+
+  if (rawLower && rawLower !== norm) {
+    queries.push(
+      get(query(ref(rtdb, 'sms_webhooks'), orderByChild('referenceId'), equalTo(rawLower)))
+        .then((s) => ({ source: 'sms_webhooks' as const, val: s.val() }))
+        .catch(() => ({ source: 'sms_webhooks' as const, val: null })),
+      get(query(ref(rtdb, 'smsLogs'), orderByChild('referenceId'), equalTo(rawLower)))
+        .then((s) => ({ source: 'smsLogs' as const, val: s.val() }))
+        .catch(() => ({ source: 'smsLogs' as const, val: null }))
+    );
+  }
+  if (trimmed && trimmed !== norm && trimmed !== rawLower) {
+    queries.push(
+      get(query(ref(rtdb, 'sms_webhooks'), orderByChild('referenceId'), equalTo(trimmed)))
+        .then((s) => ({ source: 'sms_webhooks' as const, val: s.val() }))
+        .catch(() => ({ source: 'sms_webhooks' as const, val: null }))
+    );
+  }
 
   const results = await Promise.all(queries);
   const dedup = new Map<string, ClientSmsCandidate>();
   for (const res of results) {
     for (const [id, data] of entriesFromSnapshot(res.val)) {
       const normalized = extractSmsRecordFields(id, data);
-      if (normalized.compactRef !== compact) continue;
+      if (!doesSmsRecordMatchRef(normalized, rawCode)) continue;
       dedup.set(`${res.source}:${id}`, {
         ...normalized,
         source: res.source,
@@ -698,7 +727,7 @@ export async function checkTxReferenceDuplicateRtdb(rawCode: string): Promise<bo
     ) {
       return true;
     }
-    if (smsCandidates.some((s) => s.matched && s.compactRef === compact)) {
+    if (smsCandidates.some((s) => s.matched && doesSmsRecordMatchRef(s, rawCode))) {
       return true;
     }
     return false;
@@ -759,7 +788,7 @@ export async function submitDepositRtdb(input: {
       (existingNormSnap?.exists() && (await isTxCodeEntryActiveRtdb(existingNormSnap.val()))) ||
       entriesFromSnapshot(depByCodeSnap?.val()).some(([, d]) => d.status !== 'Rejected') ||
       entriesFromSnapshot(depByCompactSnap?.val()).some(([, d]) => d.status !== 'Rejected') ||
-      smsCandidates.some((s) => s.matched && s.compactRef === compactCode);
+      smsCandidates.some((s) => s.matched && doesSmsRecordMatchRef(s, normalizedCode));
 
     if (txUsed) {
       throw new Error('This CBE / Telebirr Transaction ID has already been used.');
@@ -775,6 +804,8 @@ export async function submitDepositRtdb(input: {
         smsChannel: candidate.channel,
         smsRef: candidate.referenceId,
         smsAmount: candidate.amount,
+        smsCandidateRefs: candidate.candidateCompactRefs,
+        smsRawText: candidate.rawText,
         deposit: {
           status: 'Pending Review',
           transactionCode: normalizedCode,
@@ -795,6 +826,24 @@ export async function submitDepositRtdb(input: {
     }
 
     if (matchedSms) {
+      // Atomic unique lock BEFORE crediting balance so concurrent/cross-account requests can NEVER double-credit
+      let lockTaken = false;
+      const lockTx = await runTransaction(ref(rtdb, `txCodes/${compactCode}`), (current) => {
+        if (current !== null) return;
+        lockTaken = true;
+        return {
+          depositId: depId,
+          userId: input.user.id,
+          referenceId: compactCode,
+          status: 'Pending Review',
+          createdAt: rtdbServerTimestamp(),
+          updatedAt: rtdbServerTimestamp(),
+        };
+      });
+      if (!lockTx.committed || !lockTaken) {
+        throw new Error('This CBE / Telebirr Transaction ID has already been used.');
+      }
+
       const displayChannel = matchedSms.channel === 'Unknown' ? 'Bank' : matchedSms.channel;
       const autoNote = `Auto-approved via ${displayChannel} SMS (${matchedSms.referenceId || normalizedCode})`;
 
@@ -813,19 +862,37 @@ export async function submitDepositRtdb(input: {
       });
 
       if (!userTx.committed || !userTx.snapshot.exists()) {
+        await set(ref(rtdb, `deposits/${depId}`), {
+          id: depId,
+          userId: input.user.id,
+          userName: input.user.displayName.slice(0, 60),
+          userPhone: (input.user.phoneNumber ?? input.user.handle).slice(0, 24),
+          requestedAmountETB: input.requestedAmountETB,
+          extractedAmountETB: input.extractedAmountETB,
+          transactionCode: normalizedCode,
+          compactCode,
+          paymentMethod: input.paymentMethod.slice(0, 40),
+          paymentDetails: input.paymentDetails.slice(0, 240),
+          confidence: input.confidence,
+          duplicateDetected: false,
+          mismatchFlag: true,
+          screenshotDataUrl: cleanUrl,
+          screenshotProvider: providerVal,
+          status: 'Rejected',
+          adminNote: 'Unable to credit balance in Realtime Database.',
+          createdAtMs: nowMs,
+          reviewedAtMs: nowMs,
+          createdAt: rtdbServerTimestamp(),
+          updatedAt: rtdbServerTimestamp(),
+        }).catch(() => {});
+        await remove(ref(rtdb, `txCodes/${compactCode}`)).catch(() => {});
         throw new Error('Unable to credit deposit balance in Realtime Database.');
       }
 
       const presenceSnap = await get(ref(rtdb, `lobbyPresence/${input.user.id}`));
       const updates: Record<string, unknown> = {
-        [`txCodes/${compactCode}`]: {
-          depositId: depId,
-          userId: input.user.id,
-          referenceId: compactCode,
-          status: 'Verified',
-          createdAt: rtdbServerTimestamp(),
-          updatedAt: rtdbServerTimestamp(),
-        },
+        [`txCodes/${compactCode}/status`]: 'Verified',
+        [`txCodes/${compactCode}/updatedAt`]: rtdbServerTimestamp(),
         [`deposits/${depId}`]: {
           id: depId,
           userId: input.user.id,
@@ -866,7 +933,7 @@ export async function submitDepositRtdb(input: {
       };
 
       for (const s of smsCandidates) {
-        if (s.compactRef === compactCode) {
+        if (doesSmsRecordMatchRef(s, normalizedCode)) {
           updates[`${s.source}/${s.id}/matched`] = true;
           updates[`${s.source}/${s.id}/matchedDepositId`] = depId;
           updates[`${s.source}/${s.id}/updatedAt`] = rtdbServerTimestamp();
@@ -964,15 +1031,25 @@ export async function submitDepositRtdb(input: {
       };
     }
 
-    const updates: Record<string, unknown> = {
-      [`txCodes/${compactCode}`]: {
+    // Atomically reserve pending lock while server /api/deposits/firebase-notify verifies any unindexed/pending SMS records
+    let pendingLockTaken = false;
+    const pendingLockTx = await runTransaction(ref(rtdb, `txCodes/${compactCode}`), (current) => {
+      if (current !== null) return;
+      pendingLockTaken = true;
+      return {
         depositId: depId,
         userId: input.user.id,
         referenceId: compactCode,
         status: 'Pending Review',
         createdAt: rtdbServerTimestamp(),
         updatedAt: rtdbServerTimestamp(),
-      },
+      };
+    });
+    if (!pendingLockTx.committed || !pendingLockTaken) {
+      throw new Error('This CBE / Telebirr Transaction ID has already been used.');
+    }
+
+    const updates: Record<string, unknown> = {
       [`deposits/${depId}`]: {
         id: depId,
         userId: input.user.id,
@@ -1064,7 +1141,9 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
     );
     const txUsedByOther =
       txCodeSnap?.exists() && (await isTxCodeEntryActiveRtdb(txCodeSnap.val(), deposit.id));
-    const alreadyMatchedSms = smsCandidates.some((s) => s.matched && s.compactRef === compactCode);
+    const alreadyMatchedSms = smsCandidates.some(
+      (s) => s.matched && doesSmsRecordMatchRef(s, deposit.transactionCode)
+    );
 
     if (otherVerified || txUsedByOther || alreadyMatchedSms) {
       const dupReason = 'This CBE / Telebirr Transaction ID has already been used.';
@@ -1110,6 +1189,8 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
         smsChannel: candidate.channel,
         smsRef: candidate.referenceId,
         smsAmount: candidate.amount,
+        smsCandidateRefs: candidate.candidateCompactRefs,
+        smsRawText: candidate.rawText,
         deposit,
       });
       if (!check.ok) {
@@ -1126,8 +1207,33 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
       const nowMs = Date.now();
       const displayChannel = candidate.channel === 'Unknown' ? 'Bank' : candidate.channel;
       const autoNote = `Auto-approved via ${displayChannel} SMS (${candidate.referenceId || deposit.transactionCode})`;
-      let claimed = false;
 
+      // Atomic txCodes claim BEFORE crediting balance
+      let txLockClaimed = false;
+      const lockTx = await runTransaction(ref(rtdb, `txCodes/${compactCode}`), (current) => {
+        if (current && typeof current === 'object') {
+          const rec = current as Record<string, unknown>;
+          if (rec.status === 'Verified' || rec.depositId !== deposit.id) {
+            return;
+          }
+        }
+        txLockClaimed = true;
+        return {
+          depositId: deposit.id,
+          userId: deposit.userId,
+          referenceId: compactCode,
+          status: 'Verified',
+          createdAt: (current as Record<string, unknown> | null)?.createdAt ?? nowMs,
+          updatedAt: rtdbServerTimestamp(),
+        };
+      });
+
+      if (!lockTx.committed || !txLockClaimed) {
+        const dupReason = 'This CBE / Telebirr Transaction ID has already been used.';
+        return { matched: false, rejected: true, duplicate: true, mismatchReason: dupReason };
+      }
+
+      let claimed = false;
       const depTx = await runTransaction(ref(rtdb, `deposits/${deposit.id}`), (current) => {
         if (!current || typeof current !== 'object') return current;
         const d = current as Record<string, unknown>;
@@ -1167,14 +1273,6 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
 
       const ledId = makeDocId('led');
       const updates: Record<string, unknown> = {
-        [`txCodes/${compactCode}`]: {
-          depositId: deposit.id,
-          userId: deposit.userId,
-          referenceId: compactCode,
-          status: 'Verified',
-          createdAt: nowMs,
-          updatedAt: rtdbServerTimestamp(),
-        },
         [`ledger/${ledId}`]: {
           id: ledId,
           userId: deposit.userId,
@@ -1192,7 +1290,7 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
       };
 
       for (const s of smsCandidates) {
-        if (s.compactRef === compactCode) {
+        if (doesSmsRecordMatchRef(s, deposit.transactionCode)) {
           updates[`${s.source}/${s.id}/matched`] = true;
           updates[`${s.source}/${s.id}/matchedDepositId`] = deposit.id;
           updates[`${s.source}/${s.id}/updatedAt`] = rtdbServerTimestamp();
@@ -1256,6 +1354,69 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
   } catch (err) {
     console.warn('RTDB deposit reconciliation notice:', err instanceof Error ? err.message : String(err));
     return { matched: false };
+  }
+}
+
+export async function rejectUnmatchedDepositRtdb(
+  deposit: DepositRecord,
+  reason = 'Transaction ID not found in received bank SMS records.'
+): Promise<{ rejected: boolean; reason: string }> {
+  if (!rtdb || deposit.status !== 'Pending Review') {
+    return { rejected: false, reason };
+  }
+  const compactCode = compactTransactionRef(deposit.transactionCode);
+  const nowMs = Date.now();
+  const rejectNote = reason.slice(0, 240);
+
+  try {
+    let rejected = false;
+    const depTx = await runTransaction(ref(rtdb, `deposits/${deposit.id}`), (current) => {
+      if (!current || typeof current !== 'object') return current;
+      const d = current as Record<string, unknown>;
+      if (d.status !== 'Pending Review') return;
+      rejected = true;
+      return {
+        ...d,
+        status: 'Rejected',
+        mismatchFlag: true,
+        reviewedAtMs: nowMs,
+        adminNote: rejectNote,
+        updatedAt: rtdbServerTimestamp(),
+      };
+    });
+
+    if (!depTx.committed || !rejected) {
+      return { rejected: false, reason: rejectNote };
+    }
+
+    const ledId = makeDocId('led');
+    await set(ref(rtdb, `ledger/${ledId}`), {
+      id: ledId,
+      userId: deposit.userId,
+      type: 'deposit',
+      amountETB: 0,
+      description: `Deposit rejected (${deposit.transactionCode}): ${rejectNote}`.slice(0, 240),
+      status: 'Rejected',
+      createdAtMs: nowMs,
+      createdAt: rtdbServerTimestamp(),
+      updatedAt: rtdbServerTimestamp(),
+    });
+
+    if (compactCode.length >= 4) {
+      const txSnap = await get(ref(rtdb, `txCodes/${compactCode}`)).catch(() => null);
+      if (
+        txSnap?.exists() &&
+        (txSnap.val() as Record<string, unknown>).depositId === deposit.id &&
+        (txSnap.val() as Record<string, unknown>).status !== 'Verified'
+      ) {
+        await remove(ref(rtdb, `txCodes/${compactCode}`)).catch(() => {});
+      }
+    }
+
+    return { rejected: true, reason: rejectNote };
+  } catch (err) {
+    console.warn('RTDB rejectUnmatchedDepositRtdb notice:', err instanceof Error ? err.message : String(err));
+    return { rejected: false, reason: rejectNote };
   }
 }
 
@@ -1843,6 +2004,30 @@ export async function adminReviewDepositRtdb(
     const compactCode = compactTransactionRef(txCode);
 
     if (action === 'approve' && targetUserId) {
+      if (compactCode.length >= 4) {
+        let txClaimed = false;
+        const lockTx = await runTransaction(ref(rtdb, `txCodes/${compactCode}`), (current) => {
+          if (current && typeof current === 'object') {
+            const rec = current as Record<string, unknown>;
+            if (rec.status === 'Verified' || rec.depositId !== depositId) {
+              return;
+            }
+          }
+          txClaimed = true;
+          return {
+            depositId,
+            userId: targetUserId,
+            referenceId: compactCode,
+            status: 'Verified',
+            createdAt: (current as Record<string, unknown> | null)?.createdAt ?? nowMs,
+            updatedAt: rtdbServerTimestamp(),
+          };
+        });
+        if (!lockTx.committed || !txClaimed) {
+          throw new Error('This CBE / Telebirr Transaction ID has already been used.');
+        }
+      }
+
       let nextBal = 0;
       const userTx = await runTransaction(ref(rtdb, `users/${targetUserId}`), (current) => {
         if (!current || typeof current !== 'object') return current;
@@ -1872,16 +2057,6 @@ export async function adminReviewDepositRtdb(
             updatedAt: rtdbServerTimestamp(),
           },
         };
-        if (compactCode.length >= 4) {
-          updates[`txCodes/${compactCode}`] = {
-            depositId,
-            userId: targetUserId,
-            referenceId: compactCode,
-            status: 'Verified',
-            createdAt: nowMs,
-            updatedAt: rtdbServerTimestamp(),
-          };
-        }
         if (presenceSnap.exists()) {
           updates[`lobbyPresence/${targetUserId}/balanceETB`] = nextBal;
           updates[`lobbyPresence/${targetUserId}/updatedAt`] = rtdbServerTimestamp();
@@ -2221,7 +2396,7 @@ export async function ingestAndMatchSmsLogRtdb(input: {
 
     // Prevent duplicate transaction reference credits
     const alreadyMatchedSms = combinedSms.find(
-      (s) => s.matched && s.compactRef === compactRef
+      (s) => s.matched && doesSmsRecordMatchRef(s, normRef)
     );
     const alreadyVerifiedDep = allDepositEntries.find(
       ([, d]) =>

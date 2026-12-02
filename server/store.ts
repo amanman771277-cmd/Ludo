@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   compactTransactionRef,
+  doesSmsRecordMatchRef,
   parseBankSmsPayload,
   verifyDepositMatch,
 } from '../src/shared/smsParser.ts';
@@ -33,6 +34,7 @@ import type {
  *   (`matches/{matchId}`) or Firestore snapshot listeners (`onSnapshot`).
  */
 export const WITHDRAWAL_REFUND_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
+const NOT_FOUND_SMS_REASON = 'Transaction ID not found in received bank SMS records.';
 
 export class ClubStore {
   config: SystemConfig = {
@@ -574,7 +576,7 @@ export class ClubStore {
     // Duplicate transaction reference credit guard
     if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
       const existingMatchedSms = this.smsLogs.find(
-        (s) => s.matched && compactTransactionRef(s.referenceId) === compactRef
+        (s) => s.matched && doesSmsRecordMatchRef(s, cleanRef)
       );
       const existingVerifiedDeposit = this.deposits.find(
         (d) =>
@@ -623,11 +625,18 @@ export class ClubStore {
     let rejectedUser: UserProfile | null = null;
     let mismatchReason: string | undefined;
 
-    if (compactRef.length >= 4 && cleanRef !== 'UNREADABLE') {
+    if ((compactRef.length >= 4 && cleanRef !== 'UNREADABLE') || parsed.candidateCompactRefs.length > 0) {
       const pending = this.deposits.find(
         (d) =>
           d.status === 'Pending Review' &&
-          compactTransactionRef(d.transactionCode) === compactRef
+          doesSmsRecordMatchRef(
+            {
+              referenceId: parsed.referenceId,
+              candidateCompactRefs: parsed.candidateCompactRefs,
+              rawText: parsed.rawText,
+            },
+            d.transactionCode
+          )
       );
 
       if (pending) {
@@ -635,6 +644,8 @@ export class ClubStore {
           smsChannel: smsLog.channel,
           smsRef: smsLog.referenceId,
           smsAmount: smsLog.amount,
+          smsCandidateRefs: parsed.candidateCompactRefs,
+          smsRawText: smsLog.rawText,
           deposit: pending,
         });
 
@@ -710,11 +721,15 @@ export class ClubStore {
     };
   }
 
-  tryMatchNewDepositWithUnmatchedSms(deposit: DepositRecord): {
+  tryMatchNewDepositWithUnmatchedSms(
+    deposit: DepositRecord,
+    options?: { rejectIfNotFound?: boolean }
+  ): {
     matchedSms: SmsLogRecord | null;
     creditedUser: UserProfile | null;
     rejected?: boolean;
     duplicate?: boolean;
+    notFound?: boolean;
     mismatchReason?: string;
   } {
     if (deposit.status !== 'Pending Review') {
@@ -734,7 +749,7 @@ export class ClubStore {
           compactTransactionRef(d.transactionCode) === compactRef
       ) ||
       this.smsLogs.some(
-        (s) => s.matched && compactTransactionRef(s.referenceId) === compactRef
+        (s) => s.matched && doesSmsRecordMatchRef(s, deposit.transactionCode)
       );
     if (alreadyCredited) {
       const reason = 'Transaction reference has already been credited.';
@@ -768,6 +783,7 @@ export class ClubStore {
         smsChannel: smsLog.channel,
         smsRef: smsLog.referenceId,
         smsAmount: smsLog.amount,
+        smsRawText: smsLog.rawText,
         deposit,
       });
       if (!check.ok) {
@@ -833,6 +849,34 @@ export class ClubStore {
         creditedUser: null,
         rejected: true,
         mismatchReason: firstMismatchReason,
+      };
+    }
+
+    if (options?.rejectIfNotFound) {
+      deposit.status = 'Rejected';
+      deposit.mismatchFlag = true;
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = NOT_FOUND_SMS_REASON;
+      this.usedTransactionCodes.delete(deposit.transactionCode);
+      this.usedTransactionCodes.delete(compactRef);
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: deposit.userId,
+        type: 'deposit',
+        amountETB: 0,
+        description: `Deposit rejected (${deposit.transactionCode}): ${NOT_FOUND_SMS_REASON}`.slice(
+          0,
+          240
+        ),
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+      return {
+        matchedSms: null,
+        creditedUser: null,
+        rejected: true,
+        notFound: true,
+        mismatchReason: NOT_FOUND_SMS_REASON,
       };
     }
 

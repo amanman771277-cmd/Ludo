@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { Upload, ScanSearch, Clock, CheckCircle2, AlertTriangle, SendHorizontal, LogIn } from 'lucide-react';
+import {
+  Upload,
+  ScanSearch,
+  Clock,
+  CheckCircle2,
+  AlertTriangle,
+  SendHorizontal,
+  LogIn,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type {
   DepositRecord,
@@ -14,6 +24,8 @@ import { auth } from '../firebase';
 import {
   checkTxReferenceDuplicateInFirestore,
   createWithdrawalInFirestore,
+  reconcilePendingDepositInBackend,
+  rejectUnmatchedDepositInBackend,
   submitDepositInFirestore,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
@@ -79,6 +91,7 @@ export function WalletView({
   const [ocrResult, setOcrResult] = useState<OcrExtractionResult | null>(null);
   const [duplicateDetected, setDuplicateDetected] = useState(false);
   const [manualTxCode, setManualTxCode] = useState('');
+  const [showOptionalReceipt, setShowOptionalReceipt] = useState(false);
   const [submittingDeposit, setSubmittingDeposit] = useState(false);
   const [depositSuccess, setDepositSuccess] = useState<string | null>(null);
   const [depositConfirmedBanner, setDepositConfirmedBanner] = useState<string | null>(null);
@@ -181,7 +194,7 @@ export function WalletView({
   };
 
   useEffect(() => {
-    if (!authToken) return;
+    if (!user || (!authToken && user.authProvider !== 'google')) return;
     const trimmed = manualTxCode.trim();
     if (trimmed.length < 5) {
       setDuplicateDetected(false);
@@ -199,6 +212,7 @@ export function WalletView({
           return;
         }
 
+        if (!authToken) return;
         const res = await fetch(
           `/api/deposits/check-ref?code=${encodeURIComponent(trimmed)}`,
           {
@@ -219,7 +233,7 @@ export function WalletView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [authToken, manualTxCode, user?.authProvider]);
+  }, [authToken, manualTxCode, user]);
 
   if (!user || (!authToken && user.authProvider !== 'google')) {
     return (
@@ -463,6 +477,7 @@ export function WalletView({
           setUploadProvider(null);
           setOcrResult(null);
           setManualTxCode('');
+          setShowOptionalReceipt(false);
           setDuplicateDetected(false);
           return;
         }
@@ -483,6 +498,7 @@ export function WalletView({
         let rejectedImmediately = false;
         let duplicateImmediately = false;
         let mismatchReason: string | undefined;
+        let notifyCompleted = false;
 
         if (authToken) {
           try {
@@ -498,6 +514,7 @@ export function WalletView({
               body: JSON.stringify({
                 depositId: createdDeposit.id,
                 transactionCode: createdDeposit.transactionCode,
+                rejectIfNotFound: true,
                 ...(firebaseIdToken ? { firebaseIdToken } : {}),
               }),
             });
@@ -512,9 +529,27 @@ export function WalletView({
               rejectedImmediately = Boolean(notifyData.rejected);
               duplicateImmediately = Boolean(notifyData.duplicate);
               mismatchReason = notifyData.mismatchReason;
+              notifyCompleted = matchedImmediately || rejectedImmediately;
             }
           } catch {
-            // Non-fatal: background reconciler still processes matches
+            // Fall through to direct client RTDB reconciliation fallback
+          }
+        }
+
+        if (!notifyCompleted) {
+          const clientOutcome = await reconcilePendingDepositInBackend(createdDeposit);
+          if (clientOutcome.matched) {
+            matchedImmediately = true;
+          } else if (clientOutcome.rejected) {
+            rejectedImmediately = true;
+            duplicateImmediately = Boolean(clientOutcome.duplicate);
+            mismatchReason = clientOutcome.mismatchReason;
+          } else {
+            const rej = await rejectUnmatchedDepositInBackend(createdDeposit);
+            if (rej.rejected) {
+              rejectedImmediately = true;
+              mismatchReason = rej.reason;
+            }
           }
         }
 
@@ -545,6 +580,7 @@ export function WalletView({
         setUploadProvider(null);
         setOcrResult(null);
         setManualTxCode('');
+        setShowOptionalReceipt(false);
         setDuplicateDetected(false);
         return;
       }
@@ -857,86 +893,7 @@ export function WalletView({
               </select>
             </div>
 
-            {/* Upload Dropzone + Demo Receipt Triggers (Optional when entering Reference ID manually) */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="block text-xs font-medium text-[#CBD5CF]">
-                  {copy.wallet.uploadLabel}{' '}
-                  <span className="text-[#8E9F96]">{copy.wallet.optionalManualHint}</span>
-                </label>
-                {screenshotDataUrl && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScreenshotDataUrl('');
-                      setUploadedUrl('');
-                      setUploadProvider(null);
-                      setOcrResult(null);
-                      setOcrError(null);
-                    }}
-                    className="text-xs text-[#8E9F96] hover:text-[#FCA5A5] transition-colors cursor-pointer"
-                  >
-                    {copy.wallet.removeScreenshot}
-                  </button>
-                )}
-              </div>
-              <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-white/20 bg-[#0E1814] p-5 text-center hover:border-[#D4AF37]/60 transition-colors">
-                <Upload className="h-6 w-6 text-[#D4AF37]" />
-                <span className="mt-2 text-sm font-medium text-[#E5ECE8]">
-                  {copy.wallet.chooseFileHint}
-                </span>
-                <span className="mt-1 text-xs text-[#8E9F96]">
-                  {copy.wallet.ocrHint}
-                </span>
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={(e) => handleFileSelect(e.target.files?.[0])}
-                  className="hidden"
-                />
-              </label>
-            </div>
-
-            {screenshotDataUrl && (
-              <div className="space-y-3 rounded-xl border border-white/10 bg-[#0E1814] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3">
-                    <img
-                      src={uploadedUrl || screenshotDataUrl}
-                      alt={copy.wallet.receiptAttached}
-                      className="h-16 w-12 rounded border border-white/15 object-cover"
-                    />
-                    <div>
-                      <p className="text-xs font-semibold text-[#F3F6F4]">
-                        {uploadingImage
-                          ? copy.wallet.uploadingReceipt
-                          : uploadProvider === 'cloudinary'
-                            ? copy.wallet.uploadedCloudinary
-                            : copy.wallet.receiptAttached}
-                      </p>
-                      <p className="text-xs text-[#8E9F96]">
-                        {analyzing
-                          ? copy.wallet.extractingRef
-                          : ocrResult
-                            ? `${ocrResult.amountETB ? `${ocrResult.amountETB} ETB` : copy.wallet.amountManual} · ${tChannel(ocrResult.paymentMethod)}`
-                            : copy.wallet.clickScanHint}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={analyzing}
-                    onClick={handleAnalyzeScreenshot}
-                    className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <ScanSearch className="h-4 w-4" />
-                    {analyzing ? copy.wallet.scanningReceipt : copy.wallet.analyzeBtn}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Always-Visible Dedicated CBE / Telebirr Transaction Reference ID Input */}
+            {/* Primary Direct CBE / Telebirr Transaction Reference ID Input */}
             <div className="space-y-2">
               <label
                 htmlFor="cbe-telebirr-ref-input"
@@ -952,9 +909,16 @@ export function WalletView({
                 placeholder={copy.wallet.refInputPlaceholder}
                 value={manualTxCode}
                 onChange={(e) => {
-                  setManualTxCode(e.target.value.toUpperCase());
+                  const nextVal = e.target.value.toUpperCase();
+                  setManualTxCode(nextVal);
                   setDuplicateDetected(false);
-                  if (ocrError === copy.wallet.duplicateTxError) {
+                  const compact = nextVal.replace(/[\s-]+/g, '');
+                  if (compact.startsWith('FT')) {
+                    setPaymentMethod('Bank Transfer');
+                  } else if (compact.startsWith('CI') || compact.startsWith('TB') || /^R\d/.test(compact)) {
+                    setPaymentMethod('Telebirr');
+                  }
+                  if (ocrError) {
                     setOcrError(null);
                   }
                 }}
@@ -1037,6 +1001,106 @@ export function WalletView({
                   ? copy.wallet.uploadingScreenshot
                   : copy.wallet.submitDepositBtn}
             </button>
+
+            {/* Secondary Optional Receipt Screenshot + AI OCR */}
+            <div className="border-t border-white/10 pt-4">
+              <button
+                type="button"
+                onClick={() => setShowOptionalReceipt((prev) => !prev)}
+                className="flex w-full items-center justify-between text-xs font-medium text-[#A3B3AA] hover:text-[#F3F6F4] transition-colors cursor-pointer"
+              >
+                <span>
+                  {showOptionalReceipt || Boolean(screenshotDataUrl)
+                    ? copy.wallet.hideOptionalReceipt
+                    : copy.wallet.toggleOptionalReceipt}
+                </span>
+                {showOptionalReceipt || Boolean(screenshotDataUrl) ? (
+                  <ChevronUp className="h-4 w-4 shrink-0" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 shrink-0" />
+                )}
+              </button>
+
+              {(showOptionalReceipt || Boolean(screenshotDataUrl)) && (
+                <div className="mt-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-[#CBD5CF]">
+                      {copy.wallet.uploadLabel}{' '}
+                      <span className="text-[#8E9F96]">{copy.wallet.optionalManualHint}</span>
+                    </label>
+                    {screenshotDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScreenshotDataUrl('');
+                          setUploadedUrl('');
+                          setUploadProvider(null);
+                          setOcrResult(null);
+                          setOcrError(null);
+                        }}
+                        className="text-xs text-[#8E9F96] hover:text-[#FCA5A5] transition-colors cursor-pointer"
+                      >
+                        {copy.wallet.removeScreenshot}
+                      </button>
+                    )}
+                  </div>
+                  <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-white/20 bg-[#0E1814] p-4 text-center hover:border-[#D4AF37]/60 transition-colors">
+                    <Upload className="h-5 w-5 text-[#D4AF37]" />
+                    <span className="mt-1.5 text-xs font-medium text-[#E5ECE8]">
+                      {copy.wallet.chooseFileHint}
+                    </span>
+                    <span className="mt-1 text-[11px] text-[#8E9F96]">
+                      {copy.wallet.ocrHint}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => handleFileSelect(e.target.files?.[0])}
+                      className="hidden"
+                    />
+                  </label>
+
+                  {screenshotDataUrl && (
+                    <div className="space-y-3 rounded-xl border border-white/10 bg-[#0E1814] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-4">
+                        <div className="flex items-center gap-3">
+                          <img
+                            src={uploadedUrl || screenshotDataUrl}
+                            alt={copy.wallet.receiptAttached}
+                            className="h-16 w-12 rounded border border-white/15 object-cover"
+                          />
+                          <div>
+                            <p className="text-xs font-semibold text-[#F3F6F4]">
+                              {uploadingImage
+                                ? copy.wallet.uploadingReceipt
+                                : uploadProvider === 'cloudinary'
+                                  ? copy.wallet.uploadedCloudinary
+                                  : copy.wallet.receiptAttached}
+                            </p>
+                            <p className="text-xs text-[#8E9F96]">
+                              {analyzing
+                                ? copy.wallet.extractingRef
+                                : ocrResult
+                                  ? `${ocrResult.amountETB ? `${ocrResult.amountETB} ETB` : copy.wallet.amountManual} · ${tChannel(ocrResult.paymentMethod)}`
+                                  : copy.wallet.clickScanHint}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={analyzing}
+                          onClick={handleAnalyzeScreenshot}
+                          className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <ScanSearch className="h-4 w-4" />
+                          {analyzing ? copy.wallet.scanningReceipt : copy.wallet.analyzeBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </form>
 
           {/* Right Column: User Deposit Submissions */}

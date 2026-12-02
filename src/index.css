@@ -25,28 +25,34 @@
 
 @keyframes dice-tumble {
   0% {
-    transform: rotate(0deg) scale(1);
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
   }
   30% {
-    transform: rotate(-18deg) scale(1.08);
+    transform: translate3d(0, -2px, 0) rotate(-14deg) scale(1.08);
   }
   65% {
-    transform: rotate(16deg) scale(0.96);
+    transform: translate3d(0, 0, 0) rotate(12deg) scale(0.97);
   }
   100% {
-    transform: rotate(0deg) scale(1);
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+}
+
+@keyframes dice-rolling {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-10deg) scale(1.04);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0) rotate(10deg) scale(0.96);
   }
 }
 
 @keyframes token-hop {
-  0% {
-    transform: translateY(0px) scale(1);
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translateY(-3px) scale(1.08);
-  }
-  100% {
-    transform: translateY(0px) scale(1);
+    transform: translate3d(0, -3px, 0) scale(1.07);
   }
 }
 
@@ -55,7 +61,7 @@
     transform: translate3d(0, 0, 0) scale(1);
   }
   45% {
-    transform: translate3d(0, -26%, 0) scale(1.18);
+    transform: translate3d(0, -24%, 0) scale(1.16);
   }
   100% {
     transform: translate3d(0, 0, 0) scale(1);
@@ -67,7 +73,7 @@
     transform: translate3d(0, 0, 0) scale(1);
   }
   45% {
-    transform: translate3d(0, -26%, 0) scale(1.18);
+    transform: translate3d(0, -24%, 0) scale(1.16);
   }
   100% {
     transform: translate3d(0, 0, 0) scale(1);
@@ -133,46 +139,45 @@
 }
 
 .animate-dice-tumble {
-  animation: dice-tumble 280ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: dice-tumble 300ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-dice-rolling {
+  animation: dice-rolling 180ms ease-in-out infinite;
+  will-change: transform;
 }
 
 .animate-token-ready {
-  animation: token-hop 1s ease-in-out infinite;
-  will-change: transform;
+  animation: token-hop 900ms ease-in-out infinite;
 }
 
 .animate-pawn-hop-a {
-  animation: pawn-step-hop-a 105ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
+  animation: pawn-step-hop-a 135ms cubic-bezier(0.25, 0.85, 0.35, 1);
 }
 
 .animate-pawn-hop-b {
-  animation: pawn-step-hop-b 105ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
+  animation: pawn-step-hop-b 135ms cubic-bezier(0.25, 0.85, 0.35, 1);
 }
 
 .animate-stat-enter {
   animation: stat-card-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  will-change: transform, opacity;
 }
 
 .animate-victory-pop {
   animation: victory-pop 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  will-change: transform, opacity;
 }
 
 .animate-trophy-celebrate {
   animation: trophy-celebrate 1.8s cubic-bezier(0.22, 1, 0.36, 1) 180ms 2;
-  will-change: transform;
 }
 
 .animate-victory-shimmer {
   animation: victory-shimmer 1.15s cubic-bezier(0.16, 1, 0.3, 1) 120ms 1 both;
-  will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-dice-tumble,
+  .animate-dice-rolling,
   .animate-token-ready,
   .animate-pawn-hop-a,
   .animate-pawn-hop-b,

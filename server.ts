@@ -10,8 +10,10 @@ import { isSafeReceiptReference, uploadReceiptToCloudinary } from './server/clou
 import {
   checkTxRefUsedInRtdb,
   fetchSystemConfigFromFirebase,
+  findAndClaimSmsInRtdbForServerDeposit,
   ingestAndMatchSmsInRtdb,
   isRtdbBridgeReady,
+  NOT_FOUND_SMS_REASON,
   reconcileDepositWithUnmatchedSmsInRtdb,
   reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
@@ -27,7 +29,11 @@ import {
   calculateMatchEconomics,
   sanitizeCommissionRate,
 } from './src/shared/feeCalculator.ts';
-import { compactTransactionRef } from './src/shared/smsParser.ts';
+import {
+  compactTransactionRef,
+  doesSmsRecordMatchRef,
+  normalizeTransactionRef,
+} from './src/shared/smsParser.ts';
 import type {
   ChallengeInvite,
   DepositRecord,
@@ -315,7 +321,7 @@ function scheduleNoMoveAutoPass(match: MatchState, color: PlayerSeatColor) {
     ) {
       advanceTurn(match, nextColor);
     }
-  }, 1200);
+  }, 750);
   matchAutoPassTimers.set(match.id, timer);
 }
 
@@ -333,7 +339,7 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
     const now = Date.now();
     match.phase = 'MOVE';
     match.legalTokenIndices = [];
-    match.turnDeadline = now + 1200;
+    match.turnDeadline = now + 750;
     match.moveLog.unshift({
       id: `log_${crypto.randomBytes(3).toString('hex')}`,
       color,
@@ -362,7 +368,7 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
     });
     match.moveLog = match.moveLog.slice(0, 30);
     match.phase = 'MOVE';
-    match.turnDeadline = now + 1200;
+    match.turnDeadline = now + 750;
     broadcastMatchState(match);
     scheduleNoMoveAutoPass(match, color);
     return true;
@@ -395,7 +401,7 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
       ) {
         performServerMove(match, color, onlyToken);
       }
-    }, seat.isBot ? 650 : 500);
+    }, seat.isBot ? 320 : 280);
     matchAutoPassTimers.set(match.id, timer);
   } else if (seat.isBot) {
     const timer = setTimeout(() => {
@@ -406,7 +412,7 @@ function performServerRoll(match: MatchState, color: PlayerSeatColor): boolean {
           performServerMove(match, color, botToken);
         }
       }
-    }, 650);
+    }, 380);
     matchAutoPassTimers.set(match.id, timer);
   }
   return true;
@@ -524,7 +530,7 @@ function maybeScheduleBotAction(match: MatchState) {
     if (match.phase === 'ROLL' && match.currentTurn === activeSeat.color) {
       performServerRoll(match, activeSeat.color);
     }
-  }, 700);
+  }, 380);
 }
 
 function extractBearerToken(req: Request): string | undefined {
@@ -1019,12 +1025,6 @@ async function startServer() {
     res.json({ match });
   });
 
-  const normalizeTransactionRef = (raw: string): string =>
-    raw.trim().replace(/\s+/g, '').toUpperCase();
-
-  const compactTransactionRef = (raw: string): string =>
-    raw.trim().replace(/[\s-]+/g, '').toUpperCase();
-
   const isTransactionRefUsed = (rawCode: string, excludeDepositId?: string): boolean => {
     const normalized = normalizeTransactionRef(rawCode);
     const compact = compactTransactionRef(rawCode);
@@ -1039,6 +1039,17 @@ async function startServer() {
           return true;
         }
       }
+    }
+
+    if (
+      store.smsLogs.some(
+        (s) =>
+          s.matched &&
+          (!excludeDepositId || s.matchedDepositId !== excludeDepositId) &&
+          doesSmsRecordMatchRef(s, rawCode)
+      )
+    ) {
+      return true;
     }
 
     return store.deposits.some(
@@ -1246,8 +1257,128 @@ async function startServer() {
       createdAt: Date.now(),
     });
 
-    const reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit);
-    if (deposit.status !== 'Rejected') {
+    let reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit, {
+      rejectIfNotFound: false,
+    });
+
+    if (!reverseMatch.matchedSms && !reverseMatch.rejected && isRtdbBridgeReady()) {
+      const rtdbMatch = await findAndClaimSmsInRtdbForServerDeposit({
+        depositId: deposit.id,
+        userId: user.id,
+        transactionCode: deposit.transactionCode,
+        requestedAmountETB: deposit.requestedAmountETB,
+        paymentMethod: deposit.paymentMethod,
+      }).catch(() => null);
+
+      if (rtdbMatch?.duplicate) {
+        const reason = rtdbMatch.mismatchReason ?? DUPLICATE_TX_ERROR;
+        deposit.status = 'Rejected';
+        deposit.duplicateDetected = true;
+        deposit.mismatchFlag = true;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = reason.slice(0, 240);
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        reverseMatch = {
+          matchedSms: null,
+          creditedUser: null,
+          rejected: true,
+          duplicate: true,
+          mismatchReason: reason,
+        };
+      } else if (rtdbMatch?.rejected) {
+        const reason = rtdbMatch.mismatchReason ?? 'SMS details mismatch.';
+        deposit.status = 'Rejected';
+        deposit.mismatchFlag = true;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = reason.slice(0, 240);
+        store.usedTransactionCodes.delete(normalizedCode);
+        store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        reverseMatch = {
+          matchedSms: null,
+          creditedUser: null,
+          rejected: true,
+          mismatchReason: reason,
+        };
+      } else if (rtdbMatch?.matched && rtdbMatch.matchedSms) {
+        const matchedSms = rtdbMatch.matchedSms;
+        const displayChannel = matchedSms.channel === 'Unknown' ? 'Bank' : matchedSms.channel;
+        deposit.status = 'Verified';
+        deposit.mismatchFlag = false;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = `Auto-approved via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode})`;
+        store.usedTransactionCodes.add(normalizedCode);
+        store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+
+        user.balanceETB = Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
+        user.lastDepositAt = Date.now();
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: deposit.requestedAmountETB,
+          description: `Auto-verified deposit via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode}) · 2h cooldown started`,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        for (const s of store.smsLogs) {
+          if (doesSmsRecordMatchRef(s, deposit.transactionCode)) {
+            s.matched = true;
+            s.matchedDepositId = deposit.id;
+          }
+        }
+        reverseMatch = {
+          matchedSms,
+          creditedUser: user,
+        };
+      }
+    }
+
+    if (!reverseMatch.matchedSms && !reverseMatch.rejected) {
+      deposit.status = 'Rejected';
+      deposit.mismatchFlag = true;
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = NOT_FOUND_SMS_REASON;
+      store.usedTransactionCodes.delete(normalizedCode);
+      store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+      store.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        type: 'deposit',
+        amountETB: 0,
+        description: `Deposit rejected (${deposit.transactionCode}): ${NOT_FOUND_SMS_REASON}`.slice(
+          0,
+          240
+        ),
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+      reverseMatch = {
+        matchedSms: null,
+        creditedUser: null,
+        rejected: true,
+        notFound: true,
+        mismatchReason: NOT_FOUND_SMS_REASON,
+      };
+    }
+
+    if (deposit.status === 'Verified') {
       store.usedTransactionCodes.add(normalizedCode);
       store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
     }
@@ -1282,6 +1413,7 @@ async function startServer() {
       autoMatched: Boolean(reverseMatch.matchedSms),
       rejected: Boolean(reverseMatch.rejected),
       duplicate: Boolean(reverseMatch.duplicate),
+      notFound: Boolean(reverseMatch.notFound),
       mismatchReason: reverseMatch.mismatchReason,
     });
   });
@@ -1289,23 +1421,27 @@ async function startServer() {
   app.post('/api/deposits/firebase-notify', async (req, res) => {
     const user = requireSessionUser(req, res);
     if (!user) return;
-    const { depositId, transactionCode, firebaseIdToken } = (req.body ?? {}) as {
+    const body = (req.body ?? {}) as {
       depositId?: string;
       transactionCode?: string;
       firebaseIdToken?: string;
+      rejectIfNotFound?: boolean;
     };
+    const { depositId, transactionCode, firebaseIdToken } = body;
+    const rejectIfNotFound = body.rejectIfNotFound !== false;
     const cleanDepId = String(depositId ?? '').trim();
     if (!cleanDepId || !/^[a-zA-Z0-9_-]+$/.test(cleanDepId)) {
       res.status(400).json({ error: 'Valid depositId is required.' });
       return;
     }
 
-    const depCompact = transactionCode ? compactTransactionRef(transactionCode) : '';
+    const rawTxCode = String(transactionCode ?? '').trim();
+    const depCompact = rawTxCode ? compactTransactionRef(rawTxCode) : '';
     const extraSmsCandidates: SmsLogRecord[] = [];
     const seenCandidateIds = new Set<string>();
     for (const s of [...pendingFirebaseSmsLogs.values(), ...store.smsLogs]) {
       if (seenCandidateIds.has(s.id)) continue;
-      if (!depCompact || compactTransactionRef(s.referenceId) === depCompact) {
+      if (!rawTxCode || doesSmsRecordMatchRef(s, rawTxCode)) {
         seenCandidateIds.add(s.id);
         extraSmsCandidates.push(s);
       }
@@ -1315,6 +1451,7 @@ async function startServer() {
       matched: boolean;
       rejected?: boolean;
       duplicate?: boolean;
+      notFound?: boolean;
       creditedUserId?: string;
       amountETB?: number;
       mismatchReason?: string;
@@ -1322,35 +1459,38 @@ async function startServer() {
     } | null = null;
 
     if (isRtdbBridgeReady()) {
-      outcome = await reconcileDepositWithUnmatchedSmsInRtdb(
-        cleanDepId,
-        extraSmsCandidates
-      ).catch(() => null);
+      outcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId, extraSmsCandidates, {
+        rejectIfNotFound,
+      }).catch(() => null);
     }
 
     if (!outcome && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
       outcome = await reconcileDepositWithUserTokenInRtdb({
         depositId: cleanDepId,
-        transactionCode: String(transactionCode ?? ''),
+        transactionCode: rawTxCode,
         firebaseIdToken: firebaseIdToken.trim(),
         extraSmsCandidates,
+        rejectIfNotFound,
       }).catch(() => null);
     }
 
     const matched = Boolean(outcome?.matched);
     const rejected = Boolean(outcome?.rejected);
     const duplicate = Boolean(outcome?.duplicate);
+    const notFound = Boolean(outcome?.notFound);
     const mismatchReason = outcome?.mismatchReason;
 
     if (matched) {
       if (depCompact) {
+        store.usedTransactionCodes.add(normalizeTransactionRef(rawTxCode));
+        store.usedTransactionCodes.add(depCompact);
         for (const s of pendingFirebaseSmsLogs.values()) {
-          if (compactTransactionRef(s.referenceId) === depCompact) {
+          if (doesSmsRecordMatchRef(s, rawTxCode)) {
             pendingFirebaseSmsLogs.delete(s.id);
           }
         }
         for (const s of store.smsLogs) {
-          if (compactTransactionRef(s.referenceId) === depCompact) {
+          if (doesSmsRecordMatchRef(s, rawTxCode)) {
             s.matched = true;
             s.matchedDepositId = cleanDepId;
           }
@@ -1358,15 +1498,15 @@ async function startServer() {
       }
       if (outcome?.creditedUserId) {
         sendToUser(outcome.creditedUserId, 'wallet:updated', {
-          notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${String(transactionCode ?? '')}).`,
+          notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${rawTxCode}).`,
         });
       }
       broadcastAdminDashboard();
     } else if (rejected) {
       broadcastAdminDashboard();
-    } else if (depCompact) {
+    } else if (rawTxCode) {
       const candidate = extraSmsCandidates.find(
-        (s) => !s.matched && compactTransactionRef(s.referenceId) === depCompact
+        (s) => !s.matched && doesSmsRecordMatchRef(s, rawTxCode)
       );
       if (candidate) {
         for (const client of clients) {
@@ -1382,6 +1522,7 @@ async function startServer() {
       matched,
       rejected,
       duplicate,
+      notFound,
       mismatchReason,
     });
   });

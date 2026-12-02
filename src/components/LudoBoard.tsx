@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Star } from 'lucide-react';
 import {
   getTokenCoord,
@@ -55,7 +55,7 @@ const PIN_PALETTES: Record<
   },
 };
 
-function LudoMapPin({
+const LudoMapPin = memo(function LudoMapPin({
   color,
   isLegal,
   isFinished,
@@ -72,9 +72,7 @@ function LudoMapPin({
   return (
     <svg
       viewBox="0 0 44 44"
-      className={`h-full w-full drop-shadow-[0_2px_3px_rgba(0,0,0,0.45)] ${
-        isLegal ? 'drop-shadow-[0_0_6px_rgba(250,204,21,0.95)]' : ''
-      } ${isFinished ? 'opacity-90 scale-90' : ''}`}
+      className={`h-full w-full ${isFinished ? 'opacity-90 scale-90' : ''}`}
       aria-hidden="true"
     >
       <defs>
@@ -134,7 +132,7 @@ function LudoMapPin({
       <circle cx="22" cy="16.5" r="2.9" fill={palette.main} />
     </svg>
   );
-}
+});
 
 interface CellStyle {
   bg: string;
@@ -250,8 +248,200 @@ const IDLE_YARD_PINS: Array<{ color: 'green' | 'blue'; row: number; col: number 
   { color: 'blue', row: 12.25, col: 12.25 },
 ];
 
-const STEP_INTERVAL_MS = 105;
-const LANDING_SETTLE_MS = 115;
+const TRACK_CELLS: Array<{ row: number; col: number }> = (() => {
+  const cells: Array<{ row: number; col: number }> = [];
+  for (let r = 0; r < 15; r++) {
+    for (let c = 0; c < 15; c++) {
+      const inTopLeft = r < 6 && c < 6;
+      const inTopRight = r < 6 && c >= 9;
+      const inBottomLeft = r >= 9 && c < 6;
+      const inBottomRight = r >= 9 && c >= 9;
+      const inCenter = r >= 6 && r <= 8 && c >= 6 && c <= 8;
+      if (!inTopLeft && !inTopRight && !inBottomLeft && !inBottomRight && !inCenter) {
+        cells.push({ row: r, col: c });
+      }
+    }
+  }
+  return cells;
+})();
+
+const StaticLudoGrid = memo(function StaticLudoGrid({
+  currentTurn,
+  isFinished,
+  redName,
+  yellowName,
+  greenLabel,
+  blueLabel,
+  homeLabel,
+}: {
+  currentTurn: PlayerSeatColor;
+  isFinished: boolean;
+  redName: string;
+  yellowName: string;
+  greenLabel: string;
+  blueLabel: string;
+  homeLabel: string;
+}) {
+  return (
+    <>
+      <div
+        style={{
+          gridTemplateColumns: 'repeat(15, minmax(0, 1fr))',
+          gridTemplateRows: 'repeat(15, minmax(0, 1fr))',
+        }}
+        className="grid h-full w-full overflow-hidden rounded-lg bg-[#FFFFFF]"
+      >
+        {/* Top-Left Quadrant: GREEN */}
+        <div
+          style={{ gridColumn: '1 / span 6', gridRow: '1 / span 6' }}
+          className="relative bg-[#00A651] p-[16.6667%] shadow-[inset_0_0_0_1px_#166534]"
+        >
+          <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(20,83,45,0.28)]">
+            <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+            <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+            <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+            <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
+          </div>
+          <span className="pointer-events-none absolute bottom-1 left-2 text-[10px] font-bold text-white/85">
+            {greenLabel}
+          </span>
+        </div>
+
+        {/* Top-Right Quadrant: YELLOW (Player 2 Active) */}
+        <div
+          style={{ gridColumn: '10 / span 6', gridRow: '1 / span 6' }}
+          className={`relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309] ${
+            currentTurn === 'yellow' && !isFinished ? 'ring-4 ring-inset ring-white' : ''
+          }`}
+        >
+          <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(146,64,14,0.28)]">
+            <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+            <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+            <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+            <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
+          </div>
+          <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-[#451A03]">
+            {yellowName}
+          </span>
+        </div>
+
+        {/* Bottom-Left Quadrant: RED (Player 1 Active) */}
+        <div
+          style={{ gridColumn: '1 / span 6', gridRow: '10 / span 6' }}
+          className={`relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B] ${
+            currentTurn === 'red' && !isFinished ? 'ring-4 ring-inset ring-white' : ''
+          }`}
+        >
+          <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(127,29,29,0.28)]">
+            <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+            <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+            <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+            <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
+          </div>
+          <span className="pointer-events-none absolute bottom-1 left-2 right-2 truncate text-[10px] font-bold text-white">
+            {redName}
+          </span>
+        </div>
+
+        {/* Bottom-Right Quadrant: BLUE */}
+        <div
+          style={{ gridColumn: '10 / span 6', gridRow: '10 / span 6' }}
+          className="relative bg-[#0077E6] p-[16.6667%] shadow-[inset_0_0_0_1px_#1E40AF]"
+        >
+          <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(30,58,138,0.28)]">
+            <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+            <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+            <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+            <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
+          </div>
+          <span className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-bold text-white/85">
+            {blueLabel}
+          </span>
+        </div>
+
+        {/* Center 3x3 Home Goal Triangles */}
+        <div
+          style={{ gridColumn: '7 / span 3', gridRow: '7 / span 3' }}
+          className="relative bg-white shadow-[inset_0_0_0_0.5px_#94A3B8]"
+        >
+          <svg viewBox="0 0 100 100" className="h-full w-full">
+            <polygon points="0,0 50,50 0,100" fill="#00A651" stroke="#FFFFFF" strokeWidth="1.5" />
+            <polygon points="0,0 100,0 50,50" fill="#F5B700" stroke="#FFFFFF" strokeWidth="1.5" />
+            <polygon points="100,0 100,100 50,50" fill="#0077E6" stroke="#FFFFFF" strokeWidth="1.5" />
+            <polygon points="0,100 100,100 50,50" fill="#EF233C" stroke="#FFFFFF" strokeWidth="1.5" />
+            <circle cx="50" cy="50" r="14.5" fill="#FFFFFF" stroke="#334155" strokeWidth="2" />
+            <text
+              x="50"
+              y="53.5"
+              textAnchor="middle"
+              fill="#0F172A"
+              fontSize="8.2"
+              fontWeight="800"
+              fontFamily="Outfit, 'Noto Sans Ethiopic', sans-serif"
+            >
+              {homeLabel}
+            </text>
+          </svg>
+        </div>
+
+        {/* 72 Crisp White & Colored Track Cells */}
+        {TRACK_CELLS.map(({ row, col }) => {
+          const styling = getCellStyling(row, col);
+          return (
+            <div
+              key={`${row}-${col}`}
+              style={{ gridColumn: col + 1, gridRow: row + 1 }}
+              className={`relative flex items-center justify-center shadow-[inset_0_0_0_0.5px_#94A3B8] ${styling.bg}`}
+            >
+              {styling.isStar && (
+                <Star
+                  className={`h-4 w-4 ${styling.starColor ?? 'text-[#64748B]'}`}
+                  strokeWidth={2.2}
+                />
+              )}
+              {styling.entryArrow && (
+                <DirectionalArrow
+                  dir={styling.entryArrow.dir}
+                  className={`h-4 w-4 ${styling.entryArrow.color}`}
+                />
+              )}
+              {styling.startArrow && (
+                <span className="pointer-events-none absolute bottom-0.5 right-0.5 opacity-65">
+                  <DirectionalArrow
+                    dir={styling.startArrow.dir}
+                    className="h-2.5 w-2.5 text-white"
+                  />
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Classic Decorative Idle Green & Blue Pawns Centered in Their Slots */}
+      <div className="pointer-events-none absolute inset-0 overflow-visible">
+        {IDLE_YARD_PINS.map((idle, idx) => (
+          <div
+            key={`idle-${idle.color}-${idx}`}
+            style={{
+              width: '6.666667%',
+              height: '6.666667%',
+              transform: `translate3d(${idle.col * 100}%, ${idle.row * 100}%, 0)`,
+            }}
+            className="pointer-events-none absolute left-0 top-0 z-10 p-[0.45%] opacity-90"
+          >
+            <div className="h-full w-full p-[6.5%]">
+              <LudoMapPin color={idle.color} isLegal={false} isFinished={false} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+});
+
+const STEP_INTERVAL_MS = 135;
+const LANDING_SETTLE_MS = 160;
 
 export function LudoBoard({
   match,
@@ -325,7 +515,7 @@ export function LudoBoard({
     setIsSteppingAnim(true);
     onAnimatingChangeRef.current?.(true);
 
-    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let stepTimerId: ReturnType<typeof setTimeout> | null = null;
     let settleTimerId: ReturnType<typeof setTimeout> | null = null;
     let rafId: number | null = null;
     let disposed = false;
@@ -402,9 +592,9 @@ export function LudoBoard({
     };
 
     const finishStepping = () => {
-      if (intervalId) {
-        clearInterval(intervalId);
-        intervalId = null;
+      if (stepTimerId) {
+        clearTimeout(stepTimerId);
+        stepTimerId = null;
       }
       settleTimerId = setTimeout(() => {
         if (disposed) return;
@@ -415,24 +605,27 @@ export function LudoBoard({
 
     rafId = requestAnimationFrame(() => {
       if (disposed) return;
-      const moreSteps = executeOneTick();
-      if (!moreSteps) {
-        finishStepping();
-        return;
-      }
-      intervalId = setInterval(() => {
+      let nextTickAt = performance.now();
+
+      const runScheduledTick = () => {
         if (disposed) return;
-        const stillMore = executeOneTick();
-        if (!stillMore) {
+        const moreSteps = executeOneTick();
+        if (!moreSteps) {
           finishStepping();
+          return;
         }
-      }, STEP_INTERVAL_MS);
+        nextTickAt += STEP_INTERVAL_MS;
+        const delay = Math.max(16, nextTickAt - performance.now());
+        stepTimerId = setTimeout(runScheduledTick, delay);
+      };
+
+      runScheduledTick();
     });
 
     return () => {
       disposed = true;
       if (rafId !== null) cancelAnimationFrame(rafId);
-      if (intervalId) clearInterval(intervalId);
+      if (stepTimerId) clearTimeout(stepTimerId);
       if (settleTimerId) clearTimeout(settleTimerId);
     };
   }, [match.id, redTokensKey, yellowTokensKey]);
@@ -517,188 +710,22 @@ export function LudoBoard({
       (Number(b.isStepping) * 2 + Number(b.isLegal))
   );
 
-  const trackCells: Array<{ row: number; col: number }> = [];
-  for (let r = 0; r < 15; r++) {
-    for (let c = 0; c < 15; c++) {
-      const inTopLeft = r < 6 && c < 6;
-      const inTopRight = r < 6 && c >= 9;
-      const inBottomLeft = r >= 9 && c < 6;
-      const inBottomRight = r >= 9 && c >= 9;
-      const inCenter = r >= 6 && r <= 8 && c >= 6 && c <= 8;
-      if (!inTopLeft && !inTopRight && !inBottomLeft && !inBottomRight && !inCenter) {
-        trackCells.push({ row: r, col: c });
-      }
-    }
-  }
-
   return (
     <div className="relative mx-auto w-full max-w-[min(100%,max(280px,calc(100dvh-290px)))] lg:max-w-[580px] aspect-square rounded-2xl border-[3px] sm:border-4 border-[#D4AF37]/75 bg-[#1B140C] p-1.5 sm:p-2.5 shadow-[0_24px_60px_rgba(0,0,0,0.75)]">
       {/* Outer border sits outside the shared 15x15 coordinate space so grid and overlay align 1:1 */}
       <div className="relative h-full w-full rounded-lg ring-2 ring-[#334155]">
-        {/* Classic 15x15 Bright Ludo Grid (zero layout borders on grid root so tracks = exact 100%/15) */}
-        <div
-          style={{
-            gridTemplateColumns: 'repeat(15, minmax(0, 1fr))',
-            gridTemplateRows: 'repeat(15, minmax(0, 1fr))',
-          }}
-          className="grid h-full w-full overflow-hidden rounded-lg bg-[#FFFFFF]"
-        >
-          {/* Top-Left Quadrant: GREEN */}
-          <div
-            style={{ gridColumn: '1 / span 6', gridRow: '1 / span 6' }}
-            className="relative bg-[#00A651] p-[16.6667%] shadow-[inset_0_0_0_1px_#166534]"
-          >
-            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(20,83,45,0.28)]">
-              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
-              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
-              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
-              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
-            </div>
-            <span className="pointer-events-none absolute bottom-1 left-2 text-[10px] font-bold text-white/85">
-              {copy.arena.greenLabel}
-            </span>
-          </div>
+        <StaticLudoGrid
+          currentTurn={match.currentTurn}
+          isFinished={match.phase === 'FINISHED'}
+          redName={match.players?.red?.displayName ?? copy.arena.redLabel}
+          yellowName={match.players?.yellow?.displayName ?? copy.arena.yellowLabel}
+          greenLabel={copy.arena.greenLabel}
+          blueLabel={copy.arena.blueLabel}
+          homeLabel={copy.arena.homeLabel}
+        />
 
-          {/* Top-Right Quadrant: YELLOW (Player 2 Active) */}
-          <div
-            style={{ gridColumn: '10 / span 6', gridRow: '1 / span 6' }}
-            className={`relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309] transition-shadow ${
-              match.currentTurn === 'yellow' && match.phase !== 'FINISHED'
-                ? 'ring-4 ring-inset ring-white'
-                : ''
-            }`}
-          >
-            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(146,64,14,0.28)]">
-              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
-              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
-              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
-              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
-            </div>
-            <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-[#451A03]">
-              {match.players?.yellow?.displayName ?? copy.arena.yellowLabel}
-            </span>
-          </div>
-
-          {/* Bottom-Left Quadrant: RED (Player 1 Active) */}
-          <div
-            style={{ gridColumn: '1 / span 6', gridRow: '10 / span 6' }}
-            className={`relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B] transition-shadow ${
-              match.currentTurn === 'red' && match.phase !== 'FINISHED'
-                ? 'ring-4 ring-inset ring-white'
-                : ''
-            }`}
-          >
-            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(127,29,29,0.28)]">
-              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
-              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
-              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
-              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
-            </div>
-            <span className="pointer-events-none absolute bottom-1 left-2 right-2 truncate text-[10px] font-bold text-white">
-              {match.players?.red?.displayName ?? copy.arena.redLabel}
-            </span>
-          </div>
-
-          {/* Bottom-Right Quadrant: BLUE */}
-          <div
-            style={{ gridColumn: '10 / span 6', gridRow: '10 / span 6' }}
-            className="relative bg-[#0077E6] p-[16.6667%] shadow-[inset_0_0_0_1px_#1E40AF]"
-          >
-            <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(30,58,138,0.28)]">
-              <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
-              <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
-              <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
-              <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
-            </div>
-            <span className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-bold text-white/85">
-              {copy.arena.blueLabel}
-            </span>
-          </div>
-
-          {/* Center 3x3 Home Goal Triangles */}
-          <div
-            style={{ gridColumn: '7 / span 3', gridRow: '7 / span 3' }}
-            className="relative bg-white shadow-[inset_0_0_0_0.5px_#94A3B8]"
-          >
-            <svg viewBox="0 0 100 100" className="h-full w-full">
-              {/* Green Left Triangle */}
-              <polygon points="0,0 50,50 0,100" fill="#00A651" stroke="#FFFFFF" strokeWidth="1.5" />
-              {/* Yellow Top Triangle */}
-              <polygon points="0,0 100,0 50,50" fill="#F5B700" stroke="#FFFFFF" strokeWidth="1.5" />
-              {/* Blue Right Triangle */}
-              <polygon points="100,0 100,100 50,50" fill="#0077E6" stroke="#FFFFFF" strokeWidth="1.5" />
-              {/* Red Bottom Triangle */}
-              <polygon points="0,100 100,100 50,50" fill="#EF233C" stroke="#FFFFFF" strokeWidth="1.5" />
-              {/* Center Crown Crest */}
-              <circle cx="50" cy="50" r="14.5" fill="#FFFFFF" stroke="#334155" strokeWidth="2" />
-              <text
-                x="50"
-                y="53.5"
-                textAnchor="middle"
-                fill="#0F172A"
-                fontSize="8.2"
-                fontWeight="800"
-                fontFamily="Outfit, 'Noto Sans Ethiopic', sans-serif"
-              >
-                {copy.arena.homeLabel}
-              </text>
-            </svg>
-          </div>
-
-          {/* 72 Crisp White & Colored Track Cells (inset shadow lines keep cell dimensions exact) */}
-          {trackCells.map(({ row, col }) => {
-            const styling = getCellStyling(row, col);
-            return (
-              <div
-                key={`${row}-${col}`}
-                style={{ gridColumn: col + 1, gridRow: row + 1 }}
-                className={`relative flex items-center justify-center shadow-[inset_0_0_0_0.5px_#94A3B8] ${styling.bg}`}
-              >
-                {styling.isStar && (
-                  <Star
-                    className={`h-4 w-4 ${styling.starColor ?? 'text-[#64748B]'}`}
-                    strokeWidth={2.2}
-                  />
-                )}
-                {styling.entryArrow && (
-                  <DirectionalArrow
-                    dir={styling.entryArrow.dir}
-                    className={`h-4 w-4 ${styling.entryArrow.color}`}
-                  />
-                )}
-                {styling.startArrow && (
-                  <span className="pointer-events-none absolute bottom-0.5 right-0.5 opacity-65">
-                    <DirectionalArrow
-                      dir={styling.startArrow.dir}
-                      className="h-2.5 w-2.5 text-white"
-                    />
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Map-Pin Pawns Layer (1:1 GPU translate3d overlay over the 15x15 grid) */}
+        {/* Active Interactive Red & Yellow Map-Pin Pawns Animated Step-by-Step via GPU translate3d */}
         <div className="pointer-events-none absolute inset-0 overflow-visible">
-          {/* Classic Decorative Idle Green & Blue Pawns Centered in Their Slots */}
-          {IDLE_YARD_PINS.map((idle, idx) => (
-            <div
-              key={`idle-${idle.color}-${idx}`}
-              style={{
-                width: '6.666667%',
-                height: '6.666667%',
-                transform: `translate3d(${idle.col * 100}%, ${idle.row * 100}%, 0)`,
-              }}
-              className="pointer-events-none absolute left-0 top-0 z-10 p-[0.45%] opacity-90"
-            >
-              <div className="h-full w-full p-[6.5%]">
-                <LudoMapPin color={idle.color} isLegal={false} isFinished={false} />
-              </div>
-            </div>
-          ))}
-
-          {/* Active Interactive Red & Yellow Map-Pin Pawns Animated Step-by-Step via GPU translate3d */}
           {tokenItems.map((tok) => {
             const hopClass =
               tok.hopCount > 0
@@ -714,8 +741,8 @@ export function LudoBoard({
                   width: '6.666667%',
                   height: '6.666667%',
                   transform: `translate3d(${(tok.col + tok.offsetXCells) * 100}%, ${(tok.row + tok.offsetYCells) * 100}%, 0)`,
-                  transition: 'transform 105ms cubic-bezier(0.22, 1, 0.36, 1)',
-                  willChange: 'transform',
+                  transition: 'transform 135ms cubic-bezier(0.25, 0.85, 0.35, 1)',
+                  willChange: tok.isStepping ? 'transform' : 'auto',
                 }}
                 className={`pointer-events-none absolute left-0 top-0 ${
                   tok.isStepping ? 'z-50' : tok.isLegal ? 'z-40' : 'z-20'
