@@ -79,6 +79,13 @@
         ".write": "auth != null && (!data.exists() || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
       }
     },
+    "auditLogs": {
+      ".indexOn": ["telegramId", "transactionId", "userId", "createdAtMs"],
+      ".read": "auth != null && ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799')",
+      "$audId": {
+        ".write": "auth != null && ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799')"
+      }
+    },
     "challenges": {
       "$toUid": {
         ".read": "auth != null && auth.uid == $toUid",

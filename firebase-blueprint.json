@@ -23,6 +23,9 @@
         "displayName": { "type": "string", "minLength": 2, "maxLength": 60 },
         "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
         "phoneNumber": { "type": "string", "minLength": 9, "maxLength": 20, "pattern": "^[0-9]{9,15}$" },
+        "authProvider": { "type": "string", "enum": ["google", "local", "telegram"] },
+        "telegramId": { "type": "string", "minLength": 5, "maxLength": 32, "pattern": "^[0-9]{5,20}$" },
+        "telegramUsername": { "type": "string", "minLength": 1, "maxLength": 64 },
         "isAdmin": { "type": "boolean" },
         "balanceETB": { "type": "number" },
         "lockedStakeETB": { "type": "number" },
@@ -278,6 +281,37 @@
         "lastActiveAtMs",
         "updatedAt"
       ]
+    },
+    "DepositAuditLog": {
+      "title": "DepositAuditLog",
+      "description": "Audit log linking verified or rejected deposits with Telegram ID, user name, amount, and transaction reference ID",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "telegramId": { "type": "string", "maxLength": 32 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "depositId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "amount": { "type": "number" },
+        "transactionId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Verified", "Rejected"] },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "name",
+        "amount",
+        "transactionId",
+        "channel",
+        "status",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -300,6 +334,10 @@
     "/deposits/{depositId}": {
       "schema": { "$ref": "#/entities/Deposit" },
       "description": "Player deposit requests pending OCR/SMS or manual admin verification"
+    },
+    "/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/DepositAuditLog" },
+      "description": "Admin-readable deposit audit trail matching Telegram ID, name, amount, and transaction ID"
     },
     "/withdrawals/{withdrawalId}": {
       "schema": { "$ref": "#/entities/Withdrawal" },

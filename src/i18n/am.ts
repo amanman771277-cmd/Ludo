@@ -527,6 +527,9 @@ export const amCopy: AppCopy = {
     smsDuplicateBlocked: 'ተደጋጋሚ Ref — ቀድሞ ተዛምዶ ተከፍሏል',
     smsMismatchPrefix: 'የSMS መረጃ አልተመሳሰለም፡',
     smsFailedMsg: 'SMS መመዝገብ አልተቻለም።',
+    auditLogTitle: 'የገንዘብ ማስገቢያ ኦዲት መዝገብ',
+    auditLogSubtitle: 'ከTelegram መለያ፣ ስም፣ መጠን እና የትራንዛክሽን ቁጥር ጋር የተያያዘ የማረጋገጫ ታሪክ።',
+    colTelegramId: 'Telegram / መለያ',
   },
   app: {
     loading: 'Addis Ludo Club በመጫን ላይ...',
@@ -536,6 +539,7 @@ export const amCopy: AppCopy = {
     signedInAdmin: 'ወደ አስተዳዳሪ ገጽ ገብተዋል።',
     adminVerified: 'የአስተዳዳሪ መዳረሻ ተረጋግጧል።',
     signedOut: 'ከመለያዎ ወጥተዋል።',
+    telegramAuthFailed: 'በTelegram መለያ በራስ-ሰር መግባት አልተቻለም። እባክዎ ከTelegram ውስጥ እንደገና ይክፈቱ።',
     payoutUpdated: 'የተቀመጠ የመቀበያ አካውንት መረጃ ተዘምኗል።',
     usernameMinError: 'የተጠቃሚ ስም ቢያንስ 2 ፊደላት መሆን አለበት።',
     usernameUpdatedPrefix: 'የተጠቃሚ ስም ተቀይሯል፡',

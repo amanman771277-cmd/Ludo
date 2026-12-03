@@ -14,11 +14,15 @@ import {
   ingestAndMatchSmsInRtdb,
   isRtdbBridgeReady,
   NOT_FOUND_SMS_REASON,
+  persistDepositAndAuditInRtdb,
   reconcileDepositWithUnmatchedSmsInRtdb,
   reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
+  syncServerUserStateToRtdb,
   syncSystemConfigToRtdb,
+  upsertAndLoadTelegramUserInRtdb,
 } from './server/rtdbBridge.ts';
+import { verifyTelegramWebAppAuth, type TelegramWebAppRawUser } from './server/telegramAuth.ts';
 import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './server/store.ts';
 import {
   applyTokenMove,
@@ -289,6 +293,12 @@ function createAndStartMatch(
   };
 
   store.matches.set(match.id, match);
+  if (!redUser.isBot && redUser.authProvider === 'telegram') {
+    void syncServerUserStateToRtdb(redUser);
+  }
+  if (!yellowUser.isBot && yellowUser.authProvider === 'telegram') {
+    void syncServerUserStateToRtdb(yellowUser);
+  }
   broadcastMatchState(match);
   broadcastLobbyState();
   broadcastAdminDashboard();
@@ -461,6 +471,14 @@ function performServerMove(match: MatchState, color: PlayerSeatColor, tokenIndex
     match.legalTokenIndices = [];
     match.updatedAt = now;
     store.recordMatchSettlement(match, color);
+    const redU = store.users.get(match.players.red.userId);
+    const yellowU = store.users.get(match.players.yellow.userId);
+    if (redU && !redU.isBot && redU.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(redU);
+    }
+    if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(yellowU);
+    }
     broadcastMatchState(match);
     broadcastLobbyState();
     broadcastAdminDashboard();
@@ -516,6 +534,14 @@ function finishMatchByForfeit(
   });
   match.updatedAt = now;
   store.recordMatchSettlement(match, winnerColor);
+  const redU = store.users.get(match.players.red.userId);
+  const yellowU = store.users.get(match.players.yellow.userId);
+  if (redU && !redU.isBot && redU.authProvider === 'telegram') {
+    void syncServerUserStateToRtdb(redU);
+  }
+  if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
+    void syncServerUserStateToRtdb(yellowU);
+  }
   broadcastMatchState(match);
   broadcastLobbyState();
   broadcastAdminDashboard();
@@ -661,7 +687,13 @@ async function startServer() {
     }
 
     if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
-      user.currentTier = requestedTier;
+      if (user.currentTier !== requestedTier) {
+        user.currentTier = requestedTier;
+        if (user.authProvider === 'telegram') {
+          void syncServerUserStateToRtdb(user);
+        }
+        broadcastLobbyState();
+      }
     }
     const activeMatch = store.getActiveMatchForUser(user.id);
     const notifications = store.consumeUserNotices(user.id);
@@ -755,16 +787,83 @@ async function startServer() {
     }
   });
 
+  app.post('/api/auth/telegram', async (req, res) => {
+    try {
+      await syncServerConfigFromFirebase();
+      reconcileExpiredWithdrawals();
+      const body = (req.body ?? {}) as {
+        initData?: string;
+        user?: TelegramWebAppRawUser | null;
+      };
+      const verified = verifyTelegramWebAppAuth({
+        initData: body.initData,
+        user: body.user,
+      });
+
+      const rtdbHydration = await upsertAndLoadTelegramUserInRtdb({
+        telegramId: verified.telegramId,
+        firstName: verified.firstName,
+        displayName: verified.displayName,
+        handle: verified.handle,
+        username: verified.username,
+      }).catch(() => null);
+
+      const { user, authToken, isNewUser } = store.authenticateTelegramUser({
+        telegramId: verified.telegramId,
+        displayName: verified.displayName,
+        handle: verified.handle,
+        username: verified.username,
+        rtdbHydration,
+      });
+
+      const activeMatch = store.getActiveMatchForUser(user.id);
+      if (activeMatch) {
+        const seatColor: PlayerSeatColor =
+          activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
+        activeMatch.players[seatColor].connected = true;
+        activeMatch.players[seatColor].disconnectedAt = null;
+        const nowMs = Date.now();
+        if (activeMatch.turnDeadline <= nowMs + 2000) {
+          activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+        }
+        activeMatch.updatedAt = nowMs;
+        broadcastMatchState(activeMatch);
+      }
+
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+
+      const notifications = store.consumeUserNotices(user.id);
+      res.status(isNewUser ? 201 : 200).json({
+        authToken,
+        user,
+        isAdmin: false,
+        ledger: store.getUserLedger(user.id),
+        deposits: store.getUserDeposits(user.id),
+        withdrawals: store.getUserWithdrawals(user.id),
+        activeMatch,
+        notifications,
+        telegramVerifiedViaHmac: verified.verifiedViaHmac,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 400).json({ error: err.message });
+    }
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     const authToken = extractBearerToken(req);
     const { adminToken } = (req.body ?? {}) as { adminToken?: string };
     const user = store.getUserForSessionToken(authToken);
     store.revokeSessionToken(authToken, adminToken);
 
-      if (user) {
+    if (user) {
       const sockets = userSockets.get(user.id);
       if (!sockets || sockets.size === 0) {
         user.online = false;
+        if (user.authProvider === 'telegram') {
+          void syncServerUserStateToRtdb(user);
+        }
       }
       broadcastLobbyState();
       broadcastAdminDashboard();
@@ -838,6 +937,9 @@ async function startServer() {
     }
     user.displayName = cleanName;
     user.handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
     broadcastLobbyState();
     broadcastAdminDashboard();
     res.json({ user });
@@ -932,6 +1034,10 @@ async function startServer() {
       ...(nextTelebirr ? { telebirr: nextTelebirr } : {}),
       ...(nextCbe ? { cbe: nextCbe } : {}),
     };
+
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
 
     broadcastLobbyState();
     broadcastAdminDashboard();
@@ -1226,7 +1332,13 @@ async function startServer() {
       id: `dep_${crypto.randomBytes(5).toString('hex')}`,
       userId: user.id,
       userName: user.displayName,
-      userPhone: user.phoneNumber ?? user.handle,
+      userPhone:
+        user.phoneNumber ??
+        (user.telegramUsername
+          ? `@${user.telegramUsername}`
+          : user.telegramId
+            ? `tg:${user.telegramId}`
+            : user.handle),
       requestedAmountETB: amount,
       extractedAmountETB: extractedAmountETB ?? null,
       transactionCode: normalizedCode,
@@ -1378,9 +1490,44 @@ async function startServer() {
       };
     }
 
+    let auditLogEntry = null;
     if (deposit.status === 'Verified') {
       store.usedTransactionCodes.add(normalizedCode);
       store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+      auditLogEntry = store.recordDepositAuditLog({
+        telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+        userId: user.id,
+        depositId: deposit.id,
+        name: user.displayName,
+        amount: deposit.requestedAmountETB,
+        transactionId: deposit.transactionCode,
+        channel:
+          reverseMatch.matchedSms?.channel && reverseMatch.matchedSms.channel !== 'Unknown'
+            ? reverseMatch.matchedSms.channel
+            : deposit.paymentMethod,
+        status: 'Verified',
+        createdAt: Date.now(),
+      });
+    } else if (deposit.status === 'Rejected') {
+      auditLogEntry = store.recordDepositAuditLog({
+        telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+        userId: user.id,
+        depositId: deposit.id,
+        name: user.displayName,
+        amount: deposit.requestedAmountETB,
+        transactionId: deposit.transactionCode,
+        channel: deposit.paymentMethod,
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+    }
+
+    if (isRtdbBridgeReady() && (user.authProvider === 'telegram' || deposit.status === 'Verified' || deposit.status === 'Rejected')) {
+      void persistDepositAndAuditInRtdb({
+        deposit,
+        auditLog: auditLogEntry,
+        user,
+      });
     }
 
     if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
@@ -1608,6 +1755,10 @@ async function startServer() {
       createdAt: now,
     });
 
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
     broadcastLobbyState();
     broadcastAdminDashboard();
 
@@ -1691,6 +1842,20 @@ async function startServer() {
           status: 'Verified',
           createdAt: Date.now(),
         });
+        const auditLog = store.recordDepositAuditLog({
+          telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+          userId: user.id,
+          depositId: deposit.id,
+          name: user.displayName,
+          amount: deposit.requestedAmountETB,
+          transactionId: deposit.transactionCode,
+          channel: deposit.paymentMethod,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        if (isRtdbBridgeReady() && user.authProvider === 'telegram') {
+          void persistDepositAndAuditInRtdb({ deposit, auditLog, user });
+        }
         notifyOrQueueWalletUpdate(
           user,
           `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB verified and credited to your Available Balance.`,
@@ -1714,6 +1879,20 @@ async function startServer() {
           status: 'Rejected',
           createdAt: Date.now(),
         });
+        const auditLog = store.recordDepositAuditLog({
+          telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+          userId: user.id,
+          depositId: deposit.id,
+          name: user.displayName,
+          amount: deposit.requestedAmountETB,
+          transactionId: deposit.transactionCode,
+          channel: deposit.paymentMethod,
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        if (isRtdbBridgeReady() && user.authProvider === 'telegram') {
+          void persistDepositAndAuditInRtdb({ deposit, auditLog, user });
+        }
         notifyOrQueueWalletUpdate(
           user,
           `Deposit ${deposit.transactionCode} was rejected${deposit.adminNote ? `: ${deposit.adminNote}` : ' by admin.'}`,
@@ -1815,6 +1994,10 @@ async function startServer() {
       return;
     }
 
+    if (user && user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
     broadcastLobbyState();
     broadcastAdminDashboard();
     res.json({ withdrawal: wd, dashboard: store.getAdminDashboard() });
@@ -1896,6 +2079,10 @@ async function startServer() {
 
     if (clearCooldown === true) {
       user.lastDepositAt = Date.now() - store.config.withdrawalCooldownMs - 1000;
+    }
+
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
     }
 
     sendToUser(user.id, 'wallet:updated', {
@@ -2398,7 +2585,12 @@ async function startServer() {
             if (!remaining || remaining.size === 0) {
               userSockets.delete(oldId);
               const u = store.users.get(oldId);
-              if (u && !u.isBot) u.online = false;
+              if (u && !u.isBot) {
+                u.online = false;
+                if (u.authProvider === 'telegram') {
+                  void syncServerUserStateToRtdb(u);
+                }
+              }
             }
             meta.userId = undefined;
           }
@@ -2427,6 +2619,9 @@ async function startServer() {
               const sender = store.users.get(meta.userId);
               if (sender) {
                 sender.currentTier = tier;
+                if (sender.authProvider === 'telegram') {
+                  void syncServerUserStateToRtdb(sender);
+                }
                 broadcastLobbyState();
               }
             } else {
@@ -2633,6 +2828,9 @@ async function startServer() {
           const user = store.users.get(meta.userId);
           if (user && !user.isBot) {
             user.online = false;
+            if (user.authProvider === 'telegram') {
+              void syncServerUserStateToRtdb(user);
+            }
           }
           const activeMatch = store.getActiveMatchForUser(meta.userId);
           if (activeMatch) {

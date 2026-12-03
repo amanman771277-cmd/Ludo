@@ -525,6 +525,9 @@ export const enCopy = {
     smsDuplicateBlocked: 'Duplicate Ref — already matched & credited previously',
     smsMismatchPrefix: 'SMS details mismatch:',
     smsFailedMsg: 'Failed to log SMS payload.',
+    auditLogTitle: 'Deposit Audit Log',
+    auditLogSubtitle: 'Verified and rejected deposit audit trail linked to Telegram ID, player name, amount, and transaction ID.',
+    colTelegramId: 'Telegram / User ID',
   },
   app: {
     loading: 'Loading Addis Ludo Club...',
@@ -534,6 +537,7 @@ export const enCopy = {
     signedInAdmin: 'Signed in to Admin Panel.',
     adminVerified: 'Admin access verified.',
     signedOut: 'Signed out.',
+    telegramAuthFailed: 'Unable to sign in with Telegram identity automatically. Please reopen from Telegram.',
     payoutUpdated: 'Saved payout account details updated.',
     usernameMinError: 'Username must be at least 2 characters.',
     usernameUpdatedPrefix: 'Username updated to',

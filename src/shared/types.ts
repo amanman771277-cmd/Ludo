@@ -35,7 +35,9 @@ export interface PayoutAccountSettings {
 export interface UserProfile {
   id: string;
   email?: string;
-  authProvider?: 'google' | 'local';
+  authProvider?: 'google' | 'local' | 'telegram';
+  telegramId?: string;
+  telegramUsername?: string;
   displayName: string;
   handle: string;
   phoneNumber?: string;
@@ -215,6 +217,19 @@ export interface AdminOverviewMetrics {
   completedMatchesCount: number;
 }
 
+export interface DepositAuditLogEntry {
+  id: string;
+  telegramId: string | null;
+  userId: string;
+  depositId?: string;
+  name: string;
+  amount: number;
+  transactionId: string;
+  channel: string;
+  status: 'Verified' | 'Rejected';
+  createdAt: number;
+}
+
 export interface AdminDashboardPayload {
   metrics: AdminOverviewMetrics;
   deposits: DepositRecord[];
@@ -222,6 +237,7 @@ export interface AdminDashboardPayload {
   users: UserProfile[];
   config: SystemConfig;
   smsLogs?: SmsLogRecord[];
+  depositAuditLogs?: DepositAuditLogEntry[];
   recentMatches: Array<{
     id: string;
     stakeETB: number;

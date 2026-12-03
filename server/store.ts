@@ -9,6 +9,7 @@ import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import type {
   AdminDashboardPayload,
   ChallengeInvite,
+  DepositAuditLogEntry,
   DepositRecord,
   LedgerEntry,
   MatchState,
@@ -56,6 +57,7 @@ export class ClubStore {
   withdrawals: WithdrawalRequest[] = [];
   ledger: LedgerEntry[] = [];
   smsLogs: SmsLogRecord[] = [];
+  depositAuditLogs: DepositAuditLogEntry[] = [];
   challenges = new Map<string, ChallengeInvite>();
   matches = new Map<string, MatchState>();
   recentMatches: AdminDashboardPayload['recentMatches'] = [];
@@ -503,8 +505,154 @@ export class ClubStore {
       users: allUsers,
       config: { ...this.config, stakeTiers: [...this.config.stakeTiers] },
       smsLogs: [...this.smsLogs].slice(0, 50),
+      depositAuditLogs: [...this.depositAuditLogs].slice(0, 100),
       recentMatches: [...this.recentMatches].slice(0, 20),
     };
+  }
+
+  recordDepositAuditLog(entry: Omit<DepositAuditLogEntry, 'id'> & { id?: string }): DepositAuditLogEntry {
+    const cleanTx = compactTransactionRef(entry.transactionId) || entry.transactionId.trim().toUpperCase();
+    const existing = this.depositAuditLogs.find(
+      (a) =>
+        (entry.depositId && a.depositId === entry.depositId) ||
+        (a.userId === entry.userId &&
+          compactTransactionRef(a.transactionId) === cleanTx &&
+          a.status === entry.status)
+    );
+    if (existing) {
+      return existing;
+    }
+
+    const created: DepositAuditLogEntry = {
+      id: entry.id || `aud_${crypto.randomBytes(5).toString('hex')}`,
+      telegramId: entry.telegramId ?? null,
+      userId: entry.userId,
+      ...(entry.depositId ? { depositId: entry.depositId } : {}),
+      name: entry.name.slice(0, 60),
+      amount: Math.round(Number(entry.amount) * 100) / 100,
+      transactionId: entry.transactionId.trim().toUpperCase().slice(0, 64),
+      channel: entry.channel.slice(0, 40),
+      status: entry.status,
+      createdAt: entry.createdAt || Date.now(),
+    };
+    this.depositAuditLogs.unshift(created);
+    if (this.depositAuditLogs.length > 300) {
+      this.depositAuditLogs.length = 300;
+    }
+    return created;
+  }
+
+  authenticateTelegramUser(input: {
+    telegramId: string;
+    displayName: string;
+    handle: string;
+    username?: string;
+    rtdbHydration?: {
+      user: UserProfile | null;
+      deposits: DepositRecord[];
+      withdrawals: WithdrawalRequest[];
+      ledger: LedgerEntry[];
+    } | null;
+  }): { user: UserProfile; authToken: string; isNewUser: boolean } {
+    const telegramId = input.telegramId.trim();
+    const rtdbUser = input.rtdbHydration?.user ?? null;
+    const existing = this.users.get(telegramId);
+
+    if (rtdbUser?.status === 'suspended' || existing?.status === 'suspended') {
+      throw Object.assign(new Error('This account has been suspended.'), { statusCode: 403 });
+    }
+
+    const baseUser = rtdbUser ?? existing ?? null;
+    const isNewUser = !baseUser;
+
+    let profile: UserProfile;
+    if (baseUser) {
+      const mergedHistory =
+        Array.isArray(rtdbUser?.matchHistory) && rtdbUser.matchHistory.length > 0
+          ? rtdbUser.matchHistory
+          : existing?.matchHistory ?? baseUser.matchHistory ?? [];
+      profile = {
+        ...baseUser,
+        id: telegramId,
+        authProvider: 'telegram',
+        telegramId,
+        ...(input.username ? { telegramUsername: input.username } : baseUser.telegramUsername ? { telegramUsername: baseUser.telegramUsername } : {}),
+        displayName: baseUser.displayName || input.displayName,
+        handle: baseUser.handle || input.handle,
+        isAdmin: false, // Telegram Mini App sessions never elevate to admin
+        online: true,
+        matchHistory: mergedHistory,
+      };
+    } else {
+      profile = {
+        id: telegramId,
+        authProvider: 'telegram',
+        telegramId,
+        ...(input.username ? { telegramUsername: input.username } : {}),
+        displayName: input.displayName,
+        handle: input.handle,
+        isAdmin: false,
+        balanceETB: 600,
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: true,
+        currentTier: 100,
+        status: 'active',
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: this.computeMatchStats(0, 0, 0),
+        matchHistory: [],
+        payoutSettings: {
+          preferredMethod: 'Telebirr',
+          telebirr: {
+            phoneNumber: '',
+            accountHolderName: input.displayName,
+          },
+        },
+      };
+
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: telegramId,
+        type: 'deposit',
+        amountETB: 600,
+        description: 'Welcome lounge starter balance',
+        status: 'Credited',
+        createdAt: Date.now(),
+      });
+    }
+
+    this.users.set(telegramId, profile);
+
+    if (input.rtdbHydration) {
+      for (const dep of input.rtdbHydration.deposits) {
+        if (!this.deposits.some((d) => d.id === dep.id)) {
+          this.deposits.push(dep);
+        }
+        if (dep.status === 'Verified') {
+          this.usedTransactionCodes.add(dep.transactionCode);
+          this.usedTransactionCodes.add(compactTransactionRef(dep.transactionCode));
+        }
+      }
+      for (const wd of input.rtdbHydration.withdrawals) {
+        if (!this.withdrawals.some((w) => w.id === wd.id)) {
+          this.withdrawals.push(wd);
+        }
+      }
+      for (const led of input.rtdbHydration.ledger) {
+        if (!this.ledger.some((l) => l.id === led.id)) {
+          this.ledger.push(led);
+        }
+      }
+      this.deposits.sort((a, b) => b.createdAt - a.createdAt);
+      this.withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+      this.ledger.sort((a, b) => b.createdAt - a.createdAt);
+    }
+
+    const authToken = this.issueSessionToken(telegramId);
+    return { user: profile, authToken, isNewUser };
   }
 
   syncFirebaseUserSession(input: {
@@ -672,6 +820,17 @@ export class ClubStore {
               createdAt: Date.now(),
             });
             creditedUser = user;
+            this.recordDepositAuditLog({
+              telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+              userId: user.id,
+              depositId: pending.id,
+              name: user.displayName,
+              amount: pending.requestedAmountETB,
+              transactionId: pending.transactionCode,
+              channel: smsLog.channel,
+              status: 'Verified',
+              createdAt: Date.now(),
+            });
           }
 
           smsLog.matched = true;
@@ -815,6 +974,17 @@ export class ClubStore {
           type: 'deposit',
           amountETB: deposit.requestedAmountETB,
           description: `Auto-verified deposit via ${smsLog.channel} SMS (${smsLog.referenceId}) · 2h cooldown started`,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        this.recordDepositAuditLog({
+          telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+          userId: user.id,
+          depositId: deposit.id,
+          name: user.displayName,
+          amount: deposit.requestedAmountETB,
+          transactionId: deposit.transactionCode,
+          channel: smsLog.channel,
           status: 'Verified',
           createdAt: Date.now(),
         });

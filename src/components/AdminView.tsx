@@ -40,6 +40,7 @@ import {
 } from '../shared/feeCalculator';
 import type {
   AdminDashboardPayload,
+  DepositAuditLogEntry,
   DepositRecord,
   LedgerEntry,
   MatchState,
@@ -117,6 +118,9 @@ export function AdminView({
   const safeDashboardRecentMatches = toSafeArray<
     AdminDashboardPayload['recentMatches'][number]
   >(dashboard?.recentMatches);
+  const safeDashboardAuditLogs = toSafeArray<DepositAuditLogEntry>(
+    dashboard?.depositAuditLogs
+  );
   const safeStakeTiers = toSafeArray<number>(dashboard?.config?.stakeTiers);
 
   const [tab, setTab] = useState<AdminTab>('overview');
@@ -1111,6 +1115,68 @@ export function AdminView({
               </tbody>
             </table>
           </div>
+
+          {safeDashboardAuditLogs.length > 0 && (
+            <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A] p-5">
+              <div className="mb-3">
+                <h3 className="font-display text-sm font-semibold text-[#F3F6F4]">
+                  {copy.admin.auditLogTitle}
+                </h3>
+                <p className="mt-0.5 text-xs text-[#8E9F96]">
+                  {copy.admin.auditLogSubtitle}
+                </p>
+              </div>
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">{copy.admin.colTelegramId}</th>
+                    <th className="px-4 py-2.5 font-medium">{copy.admin.colPlayer}</th>
+                    <th className="px-4 py-2.5 font-medium">{copy.admin.colTxRefId}</th>
+                    <th className="px-4 py-2.5 font-medium text-right">{copy.admin.colAmount}</th>
+                    <th className="px-4 py-2.5 font-medium">{copy.admin.colStatus}</th>
+                    <th className="px-4 py-2.5 font-medium">{copy.admin.colSubmitted}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {safeDashboardAuditLogs.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-white/[0.02]">
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[#A3B3AA]">
+                        {entry.telegramId ? `TG:${entry.telegramId}` : entry.userId}
+                      </td>
+                      <td className="px-4 py-2.5 font-medium text-[#F3F6F4]">
+                        {entry.name}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[#D4AF37]">
+                        {entry.transactionId}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-[#F3F6F4] tabular-nums whitespace-nowrap">
+                        {entry.amount.toLocaleString()} ETB
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={`font-semibold whitespace-nowrap ${
+                            entry.status === 'Verified'
+                              ? 'text-[#4ADE80]'
+                              : 'text-[#FCA5A5]'
+                          }`}
+                        >
+                          {tStatus(entry.status)}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[#A3B3AA] tabular-nums whitespace-nowrap">
+                        {new Date(entry.createdAt).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

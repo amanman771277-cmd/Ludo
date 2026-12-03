@@ -9,7 +9,14 @@ import {
   verifyDepositMatch,
   type NormalizedStoredSmsRecord,
 } from '../src/shared/smsParser.ts';
-import type { SmsLogRecord } from '../src/shared/types.ts';
+import type {
+  DepositAuditLogEntry,
+  DepositRecord,
+  LedgerEntry,
+  SmsLogRecord,
+  UserProfile,
+  WithdrawalRequest,
+} from '../src/shared/types.ts';
 
 export const NOT_FOUND_SMS_REASON =
   'Transaction ID not found in received bank SMS records. Please check the Transaction ID or wait a moment for the bank SMS to arrive and try again.';
@@ -542,6 +549,8 @@ async function approveDepositAtomicallyInRtdb(params: {
   }
 
   let newBalanceETB: number | null = null;
+  let userDisplayName = String(dep.userName ?? '');
+  let userTelegramId: string | null = null;
   if (userId) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const userGet = await rtdbGetWithEtag<Record<string, unknown>>(
@@ -549,6 +558,12 @@ async function approveDepositAtomicallyInRtdb(params: {
         params.authOverride
       );
       if (!userGet.ok || !userGet.data) break;
+      userDisplayName = String(userGet.data.displayName ?? userDisplayName);
+      if (typeof userGet.data.telegramId === 'string' && userGet.data.telegramId.trim()) {
+        userTelegramId = userGet.data.telegramId.trim();
+      } else if (userGet.data.authProvider === 'telegram' && /^\d{5,20}$/.test(userId)) {
+        userTelegramId = userId;
+      }
       const curBal = Number(userGet.data.balanceETB ?? 0);
       const nextBal = Math.round((curBal + amountETB) * 100) / 100;
       const userPut = await rtdbPutIfMatch(
@@ -570,6 +585,7 @@ async function approveDepositAtomicallyInRtdb(params: {
     }
 
     const ledId = makeServerId('led');
+    const audId = makeServerId('aud');
     const updates: Record<string, unknown> = {
       [`ledger/${ledId}`]: {
         id: ledId,
@@ -580,6 +596,20 @@ async function approveDepositAtomicallyInRtdb(params: {
           0,
           240
         ),
+        status: 'Verified',
+        createdAtMs: nowMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      },
+      [`auditLogs/${audId}`]: {
+        id: audId,
+        telegramId: userTelegramId,
+        userId,
+        depositId: params.depId,
+        name: (userDisplayName || 'Player').slice(0, 60),
+        amount: amountETB,
+        transactionId: String(dep.transactionCode ?? params.referenceId).toUpperCase().slice(0, 64),
+        channel: displayChannel.slice(0, 40),
         status: 'Verified',
         createdAtMs: nowMs,
         createdAt: nowMs,
@@ -1846,3 +1876,416 @@ export async function syncSystemConfigToRtdb(config: {
     return false;
   }
 }
+
+function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>): UserProfile {
+  const wins = Number(data.wins ?? 0) || 0;
+  const losses = Number(data.losses ?? 0) || 0;
+  const matchesPlayed = Number(data.matchesPlayed ?? wins + losses) || wins + losses;
+  const winPercentage =
+    matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 1000) / 10 : 0;
+
+  return {
+    id: String(data.id ?? uid),
+    ...(typeof data.email === 'string' && data.email ? { email: data.email } : {}),
+    authProvider:
+      data.authProvider === 'google' || data.authProvider === 'telegram' || data.authProvider === 'local'
+        ? data.authProvider
+        : /^\d{5,20}$/.test(uid)
+          ? 'telegram'
+          : 'local',
+    ...(typeof data.telegramId === 'string' && data.telegramId
+      ? { telegramId: data.telegramId }
+      : /^\d{5,20}$/.test(uid)
+        ? { telegramId: uid }
+        : {}),
+    ...(typeof data.telegramUsername === 'string' && data.telegramUsername
+      ? { telegramUsername: data.telegramUsername }
+      : {}),
+    displayName: String(data.displayName ?? `Player ${uid.slice(-4)}`),
+    handle: String(data.handle ?? `@tg_${uid.slice(-6)}`),
+    ...(typeof data.phoneNumber === 'string' && data.phoneNumber
+      ? { phoneNumber: data.phoneNumber }
+      : {}),
+    isAdmin: Boolean(data.isAdmin),
+    balanceETB: Number(data.balanceETB ?? 0) || 0,
+    lockedStakeETB: Number(data.lockedStakeETB ?? 0) || 0,
+    lockedWithdrawalETB: Number(data.lockedWithdrawalETB ?? 0) || 0,
+    lastDepositAt:
+      typeof data.lastDepositAtMs === 'number'
+        ? data.lastDepositAtMs
+        : typeof data.lastDepositAt === 'number'
+          ? data.lastDepositAt
+          : null,
+    online: data.online !== false,
+    currentTier: Number(data.currentTier ?? 100) || 100,
+    status: data.status === 'suspended' ? 'suspended' : 'active',
+    wins,
+    losses,
+    matchesPlayed,
+    matchStats:
+      data.matchStats && typeof data.matchStats === 'object'
+        ? (data.matchStats as UserProfile['matchStats'])
+        : { totalGames: matchesPlayed, wins, losses, winPercentage },
+    matchHistory: Array.isArray(data.matchHistory)
+      ? (data.matchHistory as UserProfile['matchHistory'])
+      : [],
+    ...(data.payoutSettings && typeof data.payoutSettings === 'object'
+      ? { payoutSettings: data.payoutSettings as UserProfile['payoutSettings'] }
+      : {}),
+  };
+}
+
+function mapRtdbRecordToDeposit(id: string, d: Record<string, unknown>): DepositRecord {
+  const status: DepositRecord['status'] =
+    d.status === 'Verified' || d.status === 'Rejected' ? d.status : 'Pending Review';
+  return {
+    id: String(d.id ?? id),
+    userId: String(d.userId ?? ''),
+    userName: String(d.userName ?? 'Player'),
+    ...(typeof d.userPhone === 'string' ? { userPhone: d.userPhone } : {}),
+    requestedAmountETB: Number(d.requestedAmountETB ?? 0) || 0,
+    extractedAmountETB:
+      typeof d.extractedAmountETB === 'number' ? d.extractedAmountETB : null,
+    transactionCode: String(d.transactionCode ?? ''),
+    paymentMethod: String(d.paymentMethod ?? 'Telebirr'),
+    paymentDetails: String(d.paymentDetails ?? ''),
+    confidence:
+      d.confidence === 'High' || d.confidence === 'Low' ? d.confidence : 'Medium',
+    duplicateDetected: Boolean(d.duplicateDetected),
+    mismatchFlag: Boolean(d.mismatchFlag),
+    screenshotDataUrl: String(d.screenshotDataUrl ?? ''),
+    ...(d.screenshotProvider === 'cloudinary' || d.screenshotProvider === 'inline'
+      ? { screenshotProvider: d.screenshotProvider }
+      : {}),
+    status,
+    createdAt: Number(d.createdAtMs ?? d.createdAt ?? Date.now()) || Date.now(),
+    reviewedAt:
+      typeof d.reviewedAtMs === 'number'
+        ? d.reviewedAtMs
+        : typeof d.reviewedAt === 'number'
+          ? d.reviewedAt
+          : null,
+    ...(typeof d.adminNote === 'string' ? { adminNote: d.adminNote } : {}),
+  };
+}
+
+function mapRtdbRecordToWithdrawal(id: string, w: Record<string, unknown>): WithdrawalRequest {
+  const status: WithdrawalRequest['status'] =
+    w.status === 'Approved' || w.status === 'Rejected' || w.status === 'Expired / Refunded'
+      ? w.status
+      : 'Pending';
+  const createdAt = Number(w.createdAtMs ?? w.createdAt ?? Date.now()) || Date.now();
+  return {
+    id: String(w.id ?? id),
+    userId: String(w.userId ?? ''),
+    userName: String(w.userName ?? 'Player'),
+    amountETB: Number(w.amountETB ?? 0) || 0,
+    payoutMethod: String(w.payoutMethod ?? 'Telebirr'),
+    payoutAccount: String(w.payoutAccount ?? ''),
+    accountHolder: String(w.accountHolder ?? ''),
+    status,
+    createdAt,
+    refundDeadline: Number(w.refundDeadlineMs ?? w.refundDeadline ?? createdAt + 86_400_000),
+    processedAt:
+      typeof w.processedAtMs === 'number'
+        ? w.processedAtMs
+        : typeof w.processedAt === 'number'
+          ? w.processedAt
+          : null,
+    ...(typeof w.adminNote === 'string' ? { adminNote: w.adminNote } : {}),
+  };
+}
+
+function mapRtdbRecordToLedger(id: string, l: Record<string, unknown>): LedgerEntry {
+  const type: LedgerEntry['type'] =
+    l.type === 'withdrawal' ||
+    l.type === 'stake_lock' ||
+    l.type === 'match_win' ||
+    l.type === 'refund'
+      ? l.type
+      : 'deposit';
+  return {
+    id: String(l.id ?? id),
+    userId: String(l.userId ?? ''),
+    type,
+    amountETB: Number(l.amountETB ?? 0) || 0,
+    description: String(l.description ?? ''),
+    status: String(l.status ?? 'Completed'),
+    createdAt: Number(l.createdAtMs ?? l.createdAt ?? Date.now()) || Date.now(),
+  };
+}
+
+export async function upsertAndLoadTelegramUserInRtdb(input: {
+  telegramId: string;
+  firstName: string;
+  displayName: string;
+  handle: string;
+  username?: string;
+}): Promise<{
+  user: UserProfile | null;
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRequest[];
+  ledger: LedgerEntry[];
+} | null> {
+  if (!isRtdbBridgeReady()) return null;
+
+  const uid = input.telegramId.trim();
+  const nowMs = Date.now();
+
+  const [userRes, depositsRes, withdrawalsRes, ledgerRes] = await Promise.all([
+    rtdbGetWithEtag<Record<string, unknown>>(`users/${uid}`),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('deposits', 'userId', uid),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('withdrawals', 'userId', uid),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('ledger', 'userId', uid),
+  ]);
+
+  if (!userRes.ok) return null;
+
+  let userProfile: UserProfile;
+  const patchUpdates: Record<string, unknown> = {};
+
+  if (userRes.data) {
+    const mapped = mapRtdbRecordToUserProfile(uid, userRes.data);
+    userProfile = {
+      ...mapped,
+      id: uid,
+      authProvider: 'telegram',
+      telegramId: uid,
+      ...(input.username ? { telegramUsername: input.username } : {}),
+      isAdmin: false,
+      online: true,
+    };
+    patchUpdates[`users/${uid}/authProvider`] = 'telegram';
+    patchUpdates[`users/${uid}/telegramId`] = uid;
+    patchUpdates[`users/${uid}/firstName`] = input.firstName;
+    if (input.username) {
+      patchUpdates[`users/${uid}/telegramUsername`] = input.username;
+    }
+    patchUpdates[`users/${uid}/online`] = true;
+    patchUpdates[`users/${uid}/updatedAt`] = nowMs;
+  } else {
+    const ledId = makeServerId('led');
+    userProfile = {
+      id: uid,
+      authProvider: 'telegram',
+      telegramId: uid,
+      ...(input.username ? { telegramUsername: input.username } : {}),
+      displayName: input.displayName,
+      handle: input.handle,
+      isAdmin: false,
+      balanceETB: 600,
+      lockedStakeETB: 0,
+      lockedWithdrawalETB: 0,
+      lastDepositAt: null,
+      online: true,
+      currentTier: 100,
+      status: 'active',
+      wins: 0,
+      losses: 0,
+      matchesPlayed: 0,
+      matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
+      matchHistory: [],
+      payoutSettings: {
+        preferredMethod: 'Telebirr',
+        telebirr: {
+          phoneNumber: '',
+          accountHolderName: input.displayName,
+        },
+      },
+    };
+
+    patchUpdates[`users/${uid}`] = {
+      id: uid,
+      authProvider: 'telegram',
+      telegramId: uid,
+      ...(input.username ? { telegramUsername: input.username } : {}),
+      firstName: input.firstName,
+      displayName: input.displayName,
+      handle: input.handle,
+      isAdmin: false,
+      balanceETB: 600,
+      lockedStakeETB: 0,
+      lockedWithdrawalETB: 0,
+      lastDepositAtMs: null,
+      online: true,
+      currentTier: 100,
+      status: 'active',
+      wins: 0,
+      losses: 0,
+      matchesPlayed: 0,
+      matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
+      matchHistory: [],
+      payoutSettings: userProfile.payoutSettings,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+
+    patchUpdates[`ledger/${ledId}`] = {
+      id: ledId,
+      userId: uid,
+      type: 'deposit',
+      amountETB: 600,
+      description: 'Welcome lounge starter balance',
+      status: 'Credited',
+      createdAtMs: nowMs,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+  }
+
+  patchUpdates[`lobbyPresence/${uid}`] = {
+    userId: uid,
+    id: uid,
+    authProvider: 'telegram',
+    telegramId: uid,
+    ...(userProfile.telegramUsername ? { telegramUsername: userProfile.telegramUsername } : {}),
+    displayName: userProfile.displayName,
+    handle: userProfile.handle,
+    currentTier: userProfile.currentTier,
+    balanceETB: userProfile.balanceETB,
+    wins: userProfile.wins,
+    isOnline: true,
+    online: true,
+    isAdmin: false,
+    status: userProfile.status,
+    lastActiveAtMs: nowMs,
+    updatedAt: nowMs,
+  };
+
+  await rtdbPatch('', patchUpdates).catch(() => {});
+
+  const deposits = depositsRes.ok && depositsRes.data
+    ? Object.entries(depositsRes.data).map(([id, d]) => mapRtdbRecordToDeposit(id, d))
+    : [];
+  const withdrawals = withdrawalsRes.ok && withdrawalsRes.data
+    ? Object.entries(withdrawalsRes.data).map(([id, w]) => mapRtdbRecordToWithdrawal(id, w))
+    : [];
+  const ledger = ledgerRes.ok && ledgerRes.data
+    ? Object.entries(ledgerRes.data).map(([id, l]) => mapRtdbRecordToLedger(id, l))
+    : [];
+
+  if (!userRes.data && ledger.length === 0) {
+    ledger.push({
+      id: 'led_starter',
+      userId: uid,
+      type: 'deposit',
+      amountETB: 600,
+      description: 'Welcome lounge starter balance',
+      status: 'Credited',
+      createdAt: nowMs,
+    });
+  }
+
+  return {
+    user: userProfile,
+    deposits: deposits.sort((a, b) => b.createdAt - a.createdAt),
+    withdrawals: withdrawals.sort((a, b) => b.createdAt - a.createdAt),
+    ledger: ledger.sort((a, b) => b.createdAt - a.createdAt),
+  };
+}
+
+export async function syncServerUserStateToRtdb(user: UserProfile): Promise<void> {
+  if (!isRtdbBridgeReady() || !user?.id || user.isBot) return;
+  const nowMs = Date.now();
+  await rtdbPatch('', {
+    [`users/${user.id}/displayName`]: user.displayName,
+    [`users/${user.id}/handle`]: user.handle,
+    [`users/${user.id}/balanceETB`]: user.balanceETB,
+    [`users/${user.id}/lockedStakeETB`]: user.lockedStakeETB,
+    [`users/${user.id}/lockedWithdrawalETB`]: user.lockedWithdrawalETB ?? 0,
+    [`users/${user.id}/lastDepositAtMs`]: user.lastDepositAt,
+    [`users/${user.id}/online`]: user.online,
+    [`users/${user.id}/currentTier`]: user.currentTier,
+    [`users/${user.id}/status`]: user.status,
+    [`users/${user.id}/wins`]: user.wins,
+    [`users/${user.id}/losses`]: user.losses,
+    [`users/${user.id}/matchesPlayed`]: user.matchesPlayed,
+    [`users/${user.id}/matchStats`]: user.matchStats,
+    [`users/${user.id}/matchHistory`]: user.matchHistory ?? [],
+    ...(user.payoutSettings ? { [`users/${user.id}/payoutSettings`]: user.payoutSettings } : {}),
+    [`users/${user.id}/updatedAt`]: nowMs,
+    [`lobbyPresence/${user.id}`]: {
+      userId: user.id,
+      id: user.id,
+      ...(user.authProvider ? { authProvider: user.authProvider } : {}),
+      ...(user.telegramId ? { telegramId: user.telegramId } : {}),
+      ...(user.telegramUsername ? { telegramUsername: user.telegramUsername } : {}),
+      displayName: user.displayName,
+      handle: user.handle,
+      currentTier: user.currentTier,
+      balanceETB: user.balanceETB,
+      wins: user.wins,
+      isOnline: Boolean(user.online && user.status === 'active' && !user.isAdmin),
+      online: Boolean(user.online && user.status === 'active' && !user.isAdmin),
+      isAdmin: Boolean(user.isAdmin),
+      status: user.status,
+      lastActiveAtMs: nowMs,
+      updatedAt: nowMs,
+    },
+  }).catch(() => {});
+}
+
+export async function persistDepositAndAuditInRtdb(params: {
+  deposit: DepositRecord;
+  auditLog?: DepositAuditLogEntry | null;
+  user?: UserProfile | null;
+}): Promise<void> {
+  if (!isRtdbBridgeReady()) return;
+  const nowMs = Date.now();
+  const compactCode = compactTransactionRef(params.deposit.transactionCode);
+  const updates: Record<string, unknown> = {
+    [`deposits/${params.deposit.id}`]: {
+      id: params.deposit.id,
+      userId: params.deposit.userId,
+      userName: params.deposit.userName.slice(0, 60),
+      userPhone: (params.deposit.userPhone ?? params.deposit.userName).slice(0, 40),
+      ...(params.user?.telegramId ? { telegramId: params.user.telegramId } : {}),
+      requestedAmountETB: params.deposit.requestedAmountETB,
+      extractedAmountETB: params.deposit.extractedAmountETB,
+      transactionCode: params.deposit.transactionCode,
+      compactCode,
+      paymentMethod: params.deposit.paymentMethod.slice(0, 40),
+      paymentDetails: params.deposit.paymentDetails.slice(0, 240),
+      confidence: params.deposit.confidence,
+      duplicateDetected: params.deposit.duplicateDetected,
+      mismatchFlag: params.deposit.mismatchFlag,
+      screenshotDataUrl: params.deposit.screenshotDataUrl.slice(0, 2000),
+      screenshotProvider: params.deposit.screenshotProvider ?? 'none',
+      status: params.deposit.status,
+      createdAtMs: params.deposit.createdAt,
+      reviewedAtMs: params.deposit.reviewedAt,
+      ...(params.deposit.adminNote ? { adminNote: params.deposit.adminNote.slice(0, 240) } : {}),
+      createdAt: params.deposit.createdAt,
+      updatedAt: nowMs,
+    },
+  };
+
+  if (params.user && params.deposit.status === 'Verified') {
+    updates[`users/${params.user.id}/balanceETB`] = params.user.balanceETB;
+    updates[`users/${params.user.id}/lastDepositAtMs`] = params.user.lastDepositAt ?? nowMs;
+    updates[`users/${params.user.id}/updatedAt`] = nowMs;
+    updates[`lobbyPresence/${params.user.id}/balanceETB`] = params.user.balanceETB;
+    updates[`lobbyPresence/${params.user.id}/updatedAt`] = nowMs;
+    if (compactCode.length >= 4) {
+      updates[`txCodes/${compactCode}`] = {
+        depositId: params.deposit.id,
+        userId: params.deposit.userId,
+        referenceId: compactCode,
+        status: 'Verified',
+        createdAt: params.deposit.createdAt,
+        updatedAt: nowMs,
+      };
+    }
+  }
+
+  if (params.auditLog) {
+    updates[`auditLogs/${params.auditLog.id}`] = {
+      ...params.auditLog,
+      createdAtMs: params.auditLog.createdAt,
+      updatedAt: nowMs,
+    };
+  }
+
+  await rtdbPatch('', updates).catch(() => {});
+}
+

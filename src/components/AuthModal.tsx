@@ -11,6 +11,7 @@ import {
   signInWithGoogleOneTap,
   signOutFirebase,
 } from '../services/firestoreService';
+import { isTelegramMiniApp } from '../services/telegramWebApp';
 import type { AuthResponse, UserProfile } from '../shared/types';
 
 export type AuthModalMode = 'login' | 'register' | 'complete-google';
@@ -58,7 +59,7 @@ export function AuthModal({
     }
     setError(null);
     setShowGisButtonFallback(false);
-    if (isFirebaseConfigured) {
+    if (isFirebaseConfigured && !isTelegramMiniApp()) {
       void prewarmGoogleOneTap();
     }
   }, [open, initialMode, pendingGoogleUser]);

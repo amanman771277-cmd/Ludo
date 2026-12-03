@@ -102,7 +102,8 @@ service cloud.firestore {
           'matchStats', 'matchHistory', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'email', 'displayName', 'handle', 'phoneNumber', 'isAdmin',
+          'id', 'email', 'displayName', 'handle', 'phoneNumber', 'authProvider',
+          'telegramId', 'telegramUsername', 'isAdmin',
           'balanceETB', 'lockedStakeETB', 'lockedWithdrawalETB', 'lastDepositAtMs',
           'online', 'currentTier', 'status', 'wins', 'losses', 'matchesPlayed',
           'matchStats', 'matchHistory', 'payoutSettings', 'createdAt', 'updatedAt'
@@ -112,6 +113,9 @@ service cloud.firestore {
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60
         && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40
         && data.phoneNumber is string && data.phoneNumber.size() >= 9 && data.phoneNumber.size() <= 20 && data.phoneNumber.matches('^[0-9]{9,15}$')
+        && (!('authProvider' in data) || data.authProvider == null || (data.authProvider is string && data.authProvider in ['google', 'local', 'telegram']))
+        && (!('telegramId' in data) || data.telegramId == null || (data.telegramId is string && data.telegramId.matches('^[0-9]{5,20}$')))
+        && (!('telegramUsername' in data) || data.telegramUsername == null || (data.telegramUsername is string && data.telegramUsername.size() >= 1 && data.telegramUsername.size() <= 64))
         && data.isAdmin is bool
         && data.balanceETB is number && data.balanceETB >= 0 && data.balanceETB <= 10000000
         && data.lockedStakeETB is number && data.lockedStakeETB >= 0 && data.lockedStakeETB <= 10000000
@@ -310,6 +314,29 @@ service cloud.firestore {
         && data.winnerName is string && data.winnerName.size() >= 1 && data.winnerName.size() <= 60
         && data.winnerColor is string && data.winnerColor in ['red', 'yellow']
         && data.endedAtMs is number && data.endedAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDepositAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'userId', 'name', 'amount', 'transactionId',
+          'channel', 'status', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'telegramId', 'userId', 'depositId', 'name', 'amount',
+          'transactionId', 'channel', 'status', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && (!('telegramId' in data) || data.telegramId == null || (data.telegramId is string && data.telegramId.size() <= 32))
+        && (!('depositId' in data) || data.depositId == null || isValidId(data.depositId))
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.amount is number && data.amount >= 10 && data.amount <= 1000000
+        && data.transactionId is string && data.transactionId.size() >= 4 && data.transactionId.size() <= 64 && data.transactionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.channel is string && data.channel.size() >= 2 && data.channel.size() <= 40
+        && data.status is string && data.status in ['Verified', 'Rejected']
+        && data.createdAtMs is number && data.createdAtMs > 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -601,6 +628,19 @@ service cloud.firestore {
         && incoming().id == matchId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
+    }
+
+    match /auditLogs/{auditId} {
+      allow get: if isSignedIn() && isValidId(auditId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+      allow create: if isSignedIn()
+        && isEmailVerified()
+        && isValidId(auditId)
+        && isValidDepositAuditLog(incoming())
+        && incoming().id == auditId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
     }
   }
 }

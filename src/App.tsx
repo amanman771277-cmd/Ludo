@@ -67,6 +67,7 @@ import {
   createClientMatchState,
   pickClientBotToken,
 } from './services/localMatchEngine';
+import { getTelegramLaunchContext, isTelegramMiniApp } from './services/telegramWebApp';
 import type {
   AdminDashboardPayload,
   AuthResponse,
@@ -179,6 +180,8 @@ export default function App() {
   const hasFirestoreConfigRef = useRef(false);
   const lastSyncedFirebaseKeyRef = useRef<string | null>(null);
   const lastServerResyncAtRef = useRef<number>(0);
+  const telegramSignInInFlightRef = useRef<Promise<boolean> | null>(null);
+  const telegramWelcomeShownRef = useRef(false);
   const adminAutoRedirectedUidRef = useRef<string | null>(null);
   const lockPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const lockedMatchIdsRef = useRef<Set<string>>(new Set());
@@ -216,12 +219,6 @@ export default function App() {
     setToast({ text: tDynamicRef.current(text), tone });
   }, []);
 
-  const openAuthModal = useCallback((mode: AuthModalMode = 'login') => {
-    setAuthFlowError(null);
-    setAuthModalMode(mode);
-    setAuthModalOpen(true);
-  }, []);
-
   const applyIncomingMatchState = useCallback((incoming: MatchState) => {
     const normalized = normalizeMatchState(incoming);
     if (!normalized) return;
@@ -238,6 +235,107 @@ export default function App() {
       return normalized;
     });
   }, []);
+
+  const performTelegramSignIn = useCallback(
+    async (showFeedbackOnError = false): Promise<boolean> => {
+      const tgCtx = getTelegramLaunchContext();
+      if (!tgCtx) return false;
+
+      if (telegramSignInInFlightRef.current) {
+        return telegramSignInInFlightRef.current;
+      }
+
+      let task: Promise<boolean> | null = null;
+      task = (async () => {
+        try {
+          const res = await fetch('/api/auth/telegram', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              initData: tgCtx.initData,
+              user: tgCtx.user,
+            }),
+          });
+          if (!res.ok) {
+            if (showFeedbackOnError && mountedRef.current) {
+              const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+              showToast(errData?.error ?? copyRef.current.app.telegramAuthFailed, 'error');
+            }
+            return false;
+          }
+
+          const data = (await res.json()) as AuthResponse;
+          if (!mountedRef.current || !data?.authToken || !data?.user) {
+            return false;
+          }
+
+          setAuthToken(data.authToken);
+          authTokenRef.current = data.authToken;
+          setAdminToken(null);
+          adminTokenRef.current = null;
+          setAdminDashboard(null);
+          setIsFirebaseAdmin(false);
+          setPendingGoogleUser(null);
+          setAuthFlowError(null);
+          setAuthModalOpen(false);
+          setUser(data.user);
+          userRef.current = data.user;
+          setPublicTier(data.user.currentTier);
+          setLedger(toSafeArray<LedgerEntry>(data.ledger));
+          setDeposits(toSafeArray<DepositRecord>(data.deposits));
+          setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          if (data.activeMatch) {
+            applyIncomingMatchState(data.activeMatch);
+          }
+
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'session:hello',
+                payload: { token: data.authToken },
+              })
+            );
+          }
+
+          const safeNotices = toSafeArray<string>(data.notifications);
+          if (safeNotices.length > 0) {
+            showToast(safeNotices[safeNotices.length - 1]);
+          } else if (!telegramWelcomeShownRef.current) {
+            telegramWelcomeShownRef.current = true;
+            showToast(`${copyRef.current.app.welcomePrefix} ${data.user.displayName}!`);
+          }
+
+          return true;
+        } catch {
+          if (showFeedbackOnError && mountedRef.current) {
+            showToast(copyRef.current.app.telegramAuthFailed, 'error');
+          }
+          return false;
+        } finally {
+          if (telegramSignInInFlightRef.current === task) {
+            telegramSignInInFlightRef.current = null;
+          }
+        }
+      })();
+
+      telegramSignInInFlightRef.current = task;
+      return task;
+    },
+    [applyIncomingMatchState, showToast]
+  );
+
+  const openAuthModal = useCallback(
+    (mode: AuthModalMode = 'login') => {
+      if (isTelegramMiniApp() && userRef.current?.authProvider !== 'telegram') {
+        void performTelegramSignIn(true);
+        return;
+      }
+      setAuthFlowError(null);
+      setAuthModalMode(mode);
+      setAuthModalOpen(true);
+    },
+    [performTelegramSignIn]
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -321,7 +419,9 @@ export default function App() {
         };
         if (!mountedRef.current) return;
         const isGoogleUser = userRef.current?.authProvider === 'google';
-        if (!isGoogleUser) {
+        const isTelegramWithoutToken =
+          userRef.current?.authProvider === 'telegram' && !token;
+        if (!isGoogleUser && !isTelegramWithoutToken) {
           setUser(data.user ?? null);
           if (!hasFirestoreConfigRef.current && data.config) {
             setConfig({
@@ -354,8 +454,25 @@ export default function App() {
   );
 
   useEffect(() => {
-    void fetchBootstrap(null, publicTier);
-  }, [fetchBootstrap]);
+    let active = true;
+    const initStartup = async () => {
+      const tgCtx = getTelegramLaunchContext();
+      if (tgCtx) {
+        const signedIn = await performTelegramSignIn(false);
+        if (!active) return;
+        await fetchBootstrap(
+          signedIn ? authTokenRef.current : null,
+          userRef.current?.currentTier ?? publicTier
+        );
+        return;
+      }
+      await fetchBootstrap(null, publicTier);
+    };
+    void initStartup();
+    return () => {
+      active = false;
+    };
+  }, [fetchBootstrap, performTelegramSignIn]);
 
   useEffect(() => {
     if (!activeMatch || activeMatch.phase === 'FINISHED') return;
@@ -557,7 +674,11 @@ export default function App() {
           if (!mountedRef.current) return;
           if (!fsProfile) {
             setPendingGoogleUser(fbUser);
-            if (activeViewRef.current !== 'admin') {
+            if (
+              activeViewRef.current !== 'admin' &&
+              !isTelegramMiniApp() &&
+              userRef.current?.authProvider !== 'telegram'
+            ) {
               setAuthModalMode('complete-google');
               setAuthModalOpen(true);
             } else if (authModalOpenRef.current) {
@@ -1518,6 +1639,15 @@ export default function App() {
                   }
                 })().catch(() => {});
               }
+            } else if (
+              userRef.current?.authProvider === 'telegram' ||
+              getTelegramLaunchContext() !== null
+            ) {
+              const now = Date.now();
+              if (now - lastServerResyncAtRef.current > 2000) {
+                lastServerResyncAtRef.current = now;
+                void performTelegramSignIn(false);
+              }
             }
           } else if (msg.type === 'challenge:incoming') {
             const invite = msg.payload as ChallengeInvite;
@@ -1613,7 +1743,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [fetchBootstrap, showToast, applyIncomingMatchState]);
+  }, [fetchBootstrap, performTelegramSignIn, showToast, applyIncomingMatchState]);
 
   const sendWs = useCallback((type: string, payload: Record<string, unknown>) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
