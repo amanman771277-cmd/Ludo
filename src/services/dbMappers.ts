@@ -429,15 +429,6 @@ export function mapDocToSmsLog(id: string, data: Record<string, unknown>): SmsLo
   };
 }
 
-export function canUseRedirectAuth(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.self === window.top;
-  } catch {
-    return false;
-  }
-}
-
 export function extractFirebaseAuthCode(err: unknown): string {
   if (
     err &&
@@ -465,25 +456,25 @@ export function formatFirebaseAuthError(err: unknown): string {
     case 'auth/operation-not-allowed':
       return `Google Sign-In is disabled in Firebase Console for project "${project}". Enable Google under Authentication -> Sign-in method.`;
     case 'auth/popup-blocked':
-      return 'Your browser blocked the Google Sign-In popup. Allow popups for this site or use Redirect Sign-In below.';
+      return 'Your browser blocked the sign-in window. Use the Google button below or allow popups for this site.';
     case 'auth/popup-closed-by-user':
-      return 'The Google Sign-In window closed before completing sign-in. Please try again or use Redirect Sign-In below.';
+      return 'Google Sign-In was closed before completing sign-in. Please try again.';
     case 'auth/cancelled-popup-request':
-      return 'A previous sign-in popup was cancelled. Click "Continue with Google" again.';
+      return 'A previous sign-in request was cancelled. Click "Continue with Google" again.';
     case 'auth/invalid-api-key':
     case 'auth/api-key-not-valid.-please-pass-a-valid-api-key.':
       return `Invalid Firebase API key for project "${project}". Verify your VITE_FIREBASE_API_KEY configuration.`;
     case 'auth/configuration-not-found':
       return `Firebase Authentication is not configured for project "${project}". Enable Authentication & Google Sign-In in Firebase Console.`;
     case 'auth/network-request-failed':
-      return 'Network error contacting Google / Firebase Authentication. Check your connection or disable strict popup/tracker blockers.';
+      return 'Network error contacting Google / Firebase Authentication. Check your connection or disable strict tracker blockers.';
     case 'auth/account-exists-with-different-credential':
       return 'An account already exists with this email using a different sign-in provider.';
     case 'auth/user-disabled':
       return 'This Google account has been disabled in Firebase Authentication.';
     case 'auth/operation-not-supported-in-this-environment':
     case 'auth/web-storage-unsupported':
-      return 'Browser storage or popup isolation blocked Google Sign-In here. Please open in a standard browser tab or use Redirect Sign-In.';
+      return 'Browser storage isolation restricted popup sign-in. Use the Google Sign-In button below to sign in directly.';
     default: {
       const rawMsg = err instanceof Error ? err.message : String(err ?? 'Google sign-in failed.');
       return code && !rawMsg.includes(code) ? `${rawMsg} (${code})` : rawMsg;

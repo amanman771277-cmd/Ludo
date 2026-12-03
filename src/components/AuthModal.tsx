@@ -1,14 +1,14 @@
-import { useEffect, useState } from 'react';
-import { AlertCircle, X, Lock, Phone, User, ShieldCheck, ExternalLink } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, X, Lock, Phone, User, ShieldCheck } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { isFirebaseConfigured } from '../firebase';
 import { useI18n } from '../i18n/LanguageContext';
 import {
-  canUseRedirectAuth,
   completeGoogleProfileOnboarding,
   formatFirestoreUserError,
-  signInWithGooglePopup,
-  signInWithGoogleRedirect,
+  prewarmGoogleOneTap,
+  renderGoogleOneTapButton,
+  signInWithGoogleOneTap,
   signOutFirebase,
 } from '../services/firestoreService';
 import type { AuthResponse, UserProfile } from '../shared/types';
@@ -43,9 +43,9 @@ export function AuthModal({
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [showRedirectFallback, setShowRedirectFallback] = useState(false);
+  const [showGisButtonFallback, setShowGisButtonFallback] = useState(false);
+  const gisButtonContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const allowRedirect = canUseRedirectAuth();
   const displayError = error || (externalError ? tDynamic(externalError) : null);
 
   useEffect(() => {
@@ -57,8 +57,30 @@ export function AuthModal({
       setMode(initialMode);
     }
     setError(null);
-    setShowRedirectFallback(false);
+    setShowGisButtonFallback(false);
+    if (isFirebaseConfigured) {
+      void prewarmGoogleOneTap();
+    }
   }, [open, initialMode, pendingGoogleUser]);
+
+  useEffect(() => {
+    if (!open || !showGisButtonFallback || mode === 'complete-google' || !isFirebaseConfigured) {
+      return;
+    }
+    const el = gisButtonContainerRef.current;
+    if (!el) return;
+    void renderGoogleOneTapButton(
+      el,
+      () => {
+        setError(null);
+        setLoading(false);
+      },
+      (msg) => {
+        setError(tDynamic(msg));
+        setLoading(false);
+      }
+    );
+  }, [open, showGisButtonFallback, mode, tDynamic]);
 
   if (!open) return null;
 
@@ -66,31 +88,16 @@ export function AuthModal({
     setError(null);
     onClearExternalError?.();
     setLoading(true);
-    let redirected = false;
     try {
-      const res = await signInWithGooglePopup();
-      redirected = res.redirected;
+      const res = await signInWithGoogleOneTap();
+      if (res.cancelled) {
+        setShowGisButtonFallback(true);
+      }
     } catch (err) {
       const msg = err instanceof Error ? tDynamic(err.message) : copy.auth.errGoogleFailed;
       setError(msg);
-      if (allowRedirect) {
-        setShowRedirectFallback(true);
-      }
+      setShowGisButtonFallback(true);
     } finally {
-      if (!redirected) {
-        setLoading(false);
-      }
-    }
-  };
-
-  const handleGoogleRedirectSignIn = async () => {
-    setError(null);
-    onClearExternalError?.();
-    setLoading(true);
-    try {
-      await signInWithGoogleRedirect();
-    } catch (err) {
-      setError(err instanceof Error ? tDynamic(err.message) : copy.auth.errGoogleRedirectFailed);
       setLoading(false);
     }
   };
@@ -236,21 +243,12 @@ export function AuthModal({
               <ShieldCheck className="h-4 w-4" />
               <span>{loading ? copy.auth.signingIn : copy.auth.continueGoogle}</span>
             </button>
-            {allowRedirect && (
-              <button
-                type="button"
-                disabled={loading}
-                onClick={handleGoogleRedirectSignIn}
-                data-testid="google-redirect-signin-button"
-                className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                  showRedirectFallback
-                    ? 'border-[#D4AF37]/60 bg-[#D4AF37]/10 text-[#F8E7A6] hover:bg-[#D4AF37]/20'
-                    : 'border-white/15 bg-[#0E1814] text-[#CBD5CF] hover:border-white/30 hover:text-white'
-                }`}
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>{copy.auth.signInRedirect}</span>
-              </button>
+            {showGisButtonFallback && (
+              <div
+                ref={gisButtonContainerRef}
+                data-testid="google-gis-button-fallback"
+                className="flex min-h-[44px] w-full items-center justify-center overflow-hidden rounded-lg border border-white/10 bg-[#0E1814] py-1"
+              />
             )}
             {displayError && (
               <p

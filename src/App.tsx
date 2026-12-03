@@ -35,7 +35,6 @@ import {
   reconcileExpiredWithdrawalsInFirestore,
   reconcilePendingDepositInBackend,
   reconcilePendingDepositWithSmsInFirestore,
-  resolveGoogleRedirectResult,
   saveRealtimeMatchState,
   sendChallengeRealtime,
   signOutFirebase,
@@ -429,24 +428,6 @@ export default function App() {
       window.removeEventListener('beforeunload', handlePageHide);
     };
   }, [firebaseUser, user?.id, user?.authProvider, user?.isAdmin, user?.status, isFirebaseAdmin]);
-
-  // Surface any Google Redirect sign-in errors on return from OAuth redirect
-  useEffect(() => {
-    if (!isFirebaseConfigured) return;
-    let active = true;
-    void resolveGoogleRedirectResult().then(({ error }) => {
-      if (!active || !mountedRef.current || !error) return;
-      setAuthFlowError(error);
-      showToast(error, 'error');
-      if (activeViewRef.current !== 'admin') {
-        setAuthModalMode('login');
-        setAuthModalOpen(true);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [showToast]);
 
   // Firebase Auth & real-time user/admin subscriptions
   useEffect(() => {

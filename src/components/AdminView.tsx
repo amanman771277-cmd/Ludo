@@ -27,10 +27,10 @@ import {
   adminReviewWithdrawalInFirestore,
   adminUpdateSystemConfigInFirestore,
   adminUpdateUserInFirestore,
-  canUseRedirectAuth,
   ingestAndMatchSmsLogInFirestore,
-  signInWithGooglePopup,
-  signInWithGoogleRedirect,
+  prewarmGoogleOneTap,
+  renderGoogleOneTapButton,
+  signInWithGoogleOneTap,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
 import {
@@ -102,6 +102,8 @@ export function AdminView({
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+  const [showGisButtonFallback, setShowGisButtonFallback] = useState(false);
+  const gisButtonContainerRef = useRef<HTMLDivElement | null>(null);
 
   const safeDashboardDeposits = useMemo(
     () => toSafeArray<DepositRecord>(dashboard?.deposits),
@@ -267,33 +269,45 @@ export function AdminView({
     }
   };
 
+  const isAdminSignedIn = Boolean(adminToken || isFirebaseAdmin);
+
+  useEffect(() => {
+    if (!isAdminSignedIn && isFirebaseConfigured) {
+      void prewarmGoogleOneTap();
+    }
+  }, [isAdminSignedIn]);
+
+  useEffect(() => {
+    if (isAdminSignedIn || !showGisButtonFallback || !isFirebaseConfigured) return;
+    const el = gisButtonContainerRef.current;
+    if (!el) return;
+    void renderGoogleOneTapButton(
+      el,
+      () => {
+        setAuthError(null);
+        setAuthLoading(false);
+      },
+      (msg) => {
+        setAuthError(tDynamic(msg));
+        setAuthLoading(false);
+      }
+    );
+  }, [isAdminSignedIn, showGisButtonFallback, tDynamic]);
+
   const handleGoogleAdminSignIn = async () => {
     setAuthError(null);
     setAuthLoading(true);
-    let redirected = false;
     try {
-      const res = await signInWithGooglePopup();
-      redirected = res.redirected;
+      const res = await signInWithGoogleOneTap();
+      if (res.cancelled) {
+        setShowGisButtonFallback(true);
+      }
       // App.tsx handles Firebase admin detection and populates dashboard
     } catch (err) {
       const msg = err instanceof Error ? tDynamic(err.message) : copy.admin.errGoogleFailed;
       setAuthError(msg);
+      setShowGisButtonFallback(true);
     } finally {
-      if (!redirected) {
-        setAuthLoading(false);
-      }
-    }
-  };
-
-  const handleGoogleAdminRedirectSignIn = async () => {
-    setAuthError(null);
-    setAuthLoading(true);
-    try {
-      await signInWithGoogleRedirect();
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? tDynamic(err.message) : copy.admin.errGoogleRedirectFailed
-      );
       setAuthLoading(false);
     }
   };
@@ -598,15 +612,12 @@ export function AdminView({
                 <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
                 <span>{authLoading ? copy.admin.signingIn : copy.admin.signInGoogleAdmin}</span>
               </button>
-              {canUseRedirectAuth() && (
-                <button
-                  type="button"
-                  disabled={authLoading}
-                  onClick={handleGoogleAdminRedirectSignIn}
-                  className="flex w-full items-center justify-center rounded-lg border border-white/15 bg-[#0E1814] px-4 py-2 text-xs font-medium text-[#CBD5CF] hover:border-white/30 hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  {copy.admin.signInRedirect}
-                </button>
+              {showGisButtonFallback && (
+                <div
+                  ref={gisButtonContainerRef}
+                  data-testid="admin-google-gis-button-fallback"
+                  className="flex min-h-[44px] w-full items-center justify-center overflow-hidden rounded-lg border border-white/10 bg-[#0E1814] py-1"
+                />
               )}
               <div className="flex items-center gap-3 text-[11px] text-[#73857C]">
                 <span className="h-px flex-1 bg-white/10" />

@@ -1,5 +1,11 @@
 import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  setPersistence,
+  type Auth,
+} from 'firebase/auth';
 import { getDatabase, type Database } from 'firebase/database';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import appletConfig from '../firebase-applet-config.json';
@@ -162,6 +168,7 @@ let googleProviderInstance: GoogleAuthProvider | null = null;
 if (isFirebaseConfigured) {
   app = getApps().length > 0 ? getApp() : initializeApp(resolvedConfig);
   authInstance = getAuth(app);
+  void setPersistence(authInstance, browserLocalPersistence).catch(() => {});
   googleProviderInstance = new GoogleAuthProvider();
   googleProviderInstance.setCustomParameters({ prompt: 'select_account' });
 
@@ -181,6 +188,9 @@ export const auth = authInstance;
 export const db = dbInstance;
 export const rtdb = rtdbInstance;
 export const googleProvider = googleProviderInstance;
+export const googleOAuthClientId =
+  cleanEnv(import.meta.env.VITE_GOOGLE_CLIENT_ID) ||
+  cleanEnv((appletConfig as { oAuthClientId?: string }).oAuthClientId);
 
 export enum OperationType {
   CREATE = 'create',

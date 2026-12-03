@@ -16,10 +16,10 @@ import {
 } from 'firebase/firestore';
 import {
   browserLocalPersistence,
-  getRedirectResult,
+  GoogleAuthProvider,
   setPersistence,
+  signInWithCredential,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   type User as FirebaseUser,
 } from 'firebase/auth';
@@ -28,6 +28,7 @@ import {
   auth,
   databaseBackend,
   db,
+  googleOAuthClientId,
   googleProvider,
   handleFirestoreError,
   isFirebaseConfigured,
@@ -48,7 +49,6 @@ import type {
   WithdrawalRequest,
 } from '../shared/types';
 import {
-  canUseRedirectAuth,
   computeMatchStats,
   DEFAULT_SYSTEM_CONFIG,
   extractFirebaseAuthCode,
@@ -70,6 +70,13 @@ import {
   toSafeArray,
   type LiveLobbyPlayer,
 } from './dbMappers';
+import {
+  disableGoogleAutoSelect,
+  isFedCmAllowedInDocument,
+  loadGoogleIdentityScript,
+  promptGoogleOneTapCredential,
+  renderGoogleIdentityButton,
+} from './googleOneTap';
 import * as rtdbService from './rtdbService';
 import {
   getMatchCommissionPercent,
@@ -82,7 +89,6 @@ import {
 } from '../shared/smsParser';
 
 export {
-  canUseRedirectAuth,
   DEFAULT_SYSTEM_CONFIG,
   formatFirebaseAuthError,
   isBootstrapAdminEmail,
@@ -134,9 +140,42 @@ export function formatFirestoreUserError(err: unknown): string {
   return raw;
 }
 
-export async function signInWithGooglePopup(): Promise<{
+export async function prewarmGoogleOneTap(): Promise<void> {
+  if (!isFirebaseConfigured || !googleOAuthClientId) return;
+  await loadGoogleIdentityScript().catch(() => {});
+}
+
+export async function signInWithGoogleCredentialToken(idToken: string): Promise<FirebaseUser> {
+  if (!isFirebaseConfigured || !auth) {
+    throw new Error(
+      'Firebase configuration is missing. Check your VITE_FIREBASE_* environment variables or firebase-applet-config.json.'
+    );
+  }
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+  const credential = GoogleAuthProvider.credential(idToken);
+  const result = await signInWithCredential(auth, credential);
+  return result.user;
+}
+
+export async function renderGoogleOneTapButton(
+  container: HTMLElement,
+  onSignedIn?: (user: FirebaseUser) => void,
+  onError?: (message: string) => void
+): Promise<boolean> {
+  if (!isFirebaseConfigured || !googleOAuthClientId) return false;
+  return renderGoogleIdentityButton(container, googleOAuthClientId, async (idToken) => {
+    try {
+      const user = await signInWithGoogleCredentialToken(idToken);
+      onSignedIn?.(user);
+    } catch (err) {
+      onError?.(formatFirebaseAuthError(err));
+    }
+  });
+}
+
+export async function signInWithGoogleOneTap(): Promise<{
   user: FirebaseUser | null;
-  redirected: boolean;
+  cancelled: boolean;
 }> {
   if (!isFirebaseConfigured || !auth || !googleProvider) {
     throw new Error(
@@ -144,62 +183,45 @@ export async function signInWithGooglePopup(): Promise<{
     );
   }
 
-  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+  void setPersistence(auth, browserLocalPersistence).catch(() => {});
 
+  if (googleOAuthClientId && isFedCmAllowedInDocument()) {
+    try {
+      const promptRes = await promptGoogleOneTapCredential(googleOAuthClientId);
+      if (promptRes.credential) {
+        const user = await signInWithGoogleCredentialToken(promptRes.credential);
+        return { user, cancelled: false };
+      }
+      if (promptRes.cancelled) {
+        return { user: null, cancelled: true };
+      }
+    } catch (err) {
+      const code = extractFirebaseAuthCode(err);
+      if (code) {
+        const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
+        wrapped.code = code;
+        throw wrapped;
+      }
+    }
+  }
+
+  // Fallback to popup only when One Tap cannot display in this document (no signInWithRedirect anywhere)
   try {
     const cred = await signInWithPopup(auth, googleProvider);
-    return { user: cred.user, redirected: false };
+    return { user: cred.user, cancelled: false };
   } catch (err) {
     const code = extractFirebaseAuthCode(err);
-    const shouldFallbackRedirect =
-      canUseRedirectAuth() &&
-      (code === 'auth/popup-blocked' ||
-        code === 'auth/operation-not-supported-in-this-environment' ||
-        code === 'auth/web-storage-unsupported');
-
-    if (shouldFallbackRedirect) {
-      await signInWithRedirect(auth, googleProvider);
-      return { user: null, redirected: true };
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return { user: null, cancelled: true };
     }
-
     const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
     wrapped.code = code;
     throw wrapped;
   }
 }
 
-export async function signInWithGoogleRedirect(): Promise<void> {
-  if (!isFirebaseConfigured || !auth || !googleProvider) {
-    throw new Error(
-      'Firebase configuration is missing. Check your VITE_FIREBASE_* environment variables or firebase-applet-config.json.'
-    );
-  }
-  await setPersistence(auth, browserLocalPersistence).catch(() => {});
-  try {
-    await signInWithRedirect(auth, googleProvider);
-  } catch (err) {
-    const wrapped = new Error(formatFirebaseAuthError(err)) as Error & { code?: string };
-    wrapped.code = extractFirebaseAuthCode(err);
-    throw wrapped;
-  }
-}
-
-export async function resolveGoogleRedirectResult(): Promise<{
-  user: FirebaseUser | null;
-  error: string | null;
-}> {
-  if (!isFirebaseConfigured || !auth) {
-    return { user: null, error: null };
-  }
-  try {
-    const result = await getRedirectResult(auth);
-    return { user: result?.user ?? null, error: null };
-  } catch (err) {
-    return { user: null, error: formatFirebaseAuthError(err) };
-  }
-}
-
 export async function signOutFirebase(): Promise<void> {
+  disableGoogleAutoSelect();
   if (!auth) return;
   await signOut(auth);
 }
