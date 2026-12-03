@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
 import { toSafeArray } from '../services/dbMappers';
+import { safeJson } from '../utils/safeFetch';
 
 interface MatchStatsProps {
   user: UserProfile;
@@ -32,7 +33,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
     fetch('/api/users/me/match-stats', {
       headers: { Authorization: `Bearer ${authToken}` },
     })
-      .then((res) => (res.ok ? (res.json() as Promise<MatchStatsApiPayload>) : null))
+      .then((res) => (res.ok ? safeJson<MatchStatsApiPayload>(res) : null))
       .then((data) => {
         if (cancelled || !data) return;
         if (data.matchStats) setFetchedStats(data.matchStats);

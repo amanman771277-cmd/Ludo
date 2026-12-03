@@ -2229,6 +2229,7 @@ export async function persistDepositAndAuditInRtdb(params: {
   deposit: DepositRecord;
   auditLog?: DepositAuditLogEntry | null;
   user?: UserProfile | null;
+  ledgerEntry?: LedgerEntry | null;
 }): Promise<void> {
   if (!isRtdbBridgeReady()) return;
   const nowMs = Date.now();
@@ -2278,10 +2279,75 @@ export async function persistDepositAndAuditInRtdb(params: {
     }
   }
 
+  if (params.ledgerEntry) {
+    updates[`ledger/${params.ledgerEntry.id}`] = {
+      id: params.ledgerEntry.id,
+      userId: params.ledgerEntry.userId,
+      type: params.ledgerEntry.type,
+      amountETB: params.ledgerEntry.amountETB,
+      description: params.ledgerEntry.description.slice(0, 240),
+      status: params.ledgerEntry.status,
+      createdAtMs: params.ledgerEntry.createdAt,
+      createdAt: params.ledgerEntry.createdAt,
+      updatedAt: nowMs,
+    };
+  }
+
   if (params.auditLog) {
     updates[`auditLogs/${params.auditLog.id}`] = {
       ...params.auditLog,
       createdAtMs: params.auditLog.createdAt,
+      updatedAt: nowMs,
+    };
+  }
+
+  await rtdbPatch('', updates).catch(() => {});
+}
+
+export async function persistWithdrawalAndLedgerInRtdb(params: {
+  withdrawal: WithdrawalRequest;
+  user?: UserProfile | null;
+  ledgerEntry?: LedgerEntry | null;
+}): Promise<void> {
+  if (!isRtdbBridgeReady()) return;
+  const nowMs = Date.now();
+  const updates: Record<string, unknown> = {
+    [`withdrawals/${params.withdrawal.id}`]: {
+      id: params.withdrawal.id,
+      userId: params.withdrawal.userId,
+      userName: params.withdrawal.userName.slice(0, 60),
+      amountETB: params.withdrawal.amountETB,
+      payoutMethod: params.withdrawal.payoutMethod.slice(0, 40),
+      payoutAccount: params.withdrawal.payoutAccount.slice(0, 40),
+      accountHolder: params.withdrawal.accountHolder.slice(0, 60),
+      status: params.withdrawal.status,
+      createdAtMs: params.withdrawal.createdAt,
+      refundDeadlineMs: params.withdrawal.refundDeadline,
+      processedAtMs: params.withdrawal.processedAt,
+      ...(params.withdrawal.adminNote ? { adminNote: params.withdrawal.adminNote.slice(0, 240) } : {}),
+      createdAt: params.withdrawal.createdAt,
+      updatedAt: nowMs,
+    },
+  };
+
+  if (params.user) {
+    updates[`users/${params.user.id}/balanceETB`] = params.user.balanceETB;
+    updates[`users/${params.user.id}/lockedWithdrawalETB`] = params.user.lockedWithdrawalETB ?? 0;
+    updates[`users/${params.user.id}/updatedAt`] = nowMs;
+    updates[`lobbyPresence/${params.user.id}/balanceETB`] = params.user.balanceETB;
+    updates[`lobbyPresence/${params.user.id}/updatedAt`] = nowMs;
+  }
+
+  if (params.ledgerEntry) {
+    updates[`ledger/${params.ledgerEntry.id}`] = {
+      id: params.ledgerEntry.id,
+      userId: params.ledgerEntry.userId,
+      type: params.ledgerEntry.type,
+      amountETB: params.ledgerEntry.amountETB,
+      description: params.ledgerEntry.description.slice(0, 240),
+      status: params.ledgerEntry.status,
+      createdAtMs: params.ledgerEntry.createdAt,
+      createdAt: params.ledgerEntry.createdAt,
       updatedAt: nowMs,
     };
   }

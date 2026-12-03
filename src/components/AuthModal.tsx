@@ -11,8 +11,9 @@ import {
   signInWithGoogleOneTap,
   signOutFirebase,
 } from '../services/firestoreService';
-import { isTelegramMiniApp } from '../services/telegramWebApp';
+import { isTelegramMiniApp, isTelegramWebView } from '../services/telegramWebApp';
 import type { AuthResponse, UserProfile } from '../shared/types';
+import { safeJson } from '../utils/safeFetch';
 
 export type AuthModalMode = 'login' | 'register' | 'complete-google';
 
@@ -25,6 +26,7 @@ interface AuthModalProps {
   onClose: () => void;
   onAuthenticated: (auth: AuthResponse) => void;
   onGoogleProfileCompleted?: (user: UserProfile) => void;
+  onRetryTelegramAuth?: () => Promise<boolean>;
 }
 
 export function AuthModal({
@@ -36,6 +38,7 @@ export function AuthModal({
   onClose,
   onAuthenticated,
   onGoogleProfileCompleted,
+  onRetryTelegramAuth,
 }: AuthModalProps) {
   const { copy, tDynamic } = useI18n();
   const [mode, setMode] = useState<AuthModalMode>(initialMode);
@@ -46,6 +49,12 @@ export function AuthModal({
   const [loading, setLoading] = useState(false);
   const [showGisButtonFallback, setShowGisButtonFallback] = useState(false);
   const gisButtonContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const inTelegramWebView = isTelegramWebView();
+  const hasTelegramContext = isTelegramMiniApp();
+  const showGoogleSection = mode !== 'complete-google' && isFirebaseConfigured && !inTelegramWebView;
+  const showPhonePasswordTabs = mode !== 'complete-google' && (!isFirebaseConfigured || inTelegramWebView);
+  const showAuthForm = mode === 'complete-google' || !isFirebaseConfigured || inTelegramWebView;
 
   const displayError = error || (externalError ? tDynamic(externalError) : null);
 
@@ -59,13 +68,19 @@ export function AuthModal({
     }
     setError(null);
     setShowGisButtonFallback(false);
-    if (isFirebaseConfigured && !isTelegramMiniApp()) {
+    if (isFirebaseConfigured && !isTelegramWebView()) {
       void prewarmGoogleOneTap();
     }
   }, [open, initialMode, pendingGoogleUser]);
 
   useEffect(() => {
-    if (!open || !showGisButtonFallback || mode === 'complete-google' || !isFirebaseConfigured) {
+    if (
+      !open ||
+      !showGisButtonFallback ||
+      mode === 'complete-google' ||
+      !isFirebaseConfigured ||
+      inTelegramWebView
+    ) {
       return;
     }
     const el = gisButtonContainerRef.current;
@@ -81,7 +96,7 @@ export function AuthModal({
         setLoading(false);
       }
     );
-  }, [open, showGisButtonFallback, mode, tDynamic]);
+  }, [open, showGisButtonFallback, mode, inTelegramWebView, tDynamic]);
 
   if (!open) return null;
 
@@ -163,7 +178,8 @@ export function AuthModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as Partial<AuthResponse> & { error?: string };
+      const data =
+        (await safeJson<Partial<AuthResponse> & { error?: string }>(res)) ?? {};
 
       if (!res.ok || !data.authToken || !data.user) {
         setError(data.error ? tDynamic(data.error) : copy.auth.errAuthFailed);
@@ -203,7 +219,7 @@ export function AuthModal({
             <p className="mt-1 text-xs text-[#A3B3AA]">
               {mode === 'complete-google'
                 ? `${copy.auth.completeProfilePrefix} ${pendingGoogleUser?.email ?? copy.auth.googleAccountFallback}. ${copy.auth.completeProfileSuffix}`
-                : isFirebaseConfigured
+                : isFirebaseConfigured && !inTelegramWebView
                   ? copy.auth.googleSubtitle
                   : mode === 'login'
                     ? copy.auth.phoneLoginSubtitle
@@ -232,7 +248,7 @@ export function AuthModal({
           </p>
         </div>
 
-        {mode !== 'complete-google' && isFirebaseConfigured && (
+        {showGoogleSection && (
           <div className="mt-5 space-y-3">
             <button
               type="button"
@@ -265,7 +281,40 @@ export function AuthModal({
           </div>
         )}
 
-        {mode !== 'complete-google' && !isFirebaseConfigured && (
+        {inTelegramWebView && mode !== 'complete-google' && hasTelegramContext && onRetryTelegramAuth && (
+          <div className="mt-4">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => {
+                setError(null);
+                onClearExternalError?.();
+                setLoading(true);
+                void onRetryTelegramAuth()
+                  .then((ok) => {
+                    if (ok) {
+                      onClose();
+                    } else {
+                      setError(tDynamic(copy.app.telegramAuthFailed));
+                    }
+                  })
+                  .catch(() => {
+                    setError(tDynamic(copy.app.telegramAuthFailed));
+                  })
+                  .finally(() => {
+                    setLoading(false);
+                  });
+              }}
+              data-testid="telegram-retry-signin-button"
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#229ED9] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#1E8EC3] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{loading ? copy.auth.pleaseWait : 'Telegram'}</span>
+            </button>
+          </div>
+        )}
+
+        {showPhonePasswordTabs && (
           <div className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-[#0E1814] p-1">
             <button
               type="button"
@@ -298,7 +347,7 @@ export function AuthModal({
           </div>
         )}
 
-        {(mode === 'complete-google' || !isFirebaseConfigured) && (
+        {showAuthForm && (
           <form onSubmit={handleSubmit} className="mt-4 space-y-4">
             {(mode === 'register' || mode === 'complete-google') && (
               <div>

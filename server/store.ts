@@ -51,6 +51,7 @@ export class ClubStore {
   private phoneToUserId = new Map<string, string>();
   private userCredentials = new Map<string, { salt: string; hash: string }>();
   private sessionTokens = new Map<string, string>();
+  private revokedTokens = new Set<string>();
   private pendingUserNotices = new Map<string, string[]>();
   usedTransactionCodes = new Set<string>();
   deposits: DepositRecord[] = [];
@@ -72,9 +73,20 @@ export class ClubStore {
     'amanuelyohannes929@gmail.com',
   ]);
   private adminTokens = new Set<string>();
+  private revokedAdminTokens = new Set<string>();
+  private readonly sessionSigningKey: Buffer;
 
   constructor() {
     this.adminPhone = this.normalizePhone(process.env.ADMIN_PHONE || '0977127799') ?? '0977127799';
+    const secretSeed =
+      (process.env.SESSION_SECRET ?? '').trim() ||
+      (process.env.TELEGRAM_BOT_TOKEN ?? '').trim() ||
+      (process.env.FIREBASE_DATABASE_SECRET ?? '').trim() ||
+      (process.env.ADMIN_PASSCODE ?? '').trim() ||
+      (process.env.GEMINI_API_KEY ?? '').trim();
+    this.sessionSigningKey = secretSeed
+      ? crypto.createHmac('sha256', 'addis-ludo-club-session-v1').update(secretSeed).digest()
+      : crypto.randomBytes(32);
     this.seedInitialState();
   }
 
@@ -292,25 +304,133 @@ export class ClubStore {
     return { user, authToken, adminToken };
   }
 
+  private signPayload(prefix: string, payload: Record<string, unknown>): string {
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', this.sessionSigningKey)
+      .update(`${prefix}.${encoded}`)
+      .digest('base64url');
+    return `${prefix}.${encoded}.${sig}`;
+  }
+
+  private verifySignedPayload<T extends { exp?: number }>(
+    token: string | undefined,
+    expectedPrefix: string
+  ): T | null {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== expectedPrefix) return null;
+    const [prefix, encoded, providedSig] = parts;
+    if (!encoded || !providedSig) return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', this.sessionSigningKey)
+      .update(`${prefix}.${encoded}`)
+      .digest('base64url');
+
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+      if (typeof parsed.exp === 'number' && Date.now() > parsed.exp) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
   private issueSessionToken(userId: string): string {
-    const token = crypto.randomBytes(32).toString('hex');
+    const user = this.users.get(userId);
+    const now = Date.now();
+    const prv: 'telegram' | 'google' | 'local' =
+      user?.authProvider === 'telegram'
+        ? 'telegram'
+        : user?.authProvider === 'google'
+          ? 'google'
+          : 'local';
+    const claims: Record<string, unknown> = {
+      uid: userId,
+      prv,
+      iat: now,
+      exp: now + 7 * 24 * 60 * 60 * 1000,
+    };
+    if (prv === 'telegram' && user) {
+      claims.tgName = user.displayName.slice(0, 60);
+      claims.tgHandle = user.handle.slice(0, 40);
+      if (user.telegramUsername) {
+        claims.tgUsername = user.telegramUsername.slice(0, 32);
+      }
+    }
+    const token = this.signPayload('alc1', claims);
     this.sessionTokens.set(token, userId);
     return token;
   }
 
+  verifySessionTokenClaims(token: string | undefined): {
+    uid: string;
+    prv?: 'telegram' | 'google' | 'local';
+    tgName?: string;
+    tgHandle?: string;
+    tgUsername?: string;
+  } | null {
+    if (!token || this.revokedTokens.has(token)) return null;
+    const memUid = this.sessionTokens.get(token);
+    if (memUid) {
+      const u = this.users.get(memUid);
+      return {
+        uid: memUid,
+        prv: u?.authProvider,
+        tgName: u?.displayName,
+        tgHandle: u?.handle,
+        tgUsername: u?.telegramUsername,
+      };
+    }
+    const verified = this.verifySignedPayload<{
+      uid?: string;
+      prv?: 'telegram' | 'google' | 'local';
+      tgName?: string;
+      tgHandle?: string;
+      tgUsername?: string;
+      exp?: number;
+    }>(token, 'alc1');
+    if (!verified?.uid || typeof verified.uid !== 'string') return null;
+    return {
+      uid: verified.uid,
+      prv: verified.prv,
+      tgName: verified.tgName,
+      tgHandle: verified.tgHandle,
+      tgUsername: verified.tgUsername,
+    };
+  }
+
   getUserForSessionToken(token: string | undefined): UserProfile | null {
-    if (!token) return null;
-    const userId = this.sessionTokens.get(token);
-    if (!userId) return null;
-    return this.users.get(userId) ?? null;
+    const claims = this.verifySessionTokenClaims(token);
+    if (!claims) return null;
+    return this.users.get(claims.uid) ?? null;
   }
 
   revokeSessionToken(token: string | undefined, adminToken?: string) {
     if (token) {
       this.sessionTokens.delete(token);
+      this.revokedTokens.add(token);
+      if (this.revokedTokens.size > 1000) {
+        const first = this.revokedTokens.values().next().value;
+        if (first) this.revokedTokens.delete(first);
+      }
     }
     if (adminToken) {
       this.adminTokens.delete(adminToken);
+      this.revokedAdminTokens.add(adminToken);
+      if (this.revokedAdminTokens.size > 500) {
+        const first = this.revokedAdminTokens.values().next().value;
+        if (first) this.revokedAdminTokens.delete(first);
+      }
     }
   }
 
@@ -466,14 +586,21 @@ export class ClubStore {
   }
 
   private issueAdminToken(): string {
-    const token = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
+    const token = this.signPayload('alc_adm1', {
+      role: 'admin',
+      iat: now,
+      exp: now + 7 * 24 * 60 * 60 * 1000,
+    });
     this.adminTokens.add(token);
     return token;
   }
 
   isValidAdminToken(token: string | undefined): boolean {
-    if (!token) return false;
-    return this.adminTokens.has(token);
+    if (!token || this.revokedAdminTokens.has(token)) return false;
+    if (this.adminTokens.has(token)) return true;
+    const verified = this.verifySignedPayload<{ role?: string; exp?: number }>(token, 'alc_adm1');
+    return verified?.role === 'admin';
   }
 
   getAdminDashboard(): AdminDashboardPayload {

@@ -52,7 +52,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       );
 
       return (
-        <div className="flex min-h-screen items-center justify-center bg-[#0A110E] p-6 text-[#F3F6F4]">
+        <div className="flex min-h-[var(--tg-viewport-stable-height,100dvh)] items-center justify-center bg-[#0A110E] p-6 text-[#F3F6F4]">
           <div className="w-full max-w-md rounded-2xl border border-[#DC2626]/40 bg-[#13201A] p-6 shadow-2xl">
             <div className="flex items-center gap-2.5 text-[#FCA5A5]">
               <AlertTriangle className="h-5 w-5 shrink-0" />

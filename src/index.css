@@ -8,6 +8,13 @@
 }
 
 @layer base {
+  html,
+  body {
+    overflow-x: clip;
+    overscroll-behavior-y: contain;
+    min-height: 100%;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: #0A110E;

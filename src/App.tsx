@@ -67,7 +67,13 @@ import {
   createClientMatchState,
   pickClientBotToken,
 } from './services/localMatchEngine';
-import { getTelegramLaunchContext, isTelegramMiniApp } from './services/telegramWebApp';
+import {
+  getTelegramLaunchContext,
+  initTelegramWebAppSdk,
+  isTelegramMiniApp,
+  isTelegramWebView,
+} from './services/telegramWebApp';
+import { safeJson } from './utils/safeFetch';
 import type {
   AdminDashboardPayload,
   AuthResponse,
@@ -82,6 +88,16 @@ import type {
   WithdrawalRequest,
 } from './shared/types';
 import { compactTransactionRef } from './shared/smsParser';
+
+function safePushPath(targetPath: string): void {
+  try {
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+  } catch {
+    // Ignore history restrictions in embedded WebViews
+  }
+}
 
 function hasSessionMatchFlag(prefix: string, matchId: string): boolean {
   try {
@@ -262,13 +278,13 @@ export default function App() {
           clearTimeout(timeoutId);
           if (!res.ok) {
             if (showFeedbackOnError && mountedRef.current) {
-              const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+              const errData = await safeJson<{ error?: string }>(res);
               showToast(errData?.error ?? copyRef.current.app.telegramAuthFailed, 'error');
             }
             return false;
           }
 
-          const data = (await res.json()) as AuthResponse;
+          const data = await safeJson<AuthResponse>(res);
           if (!mountedRef.current || !data?.authToken || !data?.user) {
             return false;
           }
@@ -331,8 +347,15 @@ export default function App() {
 
   const openAuthModal = useCallback(
     (mode: AuthModalMode = 'login') => {
-      if (isTelegramMiniApp() && userRef.current?.authProvider !== 'telegram') {
-        void performTelegramSignIn(true);
+      const tgCtx = getTelegramLaunchContext();
+      if (tgCtx && userRef.current?.authProvider !== 'telegram') {
+        void performTelegramSignIn(true).then((ok) => {
+          if (!ok && mountedRef.current) {
+            setAuthFlowError(null);
+            setAuthModalMode(mode);
+            setAuthModalOpen(true);
+          }
+        });
         return;
       }
       setAuthFlowError(null);
@@ -352,16 +375,11 @@ export default function App() {
     (view: AppView) => {
       if (view === 'admin' && !isAdminSession && user) {
         setActiveView('lobby');
-        if (window.location.pathname !== '/') {
-          window.history.pushState({}, '', '/');
-        }
+        safePushPath('/');
         return;
       }
       setActiveView(view);
-      const targetPath = view === 'admin' ? '/admin' : '/';
-      if (window.location.pathname !== targetPath) {
-        window.history.pushState({}, '', targetPath);
-      }
+      safePushPath(view === 'admin' ? '/admin' : '/');
     },
     [isAdminSession, user]
   );
@@ -369,16 +387,14 @@ export default function App() {
   useEffect(() => {
     if (activeView === 'admin' && user && !isAdminSession) {
       setActiveView('lobby');
-      if (window.location.pathname !== '/') {
-        window.history.pushState({}, '', '/');
-      }
+      safePushPath('/');
       return;
     }
     if (activeView === 'admin' && adminToken && !isFirebaseAdmin) {
       void fetch('/api/admin/dashboard', {
         headers: { Authorization: `Bearer ${adminToken}` },
       })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? safeJson<AdminDashboardPayload>(r) : null))
         .then((dash: AdminDashboardPayload | null) => {
           if (dash) setAdminDashboard(dash);
         })
@@ -415,7 +431,7 @@ export default function App() {
           if (mountedRef.current) setBootstrapReady(true);
           return;
         }
-        const data = (await res.json()) as {
+        const data = await safeJson<{
           user: UserProfile | null;
           config: SystemConfig;
           onlineInTier: UserProfile[];
@@ -425,8 +441,8 @@ export default function App() {
           withdrawals: WithdrawalRequest[];
           activeMatch: MatchState | null;
           notifications?: string[];
-        };
-        if (!mountedRef.current) return;
+        }>(res);
+        if (!mountedRef.current || !data) return;
         const isGoogleUser = userRef.current?.authProvider === 'google';
         const isTelegramWithoutToken =
           userRef.current?.authProvider === 'telegram' && !token;
@@ -465,8 +481,11 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    initTelegramWebAppSdk();
+
     const tryDelayedTelegramAuth = () => {
       if (!active || userRef.current?.authProvider === 'telegram') return;
+      initTelegramWebAppSdk();
       if (getTelegramLaunchContext()) {
         void performTelegramSignIn(false);
       }
@@ -478,6 +497,12 @@ export default function App() {
     tgScript?.addEventListener('load', tryDelayedTelegramAuth);
     window.addEventListener('load', tryDelayedTelegramAuth);
 
+    const lateCheckTimers: Array<ReturnType<typeof setTimeout>> = [];
+    if (isTelegramWebView()) {
+      lateCheckTimers.push(setTimeout(tryDelayedTelegramAuth, 300));
+      lateCheckTimers.push(setTimeout(tryDelayedTelegramAuth, 1100));
+    }
+
     const initStartup = async () => {
       const tgCtx = getTelegramLaunchContext();
       if (tgCtx) {
@@ -487,6 +512,15 @@ export default function App() {
           signedIn ? authTokenRef.current : null,
           userRef.current?.currentTier ?? publicTier
         );
+        if (!signedIn && active && userRef.current?.authProvider !== 'telegram') {
+          lateCheckTimers.push(
+            setTimeout(() => {
+              if (active && userRef.current?.authProvider !== 'telegram') {
+                void performTelegramSignIn(false);
+              }
+            }, 1300)
+          );
+        }
         return;
       }
       await fetchBootstrap(null, publicTier);
@@ -494,10 +528,25 @@ export default function App() {
     void initStartup();
     return () => {
       active = false;
+      for (const t of lateCheckTimers) clearTimeout(t);
       tgScript?.removeEventListener('load', tryDelayedTelegramAuth);
       window.removeEventListener('load', tryDelayedTelegramAuth);
     };
   }, [fetchBootstrap, performTelegramSignIn]);
+
+  // Periodic serverless HTTP sync for Telegram Mini App users when WebSocket is unavailable
+  useEffect(() => {
+    if (user?.authProvider !== 'telegram') return;
+    const timer = setInterval(() => {
+      if (!mountedRef.current) return;
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (authTokenRef.current) {
+        void fetchBootstrap(authTokenRef.current, userRef.current?.currentTier ?? publicTier);
+      }
+    }, 40_000);
+    return () => clearInterval(timer);
+  }, [user?.authProvider, fetchBootstrap, publicTier]);
 
   useEffect(() => {
     if (!activeMatch || activeMatch.phase === 'FINISHED') return;
@@ -615,13 +664,13 @@ export default function App() {
           }),
         });
         if (!res.ok || !mountedRef.current) return;
-        const syncData = (await res.json()) as {
+        const syncData = await safeJson<{
           authToken: string;
           adminToken?: string;
           activeMatch?: MatchState | null;
           pendingSmsLogs?: SmsLogRecord[];
-        };
-        if (!mountedRef.current) return;
+        }>(res);
+        if (!mountedRef.current || !syncData?.authToken) return;
 
         setAuthToken(syncData.authToken);
         authTokenRef.current = syncData.authToken;
@@ -737,9 +786,7 @@ export default function App() {
           if (effectiveAdmin && adminAutoRedirectedUidRef.current !== fbUser.uid) {
             adminAutoRedirectedUidRef.current = fbUser.uid;
             setActiveView('admin');
-            if (window.location.pathname !== '/admin') {
-              window.history.pushState({}, '', '/admin');
-            }
+            safePushPath('/admin');
           }
 
           void syncFirebaseProfileToServer(effectiveProfile, effectiveAdmin);
@@ -915,9 +962,9 @@ export default function App() {
     freshLivePlayers,
   ]);
 
-  // Global notification toast when a Firebase user's pending deposit becomes Verified & credited
+  // Global notification toast when a Google or Telegram user's pending deposit becomes Verified/Rejected
   useEffect(() => {
-    if (!user || user.authProvider !== 'google') {
+    if (!user || (user.authProvider !== 'google' && user.authProvider !== 'telegram')) {
       globalSeenDepositsRef.current.clear();
       globalSeenDepsInitUserRef.current = null;
       return;
@@ -980,11 +1027,11 @@ export default function App() {
             }),
           });
           if (notifyRes.ok) {
-            const notifyData = (await notifyRes.json()) as {
+            const notifyData = await safeJson<{
               matched?: boolean;
               rejected?: boolean;
-            };
-            if (notifyData.matched || notifyData.rejected) continue;
+            }>(notifyRes);
+            if (notifyData?.matched || notifyData?.rejected) continue;
           }
         }
         await reconcilePendingDepositInBackend(dep);
@@ -1471,8 +1518,8 @@ export default function App() {
           return;
         }
         if (!res.ok || !mountedRef.current) return;
-        const data = (await res.json()) as { match?: MatchState };
-        if (data.match && mountedRef.current) {
+        const data = await safeJson<{ match?: MatchState }>(res);
+        if (data?.match && mountedRef.current) {
           applyIncomingMatchState(data.match);
           if (data.match.phase === 'FINISHED') {
             void fetchBootstrap(token);
@@ -1524,8 +1571,8 @@ export default function App() {
           signal: controller.signal,
         });
         if (!res.ok || !mountedRef.current) return;
-        const data = (await res.json()) as { match?: MatchState | null };
-        if (data.match && mountedRef.current) {
+        const data = await safeJson<{ match?: MatchState | null }>(res);
+        if (data?.match && mountedRef.current) {
           applyIncomingMatchState(data.match);
         }
       } catch {
@@ -1543,8 +1590,13 @@ export default function App() {
 
     const connect = () => {
       if (closed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      let ws: WebSocket;
+      try {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      } catch {
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -1626,11 +1678,11 @@ export default function App() {
                     }),
                   });
                   if (!r.ok) return;
-                  const syncData = (await r.json()) as {
+                  const syncData = await safeJson<{
                     authToken?: string;
                     adminToken?: string;
                     pendingSmsLogs?: SmsLogRecord[];
-                  } | null;
+                  }>(r);
                   if (!syncData?.authToken || !mountedRef.current) return;
                   setAuthToken(syncData.authToken);
                   authTokenRef.current = syncData.authToken;
@@ -1816,9 +1868,7 @@ export default function App() {
         setAdminDashboard(auth.adminDashboard);
         sendWs('admin:subscribe', { token: auth.adminToken });
         setActiveView('admin');
-        if (window.location.pathname !== '/admin') {
-          window.history.pushState({}, '', '/admin');
-        }
+        safePushPath('/admin');
         showToast(copyRef.current.app.signedInAdmin);
       } else {
         setAdminToken(null);
@@ -1826,9 +1876,7 @@ export default function App() {
         setAdminDashboard(null);
         if (activeView === 'admin') {
           setActiveView('lobby');
-          if (window.location.pathname !== '/') {
-            window.history.pushState({}, '', '/');
-          }
+          safePushPath('/');
         }
         const safeAuthNotifications = toSafeArray<string>(auth.notifications);
         if (safeAuthNotifications.length > 0) {
@@ -1914,9 +1962,7 @@ export default function App() {
     setRtdbActiveMatchId(null);
     if (activeView === 'admin' || activeView === 'arena') {
       setActiveView('lobby');
-      if (window.location.pathname !== '/') {
-        window.history.pushState({}, '', '/');
-      }
+      safePushPath('/');
     }
     showToast(copyRef.current.app.signedOut);
     void fetchBootstrap(null, publicTier);
@@ -1978,8 +2024,8 @@ export default function App() {
             body: JSON.stringify({}),
           });
           if (res.ok) {
-            const data = (await res.json()) as { match?: MatchState };
-            if (data.match) {
+            const data = await safeJson<{ match?: MatchState }>(res);
+            if (data?.match) {
               applyIncomingMatchState(data.match);
             }
             return;
@@ -2071,8 +2117,8 @@ export default function App() {
             body: JSON.stringify({ tokenIndex }),
           });
           if (res.ok) {
-            const data = (await res.json()) as { match?: MatchState };
-            if (data.match) {
+            const data = await safeJson<{ match?: MatchState }>(res);
+            if (data?.match) {
               applyIncomingMatchState(data.match);
               if (data.match.phase === 'FINISHED') {
                 void fetchBootstrap(token);
@@ -2172,8 +2218,8 @@ export default function App() {
             body: JSON.stringify({}),
           });
           if (res.ok) {
-            const data = (await res.json()) as { match?: MatchState };
-            if (data.match) {
+            const data = await safeJson<{ match?: MatchState }>(res);
+            if (data?.match) {
               applyIncomingMatchState(data.match);
               void fetchBootstrap(token);
             }
@@ -2265,7 +2311,7 @@ export default function App() {
       },
       body: JSON.stringify({ username: cleanName }),
     });
-    const data = (await res.json()) as { user?: UserProfile; error?: string };
+    const data = (await safeJson<{ user?: UserProfile; error?: string }>(res)) ?? {};
     if (res.ok && data.user) {
       setUser(data.user);
       showToast(`${copyRef.current.app.usernameUpdatedPrefix} ${data.user.displayName}.`);
@@ -2324,7 +2370,7 @@ export default function App() {
 
   if (!bootstrapReady) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
+      <div className="flex min-h-[var(--tg-viewport-stable-height,100dvh)] items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
         {copy.app.loading}
       </div>
     );
@@ -2336,7 +2382,7 @@ export default function App() {
       : toSafeArray<ChallengeInvite>(incomingChallenges);
 
   return (
-    <div className="min-h-screen bg-[#0A110E] text-[#F3F6F4]">
+    <div className="min-h-[var(--tg-viewport-stable-height,100dvh)] bg-[#0A110E] text-[#F3F6F4] pb-[env(safe-area-inset-bottom)]">
       <div className="sticky top-0 z-[100]">
         <Header
           activeView={activeView}
@@ -2714,6 +2760,7 @@ export default function App() {
         onClearExternalError={() => setAuthFlowError(null)}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
+        onRetryTelegramAuth={() => performTelegramSignIn(true)}
         onGoogleProfileCompleted={(profile) => {
           setPendingGoogleUser(null);
           setAuthFlowError(null);
@@ -2725,9 +2772,7 @@ export default function App() {
           if (effectiveAdmin) {
             setIsFirebaseAdmin(true);
             setActiveView('admin');
-            if (window.location.pathname !== '/admin') {
-              window.history.pushState({}, '', '/admin');
-            }
+            safePushPath('/admin');
             showToast(copyRef.current.app.signedInAdmin);
           } else {
             showToast(

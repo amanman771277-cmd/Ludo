@@ -33,6 +33,8 @@ import {
   signInWithGoogleOneTap,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
+import { isTelegramWebView } from '../services/telegramWebApp';
+import { safeJson } from '../utils/safeFetch';
 import {
   getCommissionPercent,
   getMatchCommissionPercent,
@@ -258,7 +260,8 @@ export function AdminView({
           password,
         }),
       });
-      const authData = (await authRes.json()) as Partial<AdminLoginPayload> & { error?: string };
+      const authData =
+        (await safeJson<Partial<AdminLoginPayload> & { error?: string }>(authRes)) ?? {};
       if (!authRes.ok || !authData.adminToken || !authData.authToken || !authData.user || !authData.dashboard) {
         setAuthError(authData.error ? tDynamic(authData.error) : copy.admin.errAuthFailed);
         return;
@@ -276,13 +279,15 @@ export function AdminView({
   const isAdminSignedIn = Boolean(adminToken || isFirebaseAdmin);
 
   useEffect(() => {
-    if (!isAdminSignedIn && isFirebaseConfigured) {
+    if (!isAdminSignedIn && isFirebaseConfigured && !isTelegramWebView()) {
       void prewarmGoogleOneTap();
     }
   }, [isAdminSignedIn]);
 
   useEffect(() => {
-    if (isAdminSignedIn || !showGisButtonFallback || !isFirebaseConfigured) return;
+    if (isAdminSignedIn || !showGisButtonFallback || !isFirebaseConfigured || isTelegramWebView()) {
+      return;
+    }
     const el = gisButtonContainerRef.current;
     if (!el) return;
     void renderGoogleOneTapButton(
@@ -347,7 +352,8 @@ export function AdminView({
       },
       body: JSON.stringify({ action, note }),
     });
-    const data = (await res.json()) as { dashboard?: AdminDashboardPayload; error?: string };
+    const data =
+      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
       setInspectScreenshot((prev) =>
@@ -393,7 +399,8 @@ export function AdminView({
       },
       body: JSON.stringify({ action }),
     });
-    const data = (await res.json()) as { dashboard?: AdminDashboardPayload; error?: string };
+    const data =
+      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
       setActionMessage(
@@ -445,7 +452,7 @@ export function AdminView({
             commissionRate: comm,
           }),
         })
-          .then((r) => (r.ok ? r.json() : null))
+          .then((r) => (r.ok ? safeJson<{ dashboard?: AdminDashboardPayload }>(r) : null))
           .then((d: { dashboard?: AdminDashboardPayload } | null) => {
             if (d?.dashboard) onAdminDashboardUpdate(d.dashboard);
           })
@@ -468,7 +475,8 @@ export function AdminView({
         commissionRate: comm,
       }),
     });
-    const data = (await res.json()) as { dashboard?: AdminDashboardPayload; error?: string };
+    const data =
+      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
       setActionMessage(copy.admin.configSavedMsg);
@@ -494,7 +502,7 @@ export function AdminView({
       },
       body: JSON.stringify(payload),
     });
-    const data = (await res.json()) as { dashboard?: AdminDashboardPayload };
+    const data = (await safeJson<{ dashboard?: AdminDashboardPayload }>(res)) ?? {};
     if (res.ok && data.dashboard) {
       onAdminDashboardUpdate(data.dashboard);
       setActionMessage(copy.admin.userUpdatedMsg);
@@ -548,13 +556,14 @@ export function AdminView({
           rawText,
         }),
       });
-      const data = (await res.json()) as {
-        dashboard?: AdminDashboardPayload;
-        matchedDepositId?: string | null;
-        duplicate?: boolean;
-        mismatchReason?: string;
-        error?: string;
-      };
+      const data =
+        (await safeJson<{
+          dashboard?: AdminDashboardPayload;
+          matchedDepositId?: string | null;
+          duplicate?: boolean;
+          mismatchReason?: string;
+          error?: string;
+        }>(res)) ?? {};
       if (res.ok && data.dashboard) {
         onAdminDashboardUpdate(data.dashboard);
         setSmsRefInput('');

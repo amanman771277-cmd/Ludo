@@ -29,6 +29,7 @@ import {
   submitDepositInFirestore,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
+import { safeJson } from '../utils/safeFetch';
 
 const CLOUDINARY_CLOUD_NAME = 'du5fpqadb';
 const CLOUDINARY_UPLOAD_PRESET = 'Ludovico';
@@ -220,7 +221,7 @@ export function WalletView({
           }
         );
         if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { duplicate?: boolean };
+        const data = (await safeJson<{ duplicate?: boolean }>(res)) ?? {};
         if (!cancelled) {
           setDuplicateDetected(Boolean(data.duplicate));
         }
@@ -278,12 +279,13 @@ export function WalletView({
         },
         body: JSON.stringify({ screenshotDataUrl: dataUrl }),
       });
-      const data = (await res.json()) as {
-        extraction?: OcrExtractionResult;
-        duplicateDetected?: boolean;
-        duplicateMessage?: string;
-        error?: string;
-      };
+      const data =
+        (await safeJson<{
+          extraction?: OcrExtractionResult;
+          duplicateDetected?: boolean;
+          duplicateMessage?: string;
+          error?: string;
+        }>(res)) ?? {};
 
       if (!res.ok || !data.extraction) {
         setOcrError(
@@ -325,7 +327,7 @@ export function WalletView({
         }
       );
       if (directRes.ok) {
-        const directData = (await directRes.json()) as { secure_url?: string };
+        const directData = (await safeJson<{ secure_url?: string }>(directRes)) ?? {};
         if (directData.secure_url) {
           setUploadedUrl(directData.secure_url);
           setUploadProvider('cloudinary');
@@ -343,10 +345,11 @@ export function WalletView({
         },
         body: JSON.stringify({ screenshotDataUrl: fallbackDataUrl }),
       });
-      const relayData = (await relayRes.json()) as {
-        url?: string;
-        provider?: 'cloudinary' | 'inline';
-      };
+      const relayData =
+        (await safeJson<{
+          url?: string;
+          provider?: 'cloudinary' | 'inline';
+        }>(relayRes)) ?? {};
       if (relayRes.ok && relayData.url) {
         setUploadedUrl(relayData.url);
         setUploadProvider(relayData.provider ?? 'cloudinary');
@@ -421,10 +424,11 @@ export function WalletView({
               body: JSON.stringify({ screenshotDataUrl }),
             });
             if (relayRes.ok) {
-              const relayData = (await relayRes.json()) as {
-                url?: string;
-                provider?: 'cloudinary' | 'inline';
-              };
+              const relayData =
+                (await safeJson<{
+                  url?: string;
+                  provider?: 'cloudinary' | 'inline';
+                }>(relayRes)) ?? {};
               if (relayData.url) {
                 finalReceiptUrl = relayData.url;
                 finalProvider = relayData.provider ?? 'cloudinary';
@@ -519,12 +523,13 @@ export function WalletView({
               }),
             });
             if (notifyRes.ok) {
-              const notifyData = (await notifyRes.json()) as {
-                matched?: boolean;
-                rejected?: boolean;
-                duplicate?: boolean;
-                mismatchReason?: string;
-              };
+              const notifyData =
+                (await safeJson<{
+                  matched?: boolean;
+                  rejected?: boolean;
+                  duplicate?: boolean;
+                  mismatchReason?: string;
+                }>(notifyRes)) ?? {};
               matchedImmediately = Boolean(notifyData.matched);
               rejectedImmediately = Boolean(notifyData.rejected);
               duplicateImmediately = Boolean(notifyData.duplicate);
@@ -605,17 +610,18 @@ export function WalletView({
           screenshotDataUrl: attachedScreenshot || undefined,
         }),
       });
-      const data = (await res.json()) as {
-        deposit?: DepositRecord;
-        user?: UserProfile;
-        deposits?: DepositRecord[];
-        ledger?: LedgerEntry[];
-        autoMatched?: boolean;
-        rejected?: boolean;
-        duplicate?: boolean;
-        mismatchReason?: string;
-        error?: string;
-      };
+      const data =
+        (await safeJson<{
+          deposit?: DepositRecord;
+          user?: UserProfile;
+          deposits?: DepositRecord[];
+          ledger?: LedgerEntry[];
+          autoMatched?: boolean;
+          rejected?: boolean;
+          duplicate?: boolean;
+          mismatchReason?: string;
+          error?: string;
+        }>(res)) ?? {};
 
       if (!res.ok) {
         if (res.status === 409) {
@@ -731,12 +737,13 @@ export function WalletView({
           accountHolder,
         }),
       });
-      const data = (await res.json()) as {
-        user?: UserProfile;
-        withdrawals?: WithdrawalRequest[];
-        ledger?: LedgerEntry[];
-        error?: string;
-      };
+      const data =
+        (await safeJson<{
+          user?: UserProfile;
+          withdrawals?: WithdrawalRequest[];
+          ledger?: LedgerEntry[];
+          error?: string;
+        }>(res)) ?? {};
 
       if (!res.ok || !data.user) {
         setWithdrawError(data.error ? tDynamic(data.error) : copy.wallet.errWithdrawFailed);

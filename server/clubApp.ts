@@ -13,6 +13,7 @@ import {
   isRtdbBridgeReady,
   NOT_FOUND_SMS_REASON,
   persistDepositAndAuditInRtdb,
+  persistWithdrawalAndLedgerInRtdb,
   reconcileDepositWithUnmatchedSmsInRtdb,
   reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
@@ -596,11 +597,42 @@ export function createClubServer(): ClubServerInstance {
     return header?.startsWith('Bearer ') ? header.slice(7).trim() : undefined;
   };
 
-  const requireSessionUser = (req: Request, res: Response): UserProfile | null => {
+  const resolveUserByToken = async (token: string | undefined): Promise<UserProfile | null> => {
+    const claims = store.verifySessionTokenClaims(token);
+    if (!claims) return null;
+
+    let user = store.users.get(claims.uid) ?? null;
+    if (!user && (claims.prv === 'telegram' || /^\d{5,20}$/.test(claims.uid))) {
+      const displayName = (claims.tgName ?? '').trim() || `Player ${claims.uid.slice(-4)}`;
+      const handle = (claims.tgHandle ?? '').trim() || `@tg_${claims.uid.slice(-6)}`;
+      const rtdbHydration = await upsertAndLoadTelegramUserInRtdb({
+        telegramId: claims.uid,
+        firstName: displayName,
+        displayName,
+        handle,
+        username: claims.tgUsername,
+      }).catch(() => null);
+
+      user = store.authenticateTelegramUser({
+        telegramId: claims.uid,
+        displayName,
+        handle,
+        username: claims.tgUsername,
+        rtdbHydration,
+      }).user;
+    }
+
+    return user;
+  };
+
+  const resolveSessionUser = async (
+    req: Request,
+    res: Response
+  ): Promise<UserProfile | null> => {
     const token = extractBearerToken(req);
-    const user = store.getUserForSessionToken(token);
+    const user = await resolveUserByToken(token);
     if (!user) {
-      res.status(401).json({ error: 'Please sign in with your phone number and password.' });
+      res.status(401).json({ error: 'Your session expired. Please sign in again.' });
       return null;
     }
     if (user.status === 'suspended') {
@@ -761,13 +793,13 @@ export function createClubServer(): ClubServerInstance {
     await syncServerConfigFromFirebase();
     reconcileExpiredWithdrawals();
     const token = extractBearerToken(req);
-    const user = store.getUserForSessionToken(token);
+    const user = await resolveUserByToken(token);
     const requestedTier = Number(req.query.tier);
     const tier = store.config.stakeTiers.includes(requestedTier)
       ? requestedTier
       : user?.currentTier ?? store.config.stakeTiers[0] ?? 100;
 
-    if (!user) {
+    if (!user || user.status === 'suspended') {
       res.json({
         user: null,
         config: store.config,
@@ -786,10 +818,13 @@ export function createClubServer(): ClubServerInstance {
       if (user.currentTier !== requestedTier) {
         user.currentTier = requestedTier;
         if (user.authProvider === 'telegram') {
-          void syncServerUserStateToRtdb(user);
+          await syncServerUserStateToRtdb(user).catch(() => {});
         }
         broadcastLobbyState();
       }
+    } else if (user.authProvider === 'telegram') {
+      user.online = true;
+      await syncServerUserStateToRtdb(user).catch(() => {});
     }
     const activeMatch = store.getActiveMatchForUser(user.id);
     const notifications = store.consumeUserNotices(user.id);
@@ -1022,8 +1057,8 @@ export function createClubServer(): ClubServerInstance {
     });
   });
 
-  app.post('/api/users/profile', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.post('/api/users/profile', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const { username } = req.body as { username?: string };
     const cleanName = (username ?? '').trim().slice(0, 28);
@@ -1034,15 +1069,15 @@ export function createClubServer(): ClubServerInstance {
     user.displayName = cleanName;
     user.handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
     if (user.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(user);
+      await syncServerUserStateToRtdb(user).catch(() => {});
     }
     broadcastLobbyState();
     broadcastAdminDashboard();
     res.json({ user });
   });
 
-  app.get('/api/users/me/match-stats', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.get('/api/users/me/match-stats', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const stats = store.getUserMatchStatistics(user.id);
     res.json({
@@ -1052,8 +1087,8 @@ export function createClubServer(): ClubServerInstance {
     });
   });
 
-  app.post('/api/users/payout-accounts', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.post('/api/users/payout-accounts', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
 
     const { preferredMethod, telebirr, cbe } = req.body as {
@@ -1132,7 +1167,7 @@ export function createClubServer(): ClubServerInstance {
     };
 
     if (user.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(user);
+      await syncServerUserStateToRtdb(user).catch(() => {});
     }
 
     broadcastLobbyState();
@@ -1141,15 +1176,15 @@ export function createClubServer(): ClubServerInstance {
   });
 
   // --- Match State & Action REST Fallbacks (Authenticated) ---
-  app.get('/api/matches/active', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.get('/api/matches/active', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const activeMatch = store.getActiveMatchForUser(user.id);
     res.json({ match: activeMatch });
   });
 
-  app.get('/api/matches/:matchId', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.get('/api/matches/:matchId', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const match = store.matches.get(req.params.matchId);
     if (!match) {
@@ -1163,8 +1198,8 @@ export function createClubServer(): ClubServerInstance {
     res.json({ match });
   });
 
-  app.post('/api/matches/:matchId/roll', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.post('/api/matches/:matchId/roll', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const match = store.matches.get(req.params.matchId);
     if (!match) {
@@ -1184,8 +1219,8 @@ export function createClubServer(): ClubServerInstance {
     res.json({ match, applied });
   });
 
-  app.post('/api/matches/:matchId/move', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.post('/api/matches/:matchId/move', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const match = store.matches.get(req.params.matchId);
     const { tokenIndex } = req.body as { tokenIndex?: number };
@@ -1207,8 +1242,8 @@ export function createClubServer(): ClubServerInstance {
     res.json({ match, applied });
   });
 
-  app.post('/api/matches/:matchId/forfeit', (req, res) => {
-    const user = requireSessionUser(req, res);
+  app.post('/api/matches/:matchId/forfeit', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const match = store.matches.get(req.params.matchId);
     if (!match) {
@@ -1267,7 +1302,7 @@ export function createClubServer(): ClubServerInstance {
 
   // --- Deposit Cloudinary Upload, OCR & Admin Queue Submission ---
   app.get('/api/deposits/check-ref', async (req, res) => {
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
     const normalizedCode = normalizeTransactionRef(rawCode);
@@ -1288,7 +1323,7 @@ export function createClubServer(): ClubServerInstance {
   });
 
   app.post('/api/deposits/upload', async (req, res) => {
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     try {
       const { screenshotDataUrl } = req.body as { screenshotDataUrl?: string };
@@ -1310,7 +1345,7 @@ export function createClubServer(): ClubServerInstance {
   });
 
   app.post('/api/deposits/analyze', async (req, res) => {
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     try {
       const { screenshotDataUrl } = req.body as { screenshotDataUrl?: string };
@@ -1338,7 +1373,7 @@ export function createClubServer(): ClubServerInstance {
   });
 
   app.post('/api/deposits/submit', async (req, res) => {
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
 
     const {
@@ -1622,11 +1657,13 @@ export function createClubServer(): ClubServerInstance {
       isRtdbBridgeReady() &&
       (user.authProvider === 'telegram' || deposit.status === 'Verified' || deposit.status === 'Rejected')
     ) {
-      void persistDepositAndAuditInRtdb({
+      const latestLedgerEntry = store.ledger.find((l) => l.userId === user.id) ?? null;
+      await persistDepositAndAuditInRtdb({
         deposit,
         auditLog: auditLogEntry,
         user,
-      });
+        ledgerEntry: latestLedgerEntry,
+      }).catch(() => {});
     }
 
     if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
@@ -1665,7 +1702,7 @@ export function createClubServer(): ClubServerInstance {
   });
 
   app.post('/api/deposits/firebase-notify', async (req, res) => {
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const body = (req.body ?? {}) as {
       depositId?: string;
@@ -1774,9 +1811,9 @@ export function createClubServer(): ClubServerInstance {
   });
 
   // --- Withdrawal Request with Server-Enforced 2-Hour Cooldown & Immediate Escrow Hold ---
-  app.post('/api/withdrawals', (req, res) => {
+  app.post('/api/withdrawals', async (req, res) => {
     reconcileExpiredWithdrawals();
-    const user = requireSessionUser(req, res);
+    const user = await resolveSessionUser(req, res);
     if (!user) return;
     const { amountETB, payoutMethod, payoutAccount, accountHolder } = req.body as {
       amountETB?: number;
@@ -1841,8 +1878,7 @@ export function createClubServer(): ClubServerInstance {
       processedAt: null,
     };
 
-    store.withdrawals.unshift(withdrawal);
-    store.ledger.unshift({
+    const withdrawalLedger: LedgerEntry = {
       id: `led_${crypto.randomBytes(4).toString('hex')}`,
       userId: user.id,
       type: 'withdrawal',
@@ -1850,10 +1886,17 @@ export function createClubServer(): ClubServerInstance {
       description: `Withdrawal held in escrow for ${withdrawal.payoutMethod} (${withdrawal.payoutAccount}) · 24h auto-refund protection`,
       status: 'Pending',
       createdAt: now,
-    });
+    };
+
+    store.withdrawals.unshift(withdrawal);
+    store.ledger.unshift(withdrawalLedger);
 
     if (user.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(user);
+      await persistWithdrawalAndLedgerInRtdb({
+        withdrawal,
+        user,
+        ledgerEntry: withdrawalLedger,
+      }).catch(() => {});
     }
 
     broadcastLobbyState();
@@ -2009,7 +2052,7 @@ export function createClubServer(): ClubServerInstance {
     res.json({ deposit, dashboard: store.getAdminDashboard() });
   });
 
-  app.post('/api/admin/withdrawals/:id/review', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/withdrawals/:id/review', requireAdminAuth, async (req, res) => {
     reconcileExpiredWithdrawals();
     const { id } = req.params;
     const { action, note } = req.body as { action?: 'approve' | 'reject'; note?: string };
@@ -2092,7 +2135,12 @@ export function createClubServer(): ClubServerInstance {
     }
 
     if (user && user.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(user);
+      const latestLedgerEntry = store.ledger.find((l) => l.userId === user.id) ?? null;
+      await persistWithdrawalAndLedgerInRtdb({
+        withdrawal: wd,
+        user,
+        ledgerEntry: latestLedgerEntry,
+      }).catch(() => {});
     }
 
     broadcastLobbyState();
@@ -2610,58 +2658,60 @@ export function createClubServer(): ClubServerInstance {
               }
             });
             const token = typeof payload.token === 'string' ? payload.token : undefined;
-            const user = store.getUserForSessionToken(token);
-            if (!user) {
-              if (meta.userId) {
+            void resolveUserByToken(token).then((user) => {
+              if (ws.readyState !== WebSocket.OPEN) return;
+              if (!user || user.status === 'suspended') {
+                if (meta.userId) {
+                  userSockets.get(meta.userId)?.delete(ws);
+                  meta.userId = undefined;
+                }
+                const tier = meta.publicTier ?? store.config.stakeTiers[0] ?? 100;
+                sendWs(ws, 'lobby:public', {
+                  config: store.config,
+                  onlineInTier: store.getOnlinePlayersForTier(tier),
+                  tierCounts: getTierOnlineCounts(),
+                });
+                return;
+              }
+
+              user.online = true;
+
+              if (meta.userId && meta.userId !== user.id) {
                 userSockets.get(meta.userId)?.delete(ws);
-                meta.userId = undefined;
               }
-              const tier = meta.publicTier ?? store.config.stakeTiers[0] ?? 100;
-              sendWs(ws, 'lobby:public', {
-                config: store.config,
-                onlineInTier: store.getOnlinePlayersForTier(tier),
-                tierCounts: getTierOnlineCounts(),
-              });
-              return;
-            }
 
-            user.online = true;
+              meta.userId = user.id;
+              if (!userSockets.has(user.id)) userSockets.set(user.id, new Set());
+              userSockets.get(user.id)!.add(ws);
 
-            if (meta.userId && meta.userId !== user.id) {
-              userSockets.get(meta.userId)?.delete(ws);
-            }
-
-            meta.userId = user.id;
-            if (!userSockets.has(user.id)) userSockets.set(user.id, new Set());
-            userSockets.get(user.id)!.add(ws);
-
-            const pendingNotices = store.consumeUserNotices(user.id);
-            if (pendingNotices.length > 0) {
-              sendWs(ws, 'wallet:updated', {
-                user,
-                deposits: store.getUserDeposits(user.id),
-                withdrawals: store.getUserWithdrawals(user.id),
-                ledger: store.getUserLedger(user.id),
-                notice: pendingNotices[pendingNotices.length - 1],
-              });
-            }
-
-            const activeMatch = store.getActiveMatchForUser(user.id);
-            if (activeMatch) {
-              const seatColor: PlayerSeatColor =
-                activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
-              activeMatch.players[seatColor].connected = true;
-              activeMatch.players[seatColor].disconnectedAt = null;
-              const nowMs = Date.now();
-              if (activeMatch.turnDeadline <= nowMs + 2000) {
-                activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+              const pendingNotices = store.consumeUserNotices(user.id);
+              if (pendingNotices.length > 0) {
+                sendWs(ws, 'wallet:updated', {
+                  user,
+                  deposits: store.getUserDeposits(user.id),
+                  withdrawals: store.getUserWithdrawals(user.id),
+                  ledger: store.getUserLedger(user.id),
+                  notice: pendingNotices[pendingNotices.length - 1],
+                });
               }
-              activeMatch.updatedAt = nowMs;
-              broadcastMatchState(activeMatch);
-            }
 
-            broadcastLobbyState();
-            broadcastAdminDashboard();
+              const activeMatch = store.getActiveMatchForUser(user.id);
+              if (activeMatch) {
+                const seatColor: PlayerSeatColor =
+                  activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
+                activeMatch.players[seatColor].connected = true;
+                activeMatch.players[seatColor].disconnectedAt = null;
+                const nowMs = Date.now();
+                if (activeMatch.turnDeadline <= nowMs + 2000) {
+                  activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+                }
+                activeMatch.updatedAt = nowMs;
+                broadcastMatchState(activeMatch);
+              }
+
+              broadcastLobbyState();
+              broadcastAdminDashboard();
+            });
             return;
           }
 

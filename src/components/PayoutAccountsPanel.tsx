@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Landmark, Save, Smartphone } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { PreferredPayoutMethod, UserProfile } from '../shared/types';
+import { safeJson } from '../utils/safeFetch';
 
 interface PayoutAccountsPanelProps {
   user: UserProfile;
@@ -160,7 +161,8 @@ export function PayoutAccountsPanel({
         },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { user?: UserProfile; error?: string };
+      const data =
+        (await safeJson<{ user?: UserProfile; error?: string }>(res)) ?? {};
       if (!res.ok || !data.user) {
         setError(data.error ? tDynamic(data.error) : copy.payout.errSaveFailed);
         return;
