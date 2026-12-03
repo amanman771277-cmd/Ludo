@@ -1,0 +1,3015 @@
+import 'dotenv/config';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import type http from 'node:http';
+import crypto from 'node:crypto';
+import { WebSocketServer, WebSocket } from 'ws';
+import { analyzePaymentScreenshot } from './geminiOcr.ts';
+import { isSafeReceiptReference, uploadReceiptToCloudinary } from './cloudinary.ts';
+import {
+  checkTxRefUsedInRtdb,
+  fetchSystemConfigFromFirebase,
+  findAndClaimSmsInRtdbForServerDeposit,
+  ingestAndMatchSmsInRtdb,
+  isRtdbBridgeReady,
+  NOT_FOUND_SMS_REASON,
+  persistDepositAndAuditInRtdb,
+  reconcileDepositWithUnmatchedSmsInRtdb,
+  reconcileDepositWithUserTokenInRtdb,
+  registerAdminFirebaseIdToken,
+  syncServerUserStateToRtdb,
+  syncSystemConfigToRtdb,
+  upsertAndLoadTelegramUserInRtdb,
+} from './rtdbBridge.ts';
+import { verifyTelegramWebAppAuth, type TelegramWebAppRawUser } from './telegramAuth.ts';
+import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './store.ts';
+import {
+  applyTokenMove,
+  chooseBotToken,
+  getLegalTokenIndices,
+} from '../src/shared/ludoEngine.ts';
+import {
+  calculateMatchEconomics,
+  sanitizeCommissionRate,
+} from '../src/shared/feeCalculator.ts';
+import {
+  compactTransactionRef,
+  doesSmsRecordMatchRef,
+  normalizeTransactionRef,
+} from '../src/shared/smsParser.ts';
+import type {
+  ChallengeInvite,
+  DepositRecord,
+  LedgerEntry,
+  MatchState,
+  PlayerSeatColor,
+  SmsLogRecord,
+  UserProfile,
+  WithdrawalRequest,
+} from '../src/shared/types.ts';
+
+const TURN_DURATION_MS = 25_000;
+const DISCONNECT_GRACE_MS = 30_000;
+
+interface ClientSocketMeta {
+  ws: WebSocket;
+  userId?: string;
+  publicTier?: number;
+  isAdmin?: boolean;
+  isAlive?: boolean;
+}
+
+export interface ClubServerInstance {
+  app: Express;
+  attachWebSocketServer: (server: http.Server) => WebSocketServer;
+  startBackgroundTimers: () => () => void;
+}
+
+function safeSecretEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function resolvePublicAppUrl(req?: Request): string {
+  const envUrl = (process.env.APP_URL ?? '').trim().replace(/^["']|["']$/g, '');
+  if (envUrl && /^https?:\/\//i.test(envUrl) && !envUrl.includes('MY_APP_URL')) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  if (req) {
+    const rawHost = (req.headers['x-forwarded-host'] || req.headers.host || '')
+      .toString()
+      .split(',')[0]
+      .trim();
+    const rawProto = (req.headers['x-forwarded-proto'] || 'https')
+      .toString()
+      .split(',')[0]
+      .trim();
+    if (rawHost) {
+      return `${rawProto === 'http' ? 'http' : 'https'}://${rawHost}`;
+    }
+  }
+  return 'https://addis-ludo-club.vercel.app';
+}
+
+export function createClubServer(): ClubServerInstance {
+  const clients = new Set<ClientSocketMeta>();
+  const userSockets = new Map<string, Set<WebSocket>>();
+  const matchAutoPassTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pendingFirebaseSmsLogs = new Map<string, SmsLogRecord>();
+
+  const enqueuePendingFirebaseSms = (smsLog: SmsLogRecord) => {
+    pendingFirebaseSmsLogs.set(smsLog.id, smsLog);
+    if (pendingFirebaseSmsLogs.size > 100) {
+      const oldestKey = pendingFirebaseSmsLogs.keys().next().value;
+      if (oldestKey) pendingFirebaseSmsLogs.delete(oldestKey);
+    }
+  };
+
+  const clearMatchAutoPassTimer = (matchId: string) => {
+    const existing = matchAutoPassTimers.get(matchId);
+    if (existing) {
+      clearTimeout(existing);
+      matchAutoPassTimers.delete(matchId);
+    }
+  };
+
+  const getSeatColorForUser = (match: MatchState, userId: string): PlayerSeatColor | null => {
+    if (match.players.red.userId === userId) return 'red';
+    if (match.players.yellow.userId === userId) return 'yellow';
+    return null;
+  };
+
+  const sendWs = (ws: WebSocket, type: string, payload: unknown) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type, payload }));
+    }
+  };
+
+  const hasActiveUserSocket = (userId: string): boolean => {
+    const set = userSockets.get(userId);
+    if (!set || set.size === 0) return false;
+    for (const ws of set) {
+      if (ws.readyState === WebSocket.OPEN) return true;
+    }
+    return false;
+  };
+
+  const sendToUser = (userId: string, type: string, payload: unknown) => {
+    const set = userSockets.get(userId);
+    if (!set) return;
+    for (const ws of set) {
+      sendWs(ws, type, payload);
+    }
+  };
+
+  const notifyOrQueueWalletUpdate = (
+    user: UserProfile,
+    notice: string,
+    extra?: { deposits?: DepositRecord[]; withdrawals?: WithdrawalRequest[]; ledger?: LedgerEntry[] }
+  ) => {
+    if (hasActiveUserSocket(user.id)) {
+      sendToUser(user.id, 'wallet:updated', {
+        user,
+        ...(extra?.deposits ? { deposits: extra.deposits } : {}),
+        ...(extra?.withdrawals ? { withdrawals: extra.withdrawals } : {}),
+        ...(extra?.ledger ? { ledger: extra.ledger } : {}),
+        notice,
+      });
+    } else {
+      store.queueUserNotice(user.id, notice);
+    }
+  };
+
+  const getTierOnlineCounts = (): Record<number, number> => {
+    const counts: Record<number, number> = {};
+    for (const tier of store.config.stakeTiers) {
+      counts[tier] = Array.from(store.users.values()).filter(
+        (u) =>
+          u.online &&
+          u.status === 'active' &&
+          !u.isBot &&
+          !u.isAdmin &&
+          u.currentTier === tier
+      ).length;
+    }
+    return counts;
+  };
+
+  const broadcastLobbyState = () => {
+    const tierCounts = getTierOnlineCounts();
+    for (const client of clients) {
+      if (client.userId) {
+        const user = store.users.get(client.userId);
+        if (!user) continue;
+        const onlineInTier = store.getOnlinePlayersForTier(user.currentTier, user.id);
+        sendWs(client.ws, 'lobby:state', {
+          user,
+          config: store.config,
+          onlineInTier,
+          tierCounts,
+        });
+      } else {
+        const tier = client.publicTier ?? store.config.stakeTiers[0] ?? 100;
+        const onlineInTier = store.getOnlinePlayersForTier(tier);
+        sendWs(client.ws, 'lobby:public', {
+          config: store.config,
+          onlineInTier,
+          tierCounts,
+        });
+      }
+    }
+  };
+
+  const broadcastAdminDashboard = () => {
+    const dashboard = store.getAdminDashboard();
+    for (const client of clients) {
+      if (client.isAdmin) {
+        sendWs(client.ws, 'admin:dashboard', dashboard);
+      }
+    }
+  };
+
+  const reconcileExpiredWithdrawals = (now = Date.now()): boolean => {
+    const events = store.processExpiredWithdrawals(now);
+    if (events.length === 0) return false;
+
+    for (const event of events) {
+      if (event.user) {
+        notifyOrQueueWalletUpdate(event.user, event.notice, {
+          withdrawals: store.getUserWithdrawals(event.user.id),
+          ledger: store.getUserLedger(event.user.id),
+        });
+      }
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    return true;
+  };
+
+  const broadcastMatchState = (match: MatchState) => {
+    const redId = match.players.red.userId;
+    const yellowId = match.players.yellow.userId;
+    sendToUser(redId, 'match:state', match);
+    if (yellowId !== redId) {
+      sendToUser(yellowId, 'match:state', match);
+    }
+  };
+
+  const maybeScheduleBotAction = (match: MatchState) => {
+    if (match.phase !== 'ROLL') return;
+    const activeSeat = match.players[match.currentTurn];
+    if (!activeSeat.isBot) return;
+
+    setTimeout(() => {
+      if (match.phase === 'ROLL' && match.currentTurn === activeSeat.color) {
+        performServerRoll(match, activeSeat.color);
+      }
+    }, 380);
+  };
+
+  const advanceTurn = (match: MatchState, nextColor: PlayerSeatColor) => {
+    clearMatchAutoPassTimer(match.id);
+    const now = Date.now();
+    match.currentTurn = nextColor;
+    match.diceValue = null;
+    match.consecutiveSixes = 0;
+    match.phase = 'ROLL';
+    match.legalTokenIndices = [];
+    match.turnDeadline = now + TURN_DURATION_MS;
+    match.updatedAt = now;
+    broadcastMatchState(match);
+    maybeScheduleBotAction(match);
+  };
+
+  const scheduleNoMoveAutoPass = (match: MatchState, color: PlayerSeatColor) => {
+    clearMatchAutoPassTimer(match.id);
+    const nextColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
+    const timer = setTimeout(() => {
+      matchAutoPassTimers.delete(match.id);
+      if (
+        match.phase === 'MOVE' &&
+        match.currentTurn === color &&
+        match.legalTokenIndices.length === 0
+      ) {
+        advanceTurn(match, nextColor);
+      }
+    }, 750);
+    matchAutoPassTimers.set(match.id, timer);
+  };
+
+  const performServerMove = (
+    match: MatchState,
+    color: PlayerSeatColor,
+    tokenIndex: number
+  ): boolean => {
+    if (match.phase !== 'MOVE' || match.currentTurn !== color || match.diceValue === null) {
+      return false;
+    }
+    if (!Number.isInteger(tokenIndex) || !match.legalTokenIndices.includes(tokenIndex)) {
+      return false;
+    }
+    clearMatchAutoPassTimer(match.id);
+
+    const dice = match.diceValue;
+    const seat = match.players[color];
+    const outcome = applyTokenMove(match.tokens, color, tokenIndex, dice);
+    match.tokens = outcome.tokens;
+
+    let summary = '';
+    if (outcome.fromProgress === -1) {
+      summary = `Deployed Token #${tokenIndex + 1} onto start square`;
+    } else if (outcome.reachedHome) {
+      summary = `Token #${tokenIndex + 1} reached Home!`;
+    } else {
+      summary = `Moved Token #${tokenIndex + 1} (+${dice})`;
+    }
+    if (outcome.capturedTokens > 0) {
+      summary += ` · Captured opponent token!`;
+    }
+
+    match.moveLog.unshift({
+      id: `log_${crypto.randomBytes(3).toString('hex')}`,
+      color,
+      playerName: seat.displayName,
+      text: summary,
+      timestamp: Date.now(),
+    });
+    match.moveLog = match.moveLog.slice(0, 30);
+
+    if (outcome.won) {
+      const now = Date.now();
+      match.phase = 'FINISHED';
+      match.winner = color;
+      match.finishReason = 'home';
+      match.legalTokenIndices = [];
+      match.updatedAt = now;
+      store.recordMatchSettlement(match, color);
+      const redU = store.users.get(match.players.red.userId);
+      const yellowU = store.users.get(match.players.yellow.userId);
+      if (redU && !redU.isBot && redU.authProvider === 'telegram') {
+        void syncServerUserStateToRtdb(redU);
+      }
+      if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
+        void syncServerUserStateToRtdb(yellowU);
+      }
+      broadcastMatchState(match);
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+      return true;
+    }
+
+    const now = Date.now();
+    const nextColor: PlayerSeatColor = outcome.bonusRoll
+      ? color
+      : color === 'red'
+        ? 'yellow'
+        : 'red';
+
+    match.currentTurn = nextColor;
+    match.diceValue = null;
+    if (!outcome.bonusRoll) {
+      match.consecutiveSixes = 0;
+    }
+    match.phase = 'ROLL';
+    match.legalTokenIndices = [];
+    match.turnDeadline = now + TURN_DURATION_MS;
+    match.updatedAt = now;
+
+    broadcastMatchState(match);
+    maybeScheduleBotAction(match);
+    return true;
+  };
+
+  const performServerRoll = (match: MatchState, color: PlayerSeatColor): boolean => {
+    if (match.phase !== 'ROLL' || match.currentTurn !== color) return false;
+    clearMatchAutoPassTimer(match.id);
+
+    const roll = crypto.randomInt(1, 7);
+    const seat = match.players[color];
+    match.diceValue = roll;
+    match.updatedAt = Date.now();
+
+    if (roll === 6 && match.consecutiveSixes >= 2) {
+      const text = 'Rolled three 6s in a row — passing turn';
+      const now = Date.now();
+      match.phase = 'MOVE';
+      match.legalTokenIndices = [];
+      match.turnDeadline = now + 750;
+      match.moveLog.unshift({
+        id: `log_${crypto.randomBytes(3).toString('hex')}`,
+        color,
+        playerName: seat.displayName,
+        text,
+        timestamp: now,
+      });
+      match.moveLog = match.moveLog.slice(0, 30);
+      broadcastMatchState(match);
+      scheduleNoMoveAutoPass(match, color);
+      return true;
+    }
+
+    const legal = getLegalTokenIndices(match.tokens[color], roll);
+    match.legalTokenIndices = legal;
+
+    if (legal.length === 0) {
+      const text = `Rolled ${roll} · No valid moves — passing turn`;
+      const now = Date.now();
+      match.moveLog.unshift({
+        id: `log_${crypto.randomBytes(3).toString('hex')}`,
+        color,
+        playerName: seat.displayName,
+        text,
+        timestamp: now,
+      });
+      match.moveLog = match.moveLog.slice(0, 30);
+      match.phase = 'MOVE';
+      match.turnDeadline = now + 750;
+      broadcastMatchState(match);
+      scheduleNoMoveAutoPass(match, color);
+      return true;
+    }
+
+    const now = Date.now();
+    const rollText = `Rolled ${roll}`;
+    match.phase = 'MOVE';
+    match.consecutiveSixes = roll === 6 ? match.consecutiveSixes + 1 : 0;
+    match.turnDeadline = now + TURN_DURATION_MS;
+    match.moveLog.unshift({
+      id: `log_${crypto.randomBytes(3).toString('hex')}`,
+      color,
+      playerName: seat.displayName,
+      text: rollText,
+      timestamp: now,
+    });
+    match.moveLog = match.moveLog.slice(0, 30);
+
+    broadcastMatchState(match);
+
+    if (legal.length === 1) {
+      const onlyToken = legal[0];
+      const timer = setTimeout(() => {
+        matchAutoPassTimers.delete(match.id);
+        if (
+          match.phase === 'MOVE' &&
+          match.currentTurn === color &&
+          match.legalTokenIndices.includes(onlyToken)
+        ) {
+          performServerMove(match, color, onlyToken);
+        }
+      }, seat.isBot ? 320 : 280);
+      matchAutoPassTimers.set(match.id, timer);
+    } else if (seat.isBot) {
+      const timer = setTimeout(() => {
+        matchAutoPassTimers.delete(match.id);
+        if (match.phase === 'MOVE' && match.currentTurn === color) {
+          const botToken = chooseBotToken(match.tokens, color, roll);
+          if (botToken >= 0) {
+            performServerMove(match, color, botToken);
+          }
+        }
+      }, 380);
+      matchAutoPassTimers.set(match.id, timer);
+    }
+    return true;
+  };
+
+  const finishMatchByForfeit = (
+    match: MatchState,
+    winnerColor: PlayerSeatColor,
+    reason: 'forfeit' | 'disconnect_timeout'
+  ) => {
+    if (match.phase === 'FINISHED') return;
+    clearMatchAutoPassTimer(match.id);
+    const now = Date.now();
+    const winnerName = match.players[winnerColor].displayName;
+    const forfeitText =
+      reason === 'disconnect_timeout'
+        ? 'Won by opponent disconnect timeout'
+        : 'Won by opponent forfeit';
+    match.phase = 'FINISHED';
+    match.winner = winnerColor;
+    match.finishReason = reason;
+    match.legalTokenIndices = [];
+    match.moveLog.unshift({
+      id: `log_${crypto.randomBytes(3).toString('hex')}`,
+      color: winnerColor,
+      playerName: winnerName,
+      text: forfeitText,
+      timestamp: now,
+    });
+    match.updatedAt = now;
+    store.recordMatchSettlement(match, winnerColor);
+    const redU = store.users.get(match.players.red.userId);
+    const yellowU = store.users.get(match.players.yellow.userId);
+    if (redU && !redU.isBot && redU.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(redU);
+    }
+    if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(yellowU);
+    }
+    broadcastMatchState(match);
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+  };
+
+  const createAndStartMatch = (
+    redUser: UserProfile,
+    yellowUser: UserProfile,
+    stakeETB: number
+  ): MatchState => {
+    if (!redUser.isBot) {
+      redUser.balanceETB -= stakeETB;
+      redUser.lockedStakeETB += stakeETB;
+      store.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: redUser.id,
+        type: 'stake_lock',
+        amountETB: -stakeETB,
+        description: `Escrowed stake for ${stakeETB} ETB match vs ${yellowUser.displayName}`,
+        status: 'Locked',
+        createdAt: Date.now(),
+      });
+    }
+    if (!yellowUser.isBot) {
+      yellowUser.balanceETB -= stakeETB;
+      yellowUser.lockedStakeETB += stakeETB;
+      store.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: yellowUser.id,
+        type: 'stake_lock',
+        amountETB: -stakeETB,
+        description: `Escrowed stake for ${stakeETB} ETB match vs ${redUser.displayName}`,
+        status: 'Locked',
+        createdAt: Date.now(),
+      });
+    }
+
+    const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
+    const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
+
+    const match: MatchState = {
+      id: `match_${crypto.randomBytes(5).toString('hex')}`,
+      stakeETB: economics.stakeETB,
+      poolETB,
+      commissionRate,
+      commissionETB,
+      winnerPayoutETB,
+      players: {
+        red: {
+          userId: redUser.id,
+          displayName: redUser.displayName,
+          color: 'red',
+          connected: true,
+          disconnectedAt: null,
+          isBot: redUser.isBot,
+        },
+        yellow: {
+          userId: yellowUser.id,
+          displayName: yellowUser.displayName,
+          color: 'yellow',
+          connected: true,
+          disconnectedAt: null,
+          isBot: Boolean(yellowUser.isBot),
+        },
+      },
+      tokens: {
+        red: [-1, -1, -1, -1],
+        yellow: [-1, -1, -1, -1],
+      },
+      currentTurn: 'red',
+      diceValue: null,
+      consecutiveSixes: 0,
+      phase: 'ROLL',
+      legalTokenIndices: [],
+      turnDeadline: Date.now() + TURN_DURATION_MS,
+      winner: null,
+      moveLog: [
+        {
+          id: `log_${crypto.randomBytes(3).toString('hex')}`,
+          color: 'red',
+          playerName: redUser.displayName,
+          text: `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
+          timestamp: Date.now(),
+        },
+      ],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    store.matches.set(match.id, match);
+    if (!redUser.isBot && redUser.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(redUser);
+    }
+    if (!yellowUser.isBot && yellowUser.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(yellowUser);
+    }
+    broadcastMatchState(match);
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    return match;
+  };
+
+  const extractBearerToken = (req: Request): string | undefined => {
+    const header = req.headers.authorization;
+    return header?.startsWith('Bearer ') ? header.slice(7).trim() : undefined;
+  };
+
+  const requireSessionUser = (req: Request, res: Response): UserProfile | null => {
+    const token = extractBearerToken(req);
+    const user = store.getUserForSessionToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in with your phone number and password.' });
+      return null;
+    }
+    if (user.status === 'suspended') {
+      res.status(403).json({ error: 'Account is suspended.' });
+      return null;
+    }
+    return user;
+  };
+
+  const requireAdminAuth = (req: Request, res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    if (!store.isValidAdminToken(token)) {
+      res.status(401).json({ error: 'Admin authentication required.' });
+      return;
+    }
+    next();
+  };
+
+  const app = express();
+  app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+  app.use(express.text({ type: ['text/plain', 'text/*'], limit: '2mb' }));
+
+  // --- Auth & Bootstrap REST Routes ---
+  let lastFirebaseConfigSyncAt = 0;
+  let lastLocalAdminConfigAt = 0;
+  let activeConfigSyncPromise: Promise<boolean> | null = null;
+
+  const syncServerConfigFromFirebase = async (force = false): Promise<boolean> => {
+    const now = Date.now();
+    if (!force && now - lastFirebaseConfigSyncAt < 3000) return false;
+    if (activeConfigSyncPromise && !force) {
+      return activeConfigSyncPromise;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      lastFirebaseConfigSyncAt = Date.now();
+      const remote = await fetchSystemConfigFromFirebase().catch(() => null);
+      if (!remote) return false;
+      if (
+        lastLocalAdminConfigAt > 0 &&
+        (!remote.updatedAtMs || remote.updatedAtMs <= lastLocalAdminConfigAt)
+      ) {
+        return false;
+      }
+
+      let changed = false;
+      if (remote.stakeTiers && remote.stakeTiers.length > 0) {
+        const sameTiers =
+          remote.stakeTiers.length === store.config.stakeTiers.length &&
+          remote.stakeTiers.every((t, idx) => t === store.config.stakeTiers[idx]);
+        if (!sameTiers) {
+          store.config.stakeTiers = remote.stakeTiers;
+          changed = true;
+        }
+      }
+      if (typeof remote.minDepositETB === 'number' && remote.minDepositETB !== store.config.minDepositETB) {
+        store.config.minDepositETB = remote.minDepositETB;
+        changed = true;
+      }
+      if (typeof remote.maxDepositETB === 'number' && remote.maxDepositETB !== store.config.maxDepositETB) {
+        store.config.maxDepositETB = remote.maxDepositETB;
+        changed = true;
+      }
+      if (typeof remote.commissionRate === 'number') {
+        const nextRate = sanitizeCommissionRate(remote.commissionRate, store.config.commissionRate);
+        if (nextRate !== store.config.commissionRate) {
+          store.config.commissionRate = nextRate;
+          changed = true;
+        }
+      }
+      return changed;
+    })();
+
+    activeConfigSyncPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (activeConfigSyncPromise === run) {
+        activeConfigSyncPromise = null;
+      }
+    }
+  };
+
+  void syncServerConfigFromFirebase(true).then((changed) => {
+    if (changed) {
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+    }
+  });
+
+  app.get('/api/health', (req, res) => {
+    res.json({
+      ok: true,
+      telegramBotConfigured: Boolean((process.env.TELEGRAM_BOT_TOKEN ?? '').trim()),
+      rtdbBridgeReady: isRtdbBridgeReady(),
+      appUrl: resolvePublicAppUrl(req),
+      timestamp: Date.now(),
+    });
+  });
+
+  app.post('/api/telegram/webhook', async (req, res) => {
+    try {
+      const webhookSecret = (process.env.TELEGRAM_WEBHOOK_SECRET ?? '').trim();
+      if (webhookSecret) {
+        const provided = String(req.headers['x-telegram-bot-api-secret-token'] ?? '').trim();
+        if (!provided || !safeSecretEqual(provided, webhookSecret)) {
+          res.status(401).json({ ok: false, error: 'Invalid Telegram webhook secret token.' });
+          return;
+        }
+      }
+
+      const botToken = (process.env.TELEGRAM_BOT_TOKEN ?? '').trim();
+      const update = (req.body ?? {}) as {
+        message?: {
+          chat?: { id?: number | string; type?: string };
+          from?: { first_name?: string };
+          text?: string;
+        };
+      };
+
+      const chatId = update.message?.chat?.id;
+      const text = (update.message?.text ?? '').trim();
+      if (botToken && chatId && (text.startsWith('/start') || update.message?.chat?.type === 'private')) {
+        const firstName = (update.message?.from?.first_name ?? 'Player').trim() || 'Player';
+        const miniAppUrl = resolvePublicAppUrl(req);
+        const welcomeText =
+          `ሰላም ${firstName}! ወደ Addis Ludo Club እንኳን በደህና መጡ።\n\n` +
+          `ከታች ያለውን "Play Addis Ludo Club" ቁልፍ ተጭነው ጨዋታውን ይጀምሩ!`;
+
+        await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: welcomeText,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '🎲 Play Addis Ludo Club',
+                    web_app: { url: miniAppUrl },
+                  },
+                ],
+              ],
+            },
+          }),
+        }).catch(() => {});
+      }
+
+      res.status(200).json({ ok: true });
+    } catch {
+      res.status(200).json({ ok: true });
+    }
+  });
+
+  app.get('/api/bootstrap', async (req, res) => {
+    await syncServerConfigFromFirebase();
+    reconcileExpiredWithdrawals();
+    const token = extractBearerToken(req);
+    const user = store.getUserForSessionToken(token);
+    const requestedTier = Number(req.query.tier);
+    const tier = store.config.stakeTiers.includes(requestedTier)
+      ? requestedTier
+      : user?.currentTier ?? store.config.stakeTiers[0] ?? 100;
+
+    if (!user) {
+      res.json({
+        user: null,
+        config: store.config,
+        onlineInTier: store.getOnlinePlayersForTier(tier),
+        tierCounts: getTierOnlineCounts(),
+        ledger: [],
+        deposits: [],
+        withdrawals: [],
+        activeMatch: null,
+        notifications: [],
+      });
+      return;
+    }
+
+    if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
+      if (user.currentTier !== requestedTier) {
+        user.currentTier = requestedTier;
+        if (user.authProvider === 'telegram') {
+          void syncServerUserStateToRtdb(user);
+        }
+        broadcastLobbyState();
+      }
+    }
+    const activeMatch = store.getActiveMatchForUser(user.id);
+    const notifications = store.consumeUserNotices(user.id);
+    res.json({
+      user,
+      config: store.config,
+      onlineInTier: store.getOnlinePlayersForTier(tier, user.id),
+      tierCounts: getTierOnlineCounts(),
+      ledger: store.getUserLedger(user.id),
+      deposits: store.getUserDeposits(user.id),
+      withdrawals: store.getUserWithdrawals(user.id),
+      activeMatch,
+      notifications,
+    });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    try {
+      const { phoneNumber, username, password } = req.body as {
+        phoneNumber?: string;
+        username?: string;
+        password?: string;
+      };
+      const { user, authToken } = store.registerAccount({
+        phoneNumber: phoneNumber ?? '',
+        username: username ?? '',
+        password: password ?? '',
+      });
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+      res.status(201).json({
+        authToken,
+        user,
+        isAdmin: false,
+        ledger: store.getUserLedger(user.id),
+        deposits: store.getUserDeposits(user.id),
+        withdrawals: store.getUserWithdrawals(user.id),
+        activeMatch: null,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    try {
+      reconcileExpiredWithdrawals();
+      const { phoneNumber, password } = req.body as {
+        phoneNumber?: string;
+        password?: string;
+      };
+      const { user, authToken, adminToken } = store.loginAccount({
+        phoneNumber: phoneNumber ?? '',
+        password: password ?? '',
+      });
+
+      const activeMatch = store.getActiveMatchForUser(user.id);
+      if (activeMatch) {
+        const seatColor: PlayerSeatColor =
+          activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
+        activeMatch.players[seatColor].connected = true;
+        activeMatch.players[seatColor].disconnectedAt = null;
+        const nowMs = Date.now();
+        if (activeMatch.turnDeadline <= nowMs + 2000) {
+          activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+        }
+        activeMatch.updatedAt = nowMs;
+        broadcastMatchState(activeMatch);
+      }
+
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+
+      const notifications = store.consumeUserNotices(user.id);
+      res.json({
+        authToken,
+        user,
+        isAdmin: Boolean(adminToken),
+        adminToken,
+        adminDashboard: adminToken ? store.getAdminDashboard() : undefined,
+        ledger: store.getUserLedger(user.id),
+        deposits: store.getUserDeposits(user.id),
+        withdrawals: store.getUserWithdrawals(user.id),
+        activeMatch,
+        notifications,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 401).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/auth/telegram', async (req, res) => {
+    try {
+      await syncServerConfigFromFirebase();
+      reconcileExpiredWithdrawals();
+      const body = (req.body ?? {}) as {
+        initData?: string;
+        user?: TelegramWebAppRawUser | null;
+      };
+      const verified = verifyTelegramWebAppAuth({
+        initData: body.initData,
+        user: body.user,
+      });
+
+      const rtdbHydration = await upsertAndLoadTelegramUserInRtdb({
+        telegramId: verified.telegramId,
+        firstName: verified.firstName,
+        displayName: verified.displayName,
+        handle: verified.handle,
+        username: verified.username,
+      }).catch(() => null);
+
+      const { user, authToken, isNewUser } = store.authenticateTelegramUser({
+        telegramId: verified.telegramId,
+        displayName: verified.displayName,
+        handle: verified.handle,
+        username: verified.username,
+        rtdbHydration,
+      });
+
+      const activeMatch = store.getActiveMatchForUser(user.id);
+      if (activeMatch) {
+        const seatColor: PlayerSeatColor =
+          activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
+        activeMatch.players[seatColor].connected = true;
+        activeMatch.players[seatColor].disconnectedAt = null;
+        const nowMs = Date.now();
+        if (activeMatch.turnDeadline <= nowMs + 2000) {
+          activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+        }
+        activeMatch.updatedAt = nowMs;
+        broadcastMatchState(activeMatch);
+      }
+
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+
+      const notifications = store.consumeUserNotices(user.id);
+      res.status(isNewUser ? 201 : 200).json({
+        authToken,
+        user,
+        isAdmin: false,
+        ledger: store.getUserLedger(user.id),
+        deposits: store.getUserDeposits(user.id),
+        withdrawals: store.getUserWithdrawals(user.id),
+        activeMatch,
+        notifications,
+        telegramVerifiedViaHmac: verified.verifiedViaHmac,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const authToken = extractBearerToken(req);
+    const { adminToken } = (req.body ?? {}) as { adminToken?: string };
+    const user = store.getUserForSessionToken(authToken);
+    store.revokeSessionToken(authToken, adminToken);
+
+    if (user) {
+      const sockets = userSockets.get(user.id);
+      if (!sockets || sockets.size === 0) {
+        user.online = false;
+        if (user.authProvider === 'telegram') {
+          void syncServerUserStateToRtdb(user);
+        }
+      }
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/firebase-sync', async (req, res) => {
+    const { user, isAdminSession, firebaseIdToken } = req.body as {
+      user?: UserProfile;
+      isAdminSession?: boolean;
+      firebaseIdToken?: string;
+    };
+    if (!user || !user.id || !user.displayName) {
+      res.status(400).json({ error: 'Valid Firebase user profile is required.' });
+      return;
+    }
+
+    const synced = store.syncFirebaseUserSession({
+      user,
+      isAdminSession: Boolean(isAdminSession || user.isAdmin),
+    });
+
+    if (synced.adminToken && firebaseIdToken) {
+      const registered = await registerAdminFirebaseIdToken(firebaseIdToken, user.id);
+      if (registered && pendingFirebaseSmsLogs.size > 0) {
+        const queued = Array.from(pendingFirebaseSmsLogs.values());
+        void (async () => {
+          for (const queuedSms of queued) {
+            const outcome = await ingestAndMatchSmsInRtdb({
+              id: queuedSms.id,
+              channel: queuedSms.channel,
+              referenceId: queuedSms.referenceId,
+              amount: queuedSms.amount,
+              rawText: queuedSms.rawText,
+              receivedAt: queuedSms.receivedAt,
+            }).catch(() => null);
+            if (outcome?.synced) {
+              pendingFirebaseSmsLogs.delete(queuedSms.id);
+              if (outcome.matchedDepositId && outcome.creditedUserId) {
+                sendToUser(outcome.creditedUserId, 'wallet:updated', {
+                  notice: `Deposit of ${outcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${outcome.smsLog.channel} SMS (${outcome.smsLog.referenceId}).`,
+                });
+              }
+            }
+          }
+        })();
+      }
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+
+    res.json({
+      authToken: synced.authToken,
+      adminToken: synced.adminToken,
+      user: synced.user,
+      activeMatch: store.getActiveMatchForUser(synced.user.id),
+      pendingSmsLogs: synced.adminToken ? Array.from(pendingFirebaseSmsLogs.values()) : undefined,
+    });
+  });
+
+  app.post('/api/users/profile', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const { username } = req.body as { username?: string };
+    const cleanName = (username ?? '').trim().slice(0, 28);
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Username must be at least 2 characters.' });
+      return;
+    }
+    user.displayName = cleanName;
+    user.handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ user });
+  });
+
+  app.get('/api/users/me/match-stats', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const stats = store.getUserMatchStatistics(user.id);
+    res.json({
+      userId: user.id,
+      matchStats: stats.matchStats,
+      matchHistory: stats.matchHistory,
+    });
+  });
+
+  app.post('/api/users/payout-accounts', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+
+    const { preferredMethod, telebirr, cbe } = req.body as {
+      preferredMethod?: 'Telebirr' | 'CBE';
+      telebirr?: { phoneNumber?: string; accountHolderName?: string };
+      cbe?: { accountNumber?: string; accountHolderName?: string };
+    };
+
+    const method: 'Telebirr' | 'CBE' = preferredMethod === 'CBE' ? 'CBE' : 'Telebirr';
+
+    let nextTelebirr = user.payoutSettings?.telebirr;
+    if (telebirr && (telebirr.phoneNumber?.trim() || telebirr.accountHolderName?.trim())) {
+      const normalizedPhone = store.normalizePhone(telebirr.phoneNumber ?? '');
+      if (!normalizedPhone) {
+        res.status(400).json({ error: 'Please enter a valid Telebirr phone number.' });
+        return;
+      }
+      if (user.phoneNumber && normalizedPhone !== user.phoneNumber) {
+        res.status(400).json({
+          error: `Telebirr phone number must match your registered account phone number (${user.phoneNumber}).`,
+        });
+        return;
+      }
+      const holder = (telebirr.accountHolderName ?? '').trim().slice(0, 60);
+      if (holder.length < 3) {
+        res.status(400).json({
+          error: 'Please enter your full name matching your Telebirr account (at least 3 characters).',
+        });
+        return;
+      }
+      nextTelebirr = {
+        phoneNumber: normalizedPhone,
+        accountHolderName: holder,
+      };
+    }
+
+    let nextCbe = user.payoutSettings?.cbe;
+    if (cbe && (cbe.accountNumber?.trim() || cbe.accountHolderName?.trim())) {
+      const cleanAccount = (cbe.accountNumber ?? '').replace(/[\s-]+/g, '').trim();
+      if (!/^\d{8,20}$/.test(cleanAccount)) {
+        res.status(400).json({
+          error: 'Please enter a valid CBE account number (8 to 20 digits).',
+        });
+        return;
+      }
+      const holder = (cbe.accountHolderName ?? '').trim().slice(0, 60);
+      if (holder.length < 3) {
+        res.status(400).json({
+          error: 'Please enter your full name matching your CBE bank account (at least 3 characters).',
+        });
+        return;
+      }
+      nextCbe = {
+        accountNumber: cleanAccount,
+        accountHolderName: holder,
+      };
+    }
+
+    if (method === 'Telebirr' && !nextTelebirr) {
+      res.status(400).json({
+        error: 'Please fill in your Telebirr phone number and matching account holder name.',
+      });
+      return;
+    }
+    if (method === 'CBE' && !nextCbe) {
+      res.status(400).json({
+        error: 'Please fill in your CBE account number and matching account holder full name.',
+      });
+      return;
+    }
+
+    user.payoutSettings = {
+      preferredMethod: method,
+      ...(nextTelebirr ? { telebirr: nextTelebirr } : {}),
+      ...(nextCbe ? { cbe: nextCbe } : {}),
+    };
+
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ user });
+  });
+
+  // --- Match State & Action REST Fallbacks (Authenticated) ---
+  app.get('/api/matches/active', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const activeMatch = store.getActiveMatchForUser(user.id);
+    res.json({ match: activeMatch });
+  });
+
+  app.get('/api/matches/:matchId', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const match = store.matches.get(req.params.matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found.' });
+      return;
+    }
+    if (!getSeatColorForUser(match, user.id)) {
+      res.status(403).json({ error: 'Not a participant in this match.' });
+      return;
+    }
+    res.json({ match });
+  });
+
+  app.post('/api/matches/:matchId/roll', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const match = store.matches.get(req.params.matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found.' });
+      return;
+    }
+    const color = getSeatColorForUser(match, user.id);
+    if (!color) {
+      res.status(403).json({ error: 'Not a participant in this match.' });
+      return;
+    }
+    if (match.phase !== 'ROLL' || match.currentTurn !== color) {
+      res.json({ match, applied: false });
+      return;
+    }
+    const applied = performServerRoll(match, color);
+    res.json({ match, applied });
+  });
+
+  app.post('/api/matches/:matchId/move', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const match = store.matches.get(req.params.matchId);
+    const { tokenIndex } = req.body as { tokenIndex?: number };
+    if (!match) {
+      res.status(404).json({ error: 'Match not found.' });
+      return;
+    }
+    const color = getSeatColorForUser(match, user.id);
+    if (!color) {
+      res.status(403).json({ error: 'Not a participant in this match.' });
+      return;
+    }
+    const idx = Number(tokenIndex);
+    if (match.phase !== 'MOVE' || match.currentTurn !== color || !match.legalTokenIndices.includes(idx)) {
+      res.json({ match, applied: false });
+      return;
+    }
+    const applied = performServerMove(match, color, idx);
+    res.json({ match, applied });
+  });
+
+  app.post('/api/matches/:matchId/forfeit', (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const match = store.matches.get(req.params.matchId);
+    if (!match) {
+      res.status(404).json({ error: 'Match not found.' });
+      return;
+    }
+    const color = getSeatColorForUser(match, user.id);
+    if (!color) {
+      res.status(403).json({ error: 'Not a participant in this match.' });
+      return;
+    }
+    if (match.phase !== 'FINISHED') {
+      const oppColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
+      finishMatchByForfeit(match, oppColor, 'forfeit');
+    }
+    res.json({ match });
+  });
+
+  const isTransactionRefUsed = (rawCode: string, excludeDepositId?: string): boolean => {
+    const normalized = normalizeTransactionRef(rawCode);
+    const compact = compactTransactionRef(rawCode);
+    if (!compact || normalized === 'UNREADABLE') return false;
+
+    if (!excludeDepositId) {
+      for (const used of store.usedTransactionCodes) {
+        if (
+          normalizeTransactionRef(used) === normalized ||
+          compactTransactionRef(used) === compact
+        ) {
+          return true;
+        }
+      }
+    }
+
+    if (
+      store.smsLogs.some(
+        (s) =>
+          s.matched &&
+          (!excludeDepositId || s.matchedDepositId !== excludeDepositId) &&
+          doesSmsRecordMatchRef(s, rawCode)
+      )
+    ) {
+      return true;
+    }
+
+    return store.deposits.some(
+      (d) =>
+        d.id !== excludeDepositId &&
+        d.status !== 'Rejected' &&
+        (normalizeTransactionRef(d.transactionCode) === normalized ||
+          compactTransactionRef(d.transactionCode) === compact)
+    );
+  };
+
+  const DUPLICATE_TX_ERROR = 'This CBE / Telebirr Transaction ID has already been used.';
+
+  // --- Deposit Cloudinary Upload, OCR & Admin Queue Submission ---
+  app.get('/api/deposits/check-ref', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const rawCode = typeof req.query.code === 'string' ? req.query.code : '';
+    const normalizedCode = normalizeTransactionRef(rawCode);
+    if (!normalizedCode || normalizedCode.length < 5) {
+      res.json({ duplicate: false, normalizedCode });
+      return;
+    }
+    const localDuplicate = isTransactionRefUsed(normalizedCode);
+    const rtdbDuplicate = localDuplicate
+      ? false
+      : await checkTxRefUsedInRtdb(normalizedCode).catch(() => false);
+    const duplicate = localDuplicate || rtdbDuplicate;
+    res.json({
+      duplicate,
+      normalizedCode,
+      message: duplicate ? DUPLICATE_TX_ERROR : undefined,
+    });
+  });
+
+  app.post('/api/deposits/upload', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    try {
+      const { screenshotDataUrl } = req.body as { screenshotDataUrl?: string };
+      if (!screenshotDataUrl || typeof screenshotDataUrl !== 'string') {
+        res.status(400).json({ error: 'Payment screenshot image is required.' });
+        return;
+      }
+      const upload = await uploadReceiptToCloudinary(screenshotDataUrl);
+      res.json({
+        url: upload.url,
+        provider: upload.provider,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 500).json({
+        error: err.message || 'Failed to upload receipt screenshot.',
+      });
+    }
+  });
+
+  app.post('/api/deposits/analyze', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    try {
+      const { screenshotDataUrl } = req.body as { screenshotDataUrl?: string };
+      if (!screenshotDataUrl || typeof screenshotDataUrl !== 'string') {
+        res.status(400).json({ error: 'Payment screenshot image is required.' });
+        return;
+      }
+
+      const extraction = await analyzePaymentScreenshot(screenshotDataUrl);
+      const duplicateDetected =
+        extraction.transactionCode !== 'UNREADABLE' &&
+        isTransactionRefUsed(extraction.transactionCode);
+
+      res.json({
+        extraction,
+        duplicateDetected,
+        duplicateMessage: duplicateDetected ? DUPLICATE_TX_ERROR : undefined,
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 500).json({
+        error: err.message || 'Failed to analyze payment screenshot.',
+      });
+    }
+  });
+
+  app.post('/api/deposits/submit', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+
+    const {
+      requestedAmountETB,
+      extractedAmountETB,
+      transactionCode,
+      paymentMethod,
+      paymentDetails,
+      confidence,
+      screenshotDataUrl,
+    } = req.body as {
+      requestedAmountETB?: number;
+      extractedAmountETB?: number | null;
+      transactionCode?: string;
+      paymentMethod?: string;
+      paymentDetails?: string;
+      confidence?: 'High' | 'Medium' | 'Low';
+      screenshotDataUrl?: string;
+    };
+
+    const amount = Number(requestedAmountETB);
+    if (!Number.isFinite(amount) || amount < store.config.minDepositETB) {
+      res.status(400).json({
+        error: `Minimum deposit is ${store.config.minDepositETB} ETB.`,
+      });
+      return;
+    }
+    if (amount > store.config.maxDepositETB) {
+      res.status(400).json({
+        error: `Maximum deposit is ${store.config.maxDepositETB.toLocaleString()} ETB.`,
+      });
+      return;
+    }
+
+    const normalizedCode = normalizeTransactionRef(transactionCode ?? '');
+    if (!normalizedCode || normalizedCode === 'UNREADABLE' || normalizedCode.length < 5) {
+      res.status(400).json({
+        error: 'Please enter a valid CBE FT Number or Telebirr Transaction Reference ID.',
+      });
+      return;
+    }
+
+    if (isTransactionRefUsed(normalizedCode)) {
+      res.status(409).json({
+        error: DUPLICATE_TX_ERROR,
+      });
+      return;
+    }
+    if (await checkTxRefUsedInRtdb(normalizedCode).catch(() => false)) {
+      res.status(409).json({
+        error: DUPLICATE_TX_ERROR,
+      });
+      return;
+    }
+
+    const trimmedScreenshot = typeof screenshotDataUrl === 'string' ? screenshotDataUrl.trim() : '';
+    let finalScreenshotUrl = '';
+    let screenshotProvider: 'cloudinary' | 'inline' | undefined = undefined;
+
+    if (trimmedScreenshot.length > 0) {
+      if (!isSafeReceiptReference(trimmedScreenshot)) {
+        res.status(400).json({
+          error: 'Invalid payment receipt screenshot format (use PNG, JPEG, or WebP).',
+        });
+        return;
+      }
+
+      try {
+        const upload = await uploadReceiptToCloudinary(trimmedScreenshot);
+        finalScreenshotUrl = upload.url;
+        screenshotProvider = upload.provider;
+      } catch (error) {
+        const err = error as Error & { statusCode?: number };
+        res.status(err.statusCode ?? 502).json({
+          error: err.message || 'Failed to upload receipt screenshot.',
+        });
+        return;
+      }
+    }
+
+    const mismatchFlag =
+      typeof extractedAmountETB === 'number' &&
+      extractedAmountETB > 0 &&
+      Math.abs(extractedAmountETB - amount) > 1;
+
+    const deposit: DepositRecord = {
+      id: `dep_${crypto.randomBytes(5).toString('hex')}`,
+      userId: user.id,
+      userName: user.displayName,
+      userPhone:
+        user.phoneNumber ??
+        (user.telegramUsername
+          ? `@${user.telegramUsername}`
+          : user.telegramId
+            ? `tg:${user.telegramId}`
+            : user.handle),
+      requestedAmountETB: amount,
+      extractedAmountETB: extractedAmountETB ?? null,
+      transactionCode: normalizedCode,
+      paymentMethod: (paymentMethod ?? 'Telebirr').trim(),
+      paymentDetails:
+        (paymentDetails ?? '').trim() ||
+        (finalScreenshotUrl
+          ? 'Uploaded payment receipt screenshot'
+          : 'Manual CBE / Telebirr Transaction ID submission'),
+      confidence: confidence ?? (finalScreenshotUrl ? 'Medium' : 'High'),
+      duplicateDetected: false,
+      mismatchFlag,
+      screenshotDataUrl: finalScreenshotUrl,
+      screenshotProvider,
+      status: 'Pending Review',
+      createdAt: Date.now(),
+      reviewedAt: null,
+    };
+
+    store.deposits.unshift(deposit);
+    store.ledger.unshift({
+      id: `led_${crypto.randomBytes(4).toString('hex')}`,
+      userId: user.id,
+      type: 'deposit',
+      amountETB: amount,
+      description: `Deposit queued for review (${normalizedCode})`,
+      status: 'Pending Review',
+      createdAt: Date.now(),
+    });
+
+    let reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit, {
+      rejectIfNotFound: false,
+    });
+
+    if (!reverseMatch.matchedSms && !reverseMatch.rejected && isRtdbBridgeReady()) {
+      const rtdbMatch = await findAndClaimSmsInRtdbForServerDeposit({
+        depositId: deposit.id,
+        userId: user.id,
+        transactionCode: deposit.transactionCode,
+        requestedAmountETB: deposit.requestedAmountETB,
+        paymentMethod: deposit.paymentMethod,
+      }).catch(() => null);
+
+      if (rtdbMatch?.duplicate) {
+        const reason = rtdbMatch.mismatchReason ?? DUPLICATE_TX_ERROR;
+        deposit.status = 'Rejected';
+        deposit.duplicateDetected = true;
+        deposit.mismatchFlag = true;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = reason.slice(0, 240);
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        reverseMatch = {
+          matchedSms: null,
+          creditedUser: null,
+          rejected: true,
+          duplicate: true,
+          mismatchReason: reason,
+        };
+      } else if (rtdbMatch?.rejected) {
+        const reason = rtdbMatch.mismatchReason ?? 'SMS details mismatch.';
+        deposit.status = 'Rejected';
+        deposit.mismatchFlag = true;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = reason.slice(0, 240);
+        store.usedTransactionCodes.delete(normalizedCode);
+        store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        reverseMatch = {
+          matchedSms: null,
+          creditedUser: null,
+          rejected: true,
+          mismatchReason: reason,
+        };
+      } else if (rtdbMatch?.matched && rtdbMatch.matchedSms) {
+        const matchedSms = rtdbMatch.matchedSms;
+        const displayChannel = matchedSms.channel === 'Unknown' ? 'Bank' : matchedSms.channel;
+        deposit.status = 'Verified';
+        deposit.mismatchFlag = false;
+        deposit.reviewedAt = Date.now();
+        deposit.adminNote = `Auto-approved via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode})`;
+        store.usedTransactionCodes.add(normalizedCode);
+        store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+
+        user.balanceETB = Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
+        user.lastDepositAt = Date.now();
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: deposit.requestedAmountETB,
+          description: `Auto-verified deposit via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode}) · 2h cooldown started`,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        for (const s of store.smsLogs) {
+          if (doesSmsRecordMatchRef(s, deposit.transactionCode)) {
+            s.matched = true;
+            s.matchedDepositId = deposit.id;
+          }
+        }
+        reverseMatch = {
+          matchedSms,
+          creditedUser: user,
+        };
+      }
+    }
+
+    if (!reverseMatch.matchedSms && !reverseMatch.rejected) {
+      deposit.status = 'Rejected';
+      deposit.mismatchFlag = true;
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = NOT_FOUND_SMS_REASON;
+      store.usedTransactionCodes.delete(normalizedCode);
+      store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+      store.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        type: 'deposit',
+        amountETB: 0,
+        description: `Deposit rejected (${deposit.transactionCode}): ${NOT_FOUND_SMS_REASON}`.slice(
+          0,
+          240
+        ),
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+      reverseMatch = {
+        matchedSms: null,
+        creditedUser: null,
+        rejected: true,
+        notFound: true,
+        mismatchReason: NOT_FOUND_SMS_REASON,
+      };
+    }
+
+    let auditLogEntry = null;
+    if (deposit.status === 'Verified') {
+      store.usedTransactionCodes.add(normalizedCode);
+      store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+      auditLogEntry = store.recordDepositAuditLog({
+        telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+        userId: user.id,
+        depositId: deposit.id,
+        name: user.displayName,
+        amount: deposit.requestedAmountETB,
+        transactionId: deposit.transactionCode,
+        channel:
+          reverseMatch.matchedSms?.channel && reverseMatch.matchedSms.channel !== 'Unknown'
+            ? reverseMatch.matchedSms.channel
+            : deposit.paymentMethod,
+        status: 'Verified',
+        createdAt: Date.now(),
+      });
+    } else if (deposit.status === 'Rejected') {
+      auditLogEntry = store.recordDepositAuditLog({
+        telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+        userId: user.id,
+        depositId: deposit.id,
+        name: user.displayName,
+        amount: deposit.requestedAmountETB,
+        transactionId: deposit.transactionCode,
+        channel: deposit.paymentMethod,
+        status: 'Rejected',
+        createdAt: Date.now(),
+      });
+    }
+
+    if (
+      isRtdbBridgeReady() &&
+      (user.authProvider === 'telegram' || deposit.status === 'Verified' || deposit.status === 'Rejected')
+    ) {
+      void persistDepositAndAuditInRtdb({
+        deposit,
+        auditLog: auditLogEntry,
+        user,
+      });
+    }
+
+    if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
+      notifyOrQueueWalletUpdate(
+        reverseMatch.creditedUser,
+        `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${reverseMatch.matchedSms.channel} SMS (${deposit.transactionCode}).`,
+        {
+          deposits: store.getUserDeposits(reverseMatch.creditedUser.id),
+          ledger: store.getUserLedger(reverseMatch.creditedUser.id),
+        }
+      );
+      broadcastLobbyState();
+    } else if (reverseMatch.rejected) {
+      notifyOrQueueWalletUpdate(
+        user,
+        `Deposit ${deposit.transactionCode} was rejected${reverseMatch.mismatchReason ? `: ${reverseMatch.mismatchReason}` : '.'}`,
+        {
+          deposits: store.getUserDeposits(user.id),
+          ledger: store.getUserLedger(user.id),
+        }
+      );
+    }
+
+    broadcastAdminDashboard();
+    res.status(201).json({
+      deposit,
+      user,
+      deposits: store.getUserDeposits(user.id),
+      ledger: store.getUserLedger(user.id),
+      autoMatched: Boolean(reverseMatch.matchedSms),
+      rejected: Boolean(reverseMatch.rejected),
+      duplicate: Boolean(reverseMatch.duplicate),
+      notFound: Boolean(reverseMatch.notFound),
+      mismatchReason: reverseMatch.mismatchReason,
+    });
+  });
+
+  app.post('/api/deposits/firebase-notify', async (req, res) => {
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const body = (req.body ?? {}) as {
+      depositId?: string;
+      transactionCode?: string;
+      firebaseIdToken?: string;
+      rejectIfNotFound?: boolean;
+    };
+    const { depositId, transactionCode, firebaseIdToken } = body;
+    const rejectIfNotFound = body.rejectIfNotFound !== false;
+    const cleanDepId = String(depositId ?? '').trim();
+    if (!cleanDepId || !/^[a-zA-Z0-9_-]+$/.test(cleanDepId)) {
+      res.status(400).json({ error: 'Valid depositId is required.' });
+      return;
+    }
+
+    const rawTxCode = String(transactionCode ?? '').trim();
+    const depCompact = rawTxCode ? compactTransactionRef(rawTxCode) : '';
+    const extraSmsCandidates: SmsLogRecord[] = [];
+    const seenCandidateIds = new Set<string>();
+    for (const s of [...pendingFirebaseSmsLogs.values(), ...store.smsLogs]) {
+      if (seenCandidateIds.has(s.id)) continue;
+      if (!rawTxCode || doesSmsRecordMatchRef(s, rawTxCode)) {
+        seenCandidateIds.add(s.id);
+        extraSmsCandidates.push(s);
+      }
+    }
+
+    let outcome: {
+      matched: boolean;
+      rejected?: boolean;
+      duplicate?: boolean;
+      notFound?: boolean;
+      creditedUserId?: string;
+      amountETB?: number;
+      mismatchReason?: string;
+      matchedSms?: SmsLogRecord;
+    } | null = null;
+
+    if (isRtdbBridgeReady()) {
+      outcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId, extraSmsCandidates, {
+        rejectIfNotFound,
+      }).catch(() => null);
+    }
+
+    if (!outcome && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+      outcome = await reconcileDepositWithUserTokenInRtdb({
+        depositId: cleanDepId,
+        transactionCode: rawTxCode,
+        firebaseIdToken: firebaseIdToken.trim(),
+        extraSmsCandidates,
+        rejectIfNotFound,
+      }).catch(() => null);
+    }
+
+    const matched = Boolean(outcome?.matched);
+    const rejected = Boolean(outcome?.rejected);
+    const duplicate = Boolean(outcome?.duplicate);
+    const notFound = Boolean(outcome?.notFound);
+    const mismatchReason = outcome?.mismatchReason;
+
+    if (matched) {
+      if (depCompact) {
+        store.usedTransactionCodes.add(normalizeTransactionRef(rawTxCode));
+        store.usedTransactionCodes.add(depCompact);
+        for (const s of pendingFirebaseSmsLogs.values()) {
+          if (doesSmsRecordMatchRef(s, rawTxCode)) {
+            pendingFirebaseSmsLogs.delete(s.id);
+          }
+        }
+        for (const s of store.smsLogs) {
+          if (doesSmsRecordMatchRef(s, rawTxCode)) {
+            s.matched = true;
+            s.matchedDepositId = cleanDepId;
+          }
+        }
+      }
+      if (outcome?.creditedUserId) {
+        sendToUser(outcome.creditedUserId, 'wallet:updated', {
+          notice: `Deposit of ${(outcome.amountETB ?? 0).toLocaleString()} ETB auto-approved via SMS (${rawTxCode}).`,
+        });
+      }
+      broadcastAdminDashboard();
+    } else if (rejected) {
+      broadcastAdminDashboard();
+    } else if (rawTxCode) {
+      const candidate = extraSmsCandidates.find(
+        (s) => !s.matched && doesSmsRecordMatchRef(s, rawTxCode)
+      );
+      if (candidate) {
+        for (const client of clients) {
+          if (client.isAdmin) {
+            sendWs(client.ws, 'sms:received', candidate);
+          }
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      matched,
+      rejected,
+      duplicate,
+      notFound,
+      mismatchReason,
+    });
+  });
+
+  // --- Withdrawal Request with Server-Enforced 2-Hour Cooldown & Immediate Escrow Hold ---
+  app.post('/api/withdrawals', (req, res) => {
+    reconcileExpiredWithdrawals();
+    const user = requireSessionUser(req, res);
+    if (!user) return;
+    const { amountETB, payoutMethod, payoutAccount, accountHolder } = req.body as {
+      amountETB?: number;
+      payoutMethod?: string;
+      payoutAccount?: string;
+      accountHolder?: string;
+    };
+
+    if (user.lastDepositAt !== null) {
+      const unlockAt = user.lastDepositAt + store.config.withdrawalCooldownMs;
+      const remainingMs = unlockAt - Date.now();
+      if (remainingMs > 0) {
+        res.status(403).json({
+          error: '2-hour withdrawal cooldown is still active after your latest deposit.',
+          remainingMs,
+          unlockAt,
+        });
+        return;
+      }
+    }
+
+    const amount = Math.round(Number(amountETB) * 100) / 100;
+    if (!Number.isFinite(amount) || amount < store.config.minDepositETB) {
+      res.status(400).json({
+        error: `Minimum withdrawal is ${store.config.minDepositETB} ETB.`,
+      });
+      return;
+    }
+    if (amount > user.balanceETB) {
+      res.status(400).json({ error: 'Insufficient available balance.' });
+      return;
+    }
+
+    const cleanAccount = (payoutAccount ?? '').trim().slice(0, 40);
+    const cleanHolder = ((accountHolder ?? '').trim() || user.displayName).slice(0, 60);
+    if (!cleanAccount || cleanAccount.length < 5) {
+      res.status(400).json({ error: 'Please enter a valid payout phone number or bank account.' });
+      return;
+    }
+    if (cleanHolder.length < 2) {
+      res.status(400).json({ error: 'Please enter a valid account holder full name.' });
+      return;
+    }
+
+    const now = Date.now();
+    const refundWindowMs = store.config.withdrawalRefundWindowMs ?? WITHDRAWAL_REFUND_WINDOW_MS;
+
+    user.balanceETB = Math.round((user.balanceETB - amount) * 100) / 100;
+    user.lockedWithdrawalETB = Math.round(((user.lockedWithdrawalETB ?? 0) + amount) * 100) / 100;
+
+    const withdrawal: WithdrawalRequest = {
+      id: `wd_${crypto.randomBytes(5).toString('hex')}`,
+      userId: user.id,
+      userName: user.displayName,
+      amountETB: amount,
+      payoutMethod: (payoutMethod ?? 'Telebirr').trim().slice(0, 40),
+      payoutAccount: cleanAccount,
+      accountHolder: cleanHolder,
+      status: 'Pending',
+      createdAt: now,
+      refundDeadline: now + refundWindowMs,
+      processedAt: null,
+    };
+
+    store.withdrawals.unshift(withdrawal);
+    store.ledger.unshift({
+      id: `led_${crypto.randomBytes(4).toString('hex')}`,
+      userId: user.id,
+      type: 'withdrawal',
+      amountETB: -amount,
+      description: `Withdrawal held in escrow for ${withdrawal.payoutMethod} (${withdrawal.payoutAccount}) · 24h auto-refund protection`,
+      status: 'Pending',
+      createdAt: now,
+    });
+
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+
+    res.status(201).json({
+      withdrawal,
+      user,
+      withdrawals: store.getUserWithdrawals(user.id),
+      ledger: store.getUserLedger(user.id),
+    });
+  });
+
+  // --- Admin Auth & Operations Routes ---
+  app.get('/api/admin/status', (_req, res) => {
+    res.json(store.getAdminAuthStatus());
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    try {
+      const { phoneNumber, password } = req.body as {
+        phoneNumber?: string;
+        password?: string;
+      };
+      const result = store.verifyAdminCredentials(phoneNumber ?? '', password ?? '');
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+      res.json({
+        authToken: result.authToken,
+        adminToken: result.adminToken,
+        user: result.user,
+        dashboard: store.getAdminDashboard(),
+        ledger: store.getUserLedger(result.user.id),
+        deposits: store.getUserDeposits(result.user.id),
+        withdrawals: store.getUserWithdrawals(result.user.id),
+        activeMatch: store.getActiveMatchForUser(result.user.id),
+      });
+    } catch (error) {
+      const err = error as Error & { statusCode?: number };
+      res.status(err.statusCode ?? 401).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/admin/dashboard', requireAdminAuth, async (_req, res) => {
+    await syncServerConfigFromFirebase();
+    reconcileExpiredWithdrawals();
+    res.json(store.getAdminDashboard());
+  });
+
+  app.post('/api/admin/deposits/:id/review', requireAdminAuth, (req, res) => {
+    const { id } = req.params;
+    const { action, note } = req.body as { action?: 'approve' | 'reject'; note?: string };
+    const deposit = store.deposits.find((d) => d.id === id);
+
+    if (!deposit) {
+      res.status(404).json({ error: 'Deposit record not found.' });
+      return;
+    }
+    if (deposit.status !== 'Pending Review') {
+      res.status(400).json({ error: 'Deposit has already been reviewed.' });
+      return;
+    }
+
+    const user = store.users.get(deposit.userId);
+    if (action === 'approve') {
+      if (isTransactionRefUsed(deposit.transactionCode, deposit.id)) {
+        res.status(409).json({ error: DUPLICATE_TX_ERROR });
+        return;
+      }
+      store.usedTransactionCodes.add(normalizeTransactionRef(deposit.transactionCode));
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = (note ?? '').trim() || undefined;
+      deposit.status = 'Verified';
+      if (user) {
+        user.balanceETB = Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
+        user.lastDepositAt = Date.now();
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: deposit.requestedAmountETB,
+          description: `Verified deposit (${deposit.transactionCode}) · 2h cooldown started`,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        const auditLog = store.recordDepositAuditLog({
+          telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+          userId: user.id,
+          depositId: deposit.id,
+          name: user.displayName,
+          amount: deposit.requestedAmountETB,
+          transactionId: deposit.transactionCode,
+          channel: deposit.paymentMethod,
+          status: 'Verified',
+          createdAt: Date.now(),
+        });
+        if (isRtdbBridgeReady() && user.authProvider === 'telegram') {
+          void persistDepositAndAuditInRtdb({ deposit, auditLog, user });
+        }
+        notifyOrQueueWalletUpdate(
+          user,
+          `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB verified and credited to your Available Balance.`,
+          {
+            deposits: store.getUserDeposits(user.id),
+            ledger: store.getUserLedger(user.id),
+          }
+        );
+      }
+    } else if (action === 'reject') {
+      deposit.reviewedAt = Date.now();
+      deposit.adminNote = (note ?? '').trim() || undefined;
+      deposit.status = 'Rejected';
+      if (user) {
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'deposit',
+          amountETB: 0,
+          description: `Deposit rejected (${deposit.transactionCode})${deposit.adminNote ? `: ${deposit.adminNote}` : ''}`,
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        const auditLog = store.recordDepositAuditLog({
+          telegramId: user.telegramId ?? (user.authProvider === 'telegram' ? user.id : null),
+          userId: user.id,
+          depositId: deposit.id,
+          name: user.displayName,
+          amount: deposit.requestedAmountETB,
+          transactionId: deposit.transactionCode,
+          channel: deposit.paymentMethod,
+          status: 'Rejected',
+          createdAt: Date.now(),
+        });
+        if (isRtdbBridgeReady() && user.authProvider === 'telegram') {
+          void persistDepositAndAuditInRtdb({ deposit, auditLog, user });
+        }
+        notifyOrQueueWalletUpdate(
+          user,
+          `Deposit ${deposit.transactionCode} was rejected${deposit.adminNote ? `: ${deposit.adminNote}` : ' by admin.'}`,
+          {
+            deposits: store.getUserDeposits(user.id),
+            ledger: store.getUserLedger(user.id),
+          }
+        );
+      }
+    } else {
+      res.status(400).json({ error: 'Invalid review action.' });
+      return;
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ deposit, dashboard: store.getAdminDashboard() });
+  });
+
+  app.post('/api/admin/withdrawals/:id/review', requireAdminAuth, (req, res) => {
+    reconcileExpiredWithdrawals();
+    const { id } = req.params;
+    const { action, note } = req.body as { action?: 'approve' | 'reject'; note?: string };
+    const wd = store.withdrawals.find((w) => w.id === id);
+
+    if (!wd) {
+      res.status(404).json({ error: 'Withdrawal request not found.' });
+      return;
+    }
+    if (wd.status === 'Expired / Refunded') {
+      res.status(400).json({
+        error: 'Withdrawal expired after 24 hours and was automatically refunded to the user.',
+      });
+      return;
+    }
+    if (wd.status !== 'Pending') {
+      res.status(400).json({ error: 'Withdrawal request already processed.' });
+      return;
+    }
+
+    const now = Date.now();
+    wd.processedAt = now;
+    wd.adminNote = (note ?? '').trim() || undefined;
+    const user = store.users.get(wd.userId);
+
+    if (action === 'approve') {
+      wd.status = 'Approved';
+      if (user) {
+        user.lockedWithdrawalETB = Math.max(
+          0,
+          Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
+        );
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'withdrawal',
+          amountETB: 0,
+          description: `Withdrawal sent (${wd.amountETB.toLocaleString()} ETB via ${wd.payoutMethod})`,
+          status: 'Sent',
+          createdAt: now,
+        });
+        notifyOrQueueWalletUpdate(
+          user,
+          `Withdrawal of ${wd.amountETB.toLocaleString()} ETB marked as sent.`,
+          {
+            withdrawals: store.getUserWithdrawals(user.id),
+            ledger: store.getUserLedger(user.id),
+          }
+        );
+      }
+    } else if (action === 'reject') {
+      wd.status = 'Rejected';
+      if (user) {
+        user.lockedWithdrawalETB = Math.max(
+          0,
+          Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
+        );
+        user.balanceETB = Math.round((user.balanceETB + wd.amountETB) * 100) / 100;
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'refund',
+          amountETB: wd.amountETB,
+          description: `Withdrawal rejected & refunded (${wd.amountETB.toLocaleString()} ETB)`,
+          status: 'Refunded',
+          createdAt: now,
+        });
+        notifyOrQueueWalletUpdate(
+          user,
+          `Withdrawal of ${wd.amountETB.toLocaleString()} ETB was rejected and refunded to your Available Balance.`,
+          {
+            withdrawals: store.getUserWithdrawals(user.id),
+            ledger: store.getUserLedger(user.id),
+          }
+        );
+      }
+    } else {
+      res.status(400).json({ error: 'Invalid withdrawal action.' });
+      return;
+    }
+
+    if (user && user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ withdrawal: wd, dashboard: store.getAdminDashboard() });
+  });
+
+  app.post('/api/admin/config', requireAdminAuth, async (req, res) => {
+    const { stakeTiers, minDepositETB, maxDepositETB, commissionRate } = req.body as {
+      stakeTiers?: number[];
+      minDepositETB?: number;
+      maxDepositETB?: number;
+      commissionRate?: number;
+    };
+
+    if (Array.isArray(stakeTiers)) {
+      const cleaned = Array.from(
+        new Set(
+          stakeTiers
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => Number.isFinite(n) && n >= 100 && n <= 100000)
+        )
+      ).sort((a, b) => a - b);
+      if (cleaned.length > 0) {
+        store.config.stakeTiers = cleaned;
+      }
+    }
+    if (typeof minDepositETB === 'number' && minDepositETB >= 10) {
+      store.config.minDepositETB = Math.round(minDepositETB);
+    }
+    if (
+      typeof maxDepositETB === 'number' &&
+      maxDepositETB >= store.config.minDepositETB
+    ) {
+      store.config.maxDepositETB = Math.round(maxDepositETB);
+    }
+    if (
+      typeof commissionRate === 'number' &&
+      Number.isFinite(commissionRate) &&
+      commissionRate >= 0 &&
+      commissionRate <= 0.3
+    ) {
+      store.config.commissionRate = sanitizeCommissionRate(commissionRate, store.config.commissionRate);
+    }
+
+    const syncedToRtdb = await syncSystemConfigToRtdb(store.config).catch(() => false);
+    if (!syncedToRtdb) {
+      lastLocalAdminConfigAt = Date.now();
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ config: store.config, dashboard: store.getAdminDashboard() });
+  });
+
+  app.post('/api/admin/users/:id/update', requireAdminAuth, (req, res) => {
+    const { id } = req.params;
+    const { balanceDelta, status, clearCooldown } = req.body as {
+      balanceDelta?: number;
+      status?: 'active' | 'suspended';
+      clearCooldown?: boolean;
+    };
+
+    const user = store.users.get(id);
+    if (!user || user.isBot) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    if (typeof balanceDelta === 'number' && Number.isFinite(balanceDelta) && balanceDelta !== 0) {
+      user.balanceETB = Math.max(0, user.balanceETB + balanceDelta);
+      store.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        type: balanceDelta > 0 ? 'deposit' : 'withdrawal',
+        amountETB: balanceDelta,
+        description: `Admin balance adjustment (${balanceDelta > 0 ? '+' : ''}${balanceDelta} ETB)`,
+        status: 'Completed',
+        createdAt: Date.now(),
+      });
+    }
+
+    if (status === 'active' || status === 'suspended') {
+      user.status = status;
+    }
+
+    if (clearCooldown === true) {
+      user.lastDepositAt = Date.now() - store.config.withdrawalCooldownMs - 1000;
+    }
+
+    if (user.authProvider === 'telegram') {
+      void syncServerUserStateToRtdb(user);
+    }
+
+    sendToUser(user.id, 'wallet:updated', {
+      user,
+      ledger: store.getUserLedger(user.id),
+      notice: 'Your account state was updated by platform operations.',
+    });
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({ user, dashboard: store.getAdminDashboard() });
+  });
+
+  // --- Incoming Bank / Telebirr SMS Webhook & Auto-Approval Matcher ---
+  const pickFirstString = (...values: unknown[]): string => {
+    for (const val of values) {
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return String(val);
+      }
+    }
+    return '';
+  };
+
+  const parseFlexibleBody = (req: Request): Record<string, unknown> => {
+    const raw = req.body;
+    let parsed: Record<string, unknown> = {};
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = { ...(raw as Record<string, unknown>) };
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const jsonObj = JSON.parse(trimmed) as unknown;
+          if (jsonObj && typeof jsonObj === 'object' && !Array.isArray(jsonObj)) {
+            parsed = jsonObj as Record<string, unknown>;
+          }
+        } catch {
+          parsed = { rawText: trimmed };
+        }
+      } else if (trimmed.includes('=') && (trimmed.includes('&') || /^[a-zA-Z0-9_.-]+=/.test(trimmed))) {
+        const params = new URLSearchParams(trimmed);
+        parsed = Object.fromEntries(params.entries());
+      } else if (trimmed) {
+        parsed = { rawText: trimmed };
+      }
+    }
+    const query = (req.query ?? {}) as Record<string, unknown>;
+    return { ...query, ...parsed };
+  };
+
+  const parseTimestampMs = (...values: unknown[]): number => {
+    for (const val of values) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return val < 1e12 ? Math.trunc(val * 1000) : Math.trunc(val);
+      }
+      if (typeof val === 'string' && val.trim()) {
+        const trimmed = val.trim();
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (Number.isFinite(num) && num > 0) {
+            return num < 1e12 ? Math.trunc(num * 1000) : Math.trunc(num);
+          }
+        }
+        const parsedMs = Date.parse(trimmed);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) {
+          return Math.trunc(parsedMs);
+        }
+      }
+    }
+    return Date.now();
+  };
+
+  const handleIncomingSmsWebhook = async (req: Request, res: Response) => {
+    try {
+      const body = parseFlexibleBody(req);
+      const nested =
+        body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+          ? (body.data as Record<string, unknown>)
+          : undefined;
+
+      const expectedSecret = process.env.SMS_WEBHOOK_SECRET?.trim();
+      if (expectedSecret) {
+        const provided = pickFirstString(
+          extractBearerToken(req),
+          req.headers['x-webhook-secret'],
+          req.headers['x-api-key'],
+          body.key,
+          body.secret,
+          body.webhookSecret,
+          body.token,
+          nested?.key,
+          nested?.secret
+        );
+        if (!provided || !safeSecretEqual(provided, expectedSecret)) {
+          res.status(401).json({ error: 'Invalid SMS webhook secret.' });
+          return;
+        }
+      }
+
+      const rawText = pickFirstString(
+        body.rawText,
+        body.text,
+        body.message,
+        body.body,
+        body.sms,
+        body.content,
+        body.msg,
+        body.smsText,
+        body.fullText,
+        body.payload,
+        nested?.rawText,
+        nested?.text,
+        nested?.message,
+        nested?.body
+      );
+      const channel = pickFirstString(
+        body.channel,
+        body.from,
+        body.sender,
+        body.senderName,
+        body.address,
+        body.source,
+        body.provider,
+        body.phone,
+        nested?.channel,
+        nested?.from,
+        nested?.sender
+      );
+      const referenceId = pickFirstString(
+        body.referenceId,
+        body.transactionCode,
+        body.ref,
+        body.txRef,
+        body.txnId,
+        body.transactionId,
+        nested?.referenceId,
+        nested?.transactionCode
+      );
+
+      const rawAmount = body.amount ?? body.amountETB ?? body.amt ?? nested?.amount;
+      let numericAmount: number | undefined;
+      if (typeof rawAmount === 'number' && Number.isFinite(rawAmount) && rawAmount > 0) {
+        numericAmount = rawAmount;
+      } else if (typeof rawAmount === 'string' && rawAmount.trim()) {
+        const cleanedAmt = rawAmount.replace(/,/g, '').replace(/(?:ETB|Birr)/gi, '').trim();
+        const parsedAmt = Number(cleanedAmt);
+        if (Number.isFinite(parsedAmt) && parsedAmt > 0) {
+          numericAmount = parsedAmt;
+        }
+      }
+
+      const receivedAtMs = parseTimestampMs(
+        body.receivedAt,
+        body.receivedAtMs,
+        body.time,
+        body.timestamp,
+        body.sentAt,
+        body.date,
+        nested?.time,
+        nested?.timestamp
+      );
+
+      if (!rawText && !referenceId) {
+        const isTestOrPing =
+          Boolean(body.test || body.ping || body.key || body.sender || body.from || body.time) ||
+          String(body.event ?? '').toLowerCase() === 'test';
+        if (isTestOrPing) {
+          res.status(200).json({
+            ok: true,
+            test: true,
+            ignored: true,
+            message: 'SMS webhook test received.',
+          });
+          return;
+        }
+        res.status(400).json({ error: 'SMS rawText or referenceId is required.' });
+        return;
+      }
+
+      const combinedRawText =
+        rawText ||
+        `${channel || 'Telebirr'} deposit ${numericAmount || ''} Ref ${referenceId}`.trim();
+
+      const result = store.parseAndIngestSms({
+        channel: channel || undefined,
+        referenceId: referenceId || undefined,
+        amount: numericAmount,
+        rawText: combinedRawText,
+        receivedAt: receivedAtMs,
+      });
+
+      if (result.creditedUser && result.matchedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.creditedUser,
+          `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
+          {
+            deposits: store.getUserDeposits(result.creditedUser.id),
+            ledger: store.getUserLedger(result.creditedUser.id),
+          }
+        );
+      } else if (result.rejectedUser && result.rejectedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.rejectedUser,
+          `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+          {
+            deposits: store.getUserDeposits(result.rejectedUser.id),
+            ledger: store.getUserLedger(result.rejectedUser.id),
+          }
+        );
+      }
+
+      const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+        id: result.smsLog.id,
+        channel: result.smsLog.channel,
+        referenceId: result.smsLog.referenceId,
+        amount: result.smsLog.amount,
+        rawText: result.smsLog.rawText,
+        receivedAt: receivedAtMs,
+      }).catch(() => null);
+
+      if (rtdbOutcome?.synced) {
+        pendingFirebaseSmsLogs.delete(result.smsLog.id);
+        if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+          sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+            notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+          });
+        } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+          sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+            notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+          });
+        }
+      } else {
+        enqueuePendingFirebaseSms(result.smsLog);
+        for (const client of clients) {
+          if (client.userId && !client.isAdmin) {
+            sendWs(client.ws, 'sms:check_pending', { receivedAt: receivedAtMs });
+          }
+        }
+      }
+
+      for (const client of clients) {
+        if (client.isAdmin) {
+          sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
+        }
+      }
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+
+      const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
+      const finalMatchedDepositId =
+        rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
+      const finalRejectedDepositId =
+        rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null;
+      const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
+
+      res.status(200).json({
+        ok: true,
+        smsLog: finalSmsLog,
+        matchedDepositId: finalMatchedDepositId,
+        rejectedDepositId: finalRejectedDepositId,
+        duplicate: isDuplicate,
+        mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+        rtdbSynced: Boolean(rtdbOutcome?.synced),
+      });
+    } catch (error) {
+      console.error('SMS webhook processing error:', error);
+      res.status(500).json({ error: 'Unable to process SMS webhook payload.' });
+    }
+  };
+
+  const smsWebhookPaths = ['/api/webhooks/sms', '/api/webhook/sms', '/webhooks/sms'];
+  app.options(smsWebhookPaths, (_req, res) => {
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Webhook-Secret, X-Api-Key');
+    res.status(204).end();
+  });
+  app.head(smsWebhookPaths, (_req, res) => {
+    res.status(200).end();
+  });
+  app.get(smsWebhookPaths, (req, res) => {
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const hasSmsPayload = Boolean(
+      pickFirstString(
+        q.rawText,
+        q.text,
+        q.message,
+        q.body,
+        q.sms,
+        q.content,
+        q.msg,
+        q.referenceId,
+        q.transactionCode,
+        q.ref
+      )
+    );
+    if (hasSmsPayload) {
+      void handleIncomingSmsWebhook(req, res);
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      status: 'ready',
+      endpoint: '/api/webhooks/sms',
+      acceptedMethods: ['POST', 'PUT', 'PATCH', 'GET'],
+    });
+  });
+  app.post(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
+  });
+  app.put(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
+  });
+  app.patch(smsWebhookPaths, (req, res) => {
+    void handleIncomingSmsWebhook(req, res);
+  });
+
+  app.post('/api/admin/sms/simulate', requireAdminAuth, async (req, res) => {
+    const body = (req.body ?? {}) as {
+      channel?: string;
+      referenceId?: string;
+      amount?: number;
+      rawText?: string;
+    };
+    const rawText = (body.rawText || '').trim();
+    if (!rawText && !body.referenceId) {
+      res.status(400).json({ error: 'Provide SMS message text or Transaction Reference ID.' });
+      return;
+    }
+
+    const result = store.parseAndIngestSms({
+      channel: body.channel,
+      referenceId: body.referenceId,
+      amount: body.amount,
+      rawText: rawText || `${body.channel || 'Telebirr'} credit ${body.amount || ''} ETB Ref ${body.referenceId}`,
+    });
+
+    if (result.creditedUser && result.matchedDeposit) {
+      notifyOrQueueWalletUpdate(
+        result.creditedUser,
+        `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
+        {
+          deposits: store.getUserDeposits(result.creditedUser.id),
+          ledger: store.getUserLedger(result.creditedUser.id),
+        }
+      );
+    } else if (result.rejectedUser && result.rejectedDeposit) {
+      notifyOrQueueWalletUpdate(
+        result.rejectedUser,
+        `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+        {
+          deposits: store.getUserDeposits(result.rejectedUser.id),
+          ledger: store.getUserLedger(result.rejectedUser.id),
+        }
+      );
+    }
+
+    const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+      id: result.smsLog.id,
+      channel: result.smsLog.channel,
+      referenceId: result.smsLog.referenceId,
+      amount: result.smsLog.amount,
+      rawText: result.smsLog.rawText,
+      receivedAt: result.smsLog.receivedAt,
+    }).catch(() => null);
+
+    if (rtdbOutcome?.synced) {
+      pendingFirebaseSmsLogs.delete(result.smsLog.id);
+      if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+        sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+          notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+        });
+      } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+        sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+          notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+        });
+      }
+    } else {
+      enqueuePendingFirebaseSms(result.smsLog);
+      for (const client of clients) {
+        if (client.userId && !client.isAdmin) {
+          sendWs(client.ws, 'sms:check_pending', { receivedAt: result.smsLog.receivedAt });
+        }
+      }
+    }
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+
+    res.status(201).json({
+      smsLog: rtdbOutcome?.smsLog ?? result.smsLog,
+      matchedDepositId: rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null,
+      rejectedDepositId: rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null,
+      duplicate: Boolean(rtdbOutcome?.duplicate || result.duplicate),
+      mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+      dashboard: store.getAdminDashboard(),
+    });
+  });
+
+  const attachWebSocketServer = (server: http.Server): WebSocketServer => {
+    const wss = new WebSocketServer({ server, path: '/ws' });
+
+    wss.on('connection', (ws) => {
+      const meta: ClientSocketMeta = { ws, isAlive: true };
+      clients.add(meta);
+
+      ws.on('pong', () => {
+        meta.isAlive = true;
+      });
+
+      ws.on('message', (raw) => {
+        meta.isAlive = true;
+        try {
+          const msg = JSON.parse(raw.toString()) as { type: string; payload?: Record<string, unknown> };
+          const payload = msg.payload ?? {};
+
+          if (msg.type === 'session:hello') {
+            reconcileExpiredWithdrawals();
+            void syncServerConfigFromFirebase().then((changed) => {
+              if (changed) {
+                broadcastLobbyState();
+              }
+            });
+            const token = typeof payload.token === 'string' ? payload.token : undefined;
+            const user = store.getUserForSessionToken(token);
+            if (!user) {
+              if (meta.userId) {
+                userSockets.get(meta.userId)?.delete(ws);
+                meta.userId = undefined;
+              }
+              const tier = meta.publicTier ?? store.config.stakeTiers[0] ?? 100;
+              sendWs(ws, 'lobby:public', {
+                config: store.config,
+                onlineInTier: store.getOnlinePlayersForTier(tier),
+                tierCounts: getTierOnlineCounts(),
+              });
+              return;
+            }
+
+            user.online = true;
+
+            if (meta.userId && meta.userId !== user.id) {
+              userSockets.get(meta.userId)?.delete(ws);
+            }
+
+            meta.userId = user.id;
+            if (!userSockets.has(user.id)) userSockets.set(user.id, new Set());
+            userSockets.get(user.id)!.add(ws);
+
+            const pendingNotices = store.consumeUserNotices(user.id);
+            if (pendingNotices.length > 0) {
+              sendWs(ws, 'wallet:updated', {
+                user,
+                deposits: store.getUserDeposits(user.id),
+                withdrawals: store.getUserWithdrawals(user.id),
+                ledger: store.getUserLedger(user.id),
+                notice: pendingNotices[pendingNotices.length - 1],
+              });
+            }
+
+            const activeMatch = store.getActiveMatchForUser(user.id);
+            if (activeMatch) {
+              const seatColor: PlayerSeatColor =
+                activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
+              activeMatch.players[seatColor].connected = true;
+              activeMatch.players[seatColor].disconnectedAt = null;
+              const nowMs = Date.now();
+              if (activeMatch.turnDeadline <= nowMs + 2000) {
+                activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
+              }
+              activeMatch.updatedAt = nowMs;
+              broadcastMatchState(activeMatch);
+            }
+
+            broadcastLobbyState();
+            broadcastAdminDashboard();
+            return;
+          }
+
+          if (msg.type === 'session:logout') {
+            if (meta.userId) {
+              const oldId = meta.userId;
+              userSockets.get(oldId)?.delete(ws);
+              const remaining = userSockets.get(oldId);
+              if (!remaining || remaining.size === 0) {
+                userSockets.delete(oldId);
+                const u = store.users.get(oldId);
+                if (u && !u.isBot) {
+                  u.online = false;
+                  if (u.authProvider === 'telegram') {
+                    void syncServerUserStateToRtdb(u);
+                  }
+                }
+              }
+              meta.userId = undefined;
+            }
+            meta.isAdmin = false;
+            broadcastLobbyState();
+            broadcastAdminDashboard();
+            return;
+          }
+
+          if (msg.type === 'admin:subscribe') {
+            const token = typeof payload.token === 'string' ? payload.token : undefined;
+            if (store.isValidAdminToken(token)) {
+              meta.isAdmin = true;
+              sendWs(ws, 'admin:dashboard', store.getAdminDashboard());
+              for (const queuedSms of pendingFirebaseSmsLogs.values()) {
+                sendWs(ws, 'sms:received', queuedSms);
+              }
+            }
+            return;
+          }
+
+          if (msg.type === 'lobby:set_tier') {
+            const tier = Number(payload.tier);
+            if (store.config.stakeTiers.includes(tier)) {
+              if (meta.userId) {
+                const sender = store.users.get(meta.userId);
+                if (sender) {
+                  sender.currentTier = tier;
+                  if (sender.authProvider === 'telegram') {
+                    void syncServerUserStateToRtdb(sender);
+                  }
+                  broadcastLobbyState();
+                }
+              } else {
+                meta.publicTier = tier;
+                sendWs(ws, 'lobby:public', {
+                  config: store.config,
+                  onlineInTier: store.getOnlinePlayersForTier(tier),
+                  tierCounts: getTierOnlineCounts(),
+                });
+              }
+            }
+            return;
+          }
+
+          if (!meta.userId) {
+            sendWs(ws, 'toast:error', { message: 'Please log in with your phone number to play.' });
+            return;
+          }
+          const sender = store.users.get(meta.userId);
+          if (!sender) return;
+
+          if (msg.type === 'match:start_bot') {
+            const stakeETB = Number(payload.stakeETB);
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id) return;
+              if (!store.config.stakeTiers.includes(stakeETB)) {
+                sendWs(ws, 'toast:error', { message: 'Invalid stake tier selected.' });
+                return;
+              }
+              if (sender.balanceETB < stakeETB) {
+                sendWs(ws, 'toast:error', {
+                  message: `Insufficient balance for ${stakeETB} ETB stake.`,
+                });
+                return;
+              }
+              if (store.getActiveMatchForUser(sender.id)) {
+                sendWs(ws, 'toast:error', { message: 'Finish or forfeit your current match first.' });
+                return;
+              }
+              const bot = store.users.get('bot_club')!;
+              createAndStartMatch(sender, bot, stakeETB);
+            })();
+            return;
+          }
+
+          if (msg.type === 'challenge:send') {
+            const toUserId = typeof payload.toUserId === 'string' ? payload.toUserId : '';
+            const stakeETB = Number(payload.stakeETB);
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id) return;
+              const target = store.users.get(toUserId);
+
+              if (!target || !target.online || target.status !== 'active') {
+                sendWs(ws, 'toast:error', { message: 'Selected player is no longer online.' });
+                return;
+              }
+              if (!store.config.stakeTiers.includes(stakeETB)) {
+                sendWs(ws, 'toast:error', { message: 'Invalid stake tier.' });
+                return;
+              }
+              if (sender.balanceETB < stakeETB) {
+                sendWs(ws, 'toast:error', {
+                  message: `You need at least ${stakeETB} ETB to send this challenge.`,
+                });
+                return;
+              }
+              if (!target.isBot && target.balanceETB < stakeETB) {
+                sendWs(ws, 'toast:error', {
+                  message: `${target.displayName} does not have sufficient balance for ${stakeETB} ETB.`,
+                });
+                return;
+              }
+              if (store.getActiveMatchForUser(sender.id)) {
+                sendWs(ws, 'toast:error', { message: 'You are already in an active match.' });
+                return;
+              }
+
+              if (target.isBot) {
+                createAndStartMatch(sender, target, stakeETB);
+                return;
+              }
+
+              if (!hasActiveUserSocket(target.id)) {
+                sendWs(ws, 'toast:error', {
+                  message: `${target.displayName} is not currently connected to the match table.`,
+                });
+                return;
+              }
+
+              const invite: ChallengeInvite = {
+                id: `chg_${crypto.randomBytes(4).toString('hex')}`,
+                fromUserId: sender.id,
+                fromUserName: sender.displayName,
+                toUserId: target.id,
+                toUserName: target.displayName,
+                stakeETB,
+                status: 'pending',
+                createdAt: Date.now(),
+              };
+              store.challenges.set(invite.id, invite);
+
+              sendWs(ws, 'challenge:sent', invite);
+              sendToUser(target.id, 'challenge:incoming', invite);
+            })();
+            return;
+          }
+
+          if (msg.type === 'challenge:respond') {
+            const challengeId = typeof payload.challengeId === 'string' ? payload.challengeId : '';
+            const accept = Boolean(payload.accept);
+            const invite = store.challenges.get(challengeId);
+
+            if (!invite || invite.toUserId !== sender.id || invite.status !== 'pending') {
+              return;
+            }
+
+            if (!accept) {
+              invite.status = 'declined';
+              sendToUser(invite.fromUserId, 'challenge:declined', invite);
+              return;
+            }
+
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id || invite.status !== 'pending') {
+                return;
+              }
+              const challenger = store.users.get(invite.fromUserId);
+              if (!challenger || challenger.balanceETB < invite.stakeETB || sender.balanceETB < invite.stakeETB) {
+                invite.status = 'expired';
+                sendWs(ws, 'toast:error', {
+                  message: 'Insufficient balance from one of the players to lock stakes.',
+                });
+                return;
+              }
+
+              invite.status = 'accepted';
+              sendToUser(invite.fromUserId, 'challenge:accepted', invite);
+              createAndStartMatch(challenger, sender, invite.stakeETB);
+            })();
+            return;
+          }
+
+          if (msg.type === 'match:roll') {
+            const matchId = typeof payload.matchId === 'string' ? payload.matchId : '';
+            const match = store.matches.get(matchId);
+            if (!match) return;
+            const color: PlayerSeatColor | null =
+              match.players.red.userId === sender.id
+                ? 'red'
+                : match.players.yellow.userId === sender.id
+                  ? 'yellow'
+                  : null;
+            if (!color) return;
+            performServerRoll(match, color);
+            return;
+          }
+
+          if (msg.type === 'match:move') {
+            const matchId = typeof payload.matchId === 'string' ? payload.matchId : '';
+            const tokenIndex = Number(payload.tokenIndex);
+            const match = store.matches.get(matchId);
+            if (!match) return;
+            const color: PlayerSeatColor | null =
+              match.players.red.userId === sender.id
+                ? 'red'
+                : match.players.yellow.userId === sender.id
+                  ? 'yellow'
+                  : null;
+            if (!color) return;
+            performServerMove(match, color, tokenIndex);
+            return;
+          }
+
+          if (msg.type === 'match:forfeit') {
+            const matchId = typeof payload.matchId === 'string' ? payload.matchId : '';
+            const match = store.matches.get(matchId);
+            if (!match || match.phase === 'FINISHED') return;
+            const color: PlayerSeatColor | null =
+              match.players.red.userId === sender.id
+                ? 'red'
+                : match.players.yellow.userId === sender.id
+                  ? 'yellow'
+                  : null;
+            if (!color) return;
+            const oppColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
+            finishMatchByForfeit(match, oppColor, 'forfeit');
+          }
+        } catch (err) {
+          console.error('WebSocket message error:', err);
+        }
+      });
+
+      ws.on('close', () => {
+        clients.delete(meta);
+        if (meta.userId) {
+          const set = userSockets.get(meta.userId);
+          set?.delete(ws);
+          if (!set || set.size === 0) {
+            userSockets.delete(meta.userId);
+            const user = store.users.get(meta.userId);
+            if (user && !user.isBot) {
+              user.online = false;
+              if (user.authProvider === 'telegram') {
+                void syncServerUserStateToRtdb(user);
+              }
+            }
+            const activeMatch = store.getActiveMatchForUser(meta.userId);
+            if (activeMatch) {
+              const seatColor: PlayerSeatColor =
+                activeMatch.players.red.userId === meta.userId ? 'red' : 'yellow';
+              activeMatch.players[seatColor].connected = false;
+              activeMatch.players[seatColor].disconnectedAt = Date.now();
+              broadcastMatchState(activeMatch);
+            }
+            broadcastLobbyState();
+            broadcastAdminDashboard();
+          }
+        }
+      });
+    });
+
+    return wss;
+  };
+
+  const startBackgroundTimers = (): (() => void) => {
+    const heartbeatTimer = setInterval(() => {
+      for (const client of clients) {
+        if (client.ws.readyState !== WebSocket.OPEN) continue;
+        if (client.isAlive === false) {
+          client.ws.terminate();
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          client.ws.ping();
+        } catch {
+          client.ws.terminate();
+        }
+      }
+    }, 5_000);
+
+    const withdrawalTimer = setInterval(() => {
+      reconcileExpiredWithdrawals();
+    }, 60_000);
+
+    const matchLoopTimer = setInterval(() => {
+      const now = Date.now();
+      for (const match of store.matches.values()) {
+        if (match.phase === 'FINISHED') continue;
+
+        let forfeited = false;
+        for (const color of ['red', 'yellow'] as const) {
+          const seat = match.players[color];
+          if (!seat.isBot && !seat.connected && seat.disconnectedAt) {
+            if (now - seat.disconnectedAt >= DISCONNECT_GRACE_MS) {
+              const winnerColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
+              finishMatchByForfeit(match, winnerColor, 'disconnect_timeout');
+              forfeited = true;
+              break;
+            }
+          }
+        }
+
+        if (forfeited) continue;
+
+        const activeTurnSeat = match.players[match.currentTurn];
+        if (activeTurnSeat && !activeTurnSeat.isBot && !activeTurnSeat.connected) {
+          match.turnDeadline = Math.max(match.turnDeadline, now + 2_000);
+          continue;
+        }
+
+        if (now >= match.turnDeadline) {
+          if (match.phase === 'ROLL') {
+            performServerRoll(match, match.currentTurn);
+          } else if (match.phase === 'MOVE') {
+            const firstLegal = match.legalTokenIndices[0];
+            if (typeof firstLegal === 'number') {
+              performServerMove(match, match.currentTurn, firstLegal);
+            } else {
+              const nextColor: PlayerSeatColor = match.currentTurn === 'red' ? 'yellow' : 'red';
+              advanceTurn(match, nextColor);
+            }
+          }
+        }
+      }
+    }, 1000);
+
+    return () => {
+      clearInterval(heartbeatTimer);
+      clearInterval(withdrawalTimer);
+      clearInterval(matchLoopTimer);
+    };
+  };
+
+  return {
+    app,
+    attachWebSocketServer,
+    startBackgroundTimers,
+  };
+}

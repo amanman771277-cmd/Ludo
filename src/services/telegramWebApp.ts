@@ -59,10 +59,36 @@ function parseUserFromInitData(initData: string): TelegramMiniAppUser | null {
   }
 }
 
+function extractInitDataFromLocation(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const rawHash = window.location.hash.startsWith('#')
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    if (rawHash) {
+      const hashParams = new URLSearchParams(rawHash);
+      const fromHash = hashParams.get('tgWebAppData')?.trim();
+      if (fromHash) return fromHash;
+    }
+    const rawSearch = window.location.search.startsWith('?')
+      ? window.location.search.slice(1)
+      : window.location.search;
+    if (rawSearch) {
+      const searchParams = new URLSearchParams(rawSearch);
+      const fromSearch = searchParams.get('tgWebAppData')?.trim();
+      if (fromSearch) return fromSearch;
+    }
+  } catch {
+    // Ignore malformed URL hash/query params
+  }
+  return '';
+}
+
 function resolveTelegramUser(tg: TelegramWebAppInstance | undefined): TelegramLaunchContext | null {
-  if (!tg) return null;
-  const initData = typeof tg.initData === 'string' ? tg.initData.trim() : '';
-  const unsafeUser = tg.initDataUnsafe?.user;
+  const sdkInitData = typeof tg?.initData === 'string' ? tg.initData.trim() : '';
+  const urlInitData = extractInitDataFromLocation();
+  const initData = sdkInitData || urlInitData;
+  const unsafeUser = tg?.initDataUnsafe?.user;
 
   let user: TelegramMiniAppUser | null = null;
   if (unsafeUser && unsafeUser.id !== undefined && unsafeUser.id !== null) {

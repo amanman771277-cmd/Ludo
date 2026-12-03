@@ -247,6 +247,8 @@ export default function App() {
 
       let task: Promise<boolean> | null = null;
       task = (async () => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 7000);
         try {
           const res = await fetch('/api/auth/telegram', {
             method: 'POST',
@@ -255,7 +257,9 @@ export default function App() {
               initData: tgCtx.initData,
               user: tgCtx.user,
             }),
+            signal: controller.signal,
           });
+          clearTimeout(timeoutId);
           if (!res.ok) {
             if (showFeedbackOnError && mountedRef.current) {
               const errData = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -312,6 +316,7 @@ export default function App() {
           }
           return false;
         } finally {
+          clearTimeout(timeoutId);
           if (telegramSignInInFlightRef.current === task) {
             telegramSignInInFlightRef.current = null;
           }
@@ -398,10 +403,14 @@ export default function App() {
       const params = new URLSearchParams();
       if (tierOverride) params.set('tier', String(tierOverride));
       const qs = params.toString();
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
       try {
         const res = await fetch(`/api/bootstrap${qs ? `?${qs}` : ''}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          signal: controller.signal,
         });
+        clearTimeout(timeoutId);
         if (!res.ok) {
           if (mountedRef.current) setBootstrapReady(true);
           return;
@@ -445,6 +454,7 @@ export default function App() {
       } catch {
         // Transient network/restart interruption; WebSocket reconnect will resync state
       } finally {
+        clearTimeout(timeoutId);
         if (mountedRef.current) {
           setBootstrapReady(true);
         }
@@ -455,6 +465,19 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    const tryDelayedTelegramAuth = () => {
+      if (!active || userRef.current?.authProvider === 'telegram') return;
+      if (getTelegramLaunchContext()) {
+        void performTelegramSignIn(false);
+      }
+    };
+
+    const tgScript = document.querySelector<HTMLScriptElement>(
+      'script[src*="telegram-web-app.js"]'
+    );
+    tgScript?.addEventListener('load', tryDelayedTelegramAuth);
+    window.addEventListener('load', tryDelayedTelegramAuth);
+
     const initStartup = async () => {
       const tgCtx = getTelegramLaunchContext();
       if (tgCtx) {
@@ -471,6 +494,8 @@ export default function App() {
     void initStartup();
     return () => {
       active = false;
+      tgScript?.removeEventListener('load', tryDelayedTelegramAuth);
+      window.removeEventListener('load', tryDelayedTelegramAuth);
     };
   }, [fetchBootstrap, performTelegramSignIn]);
 
@@ -1513,6 +1538,8 @@ export default function App() {
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let hadConnected = false;
+    let failedInitialAttempts = 0;
 
     const connect = () => {
       if (closed) return;
@@ -1521,6 +1548,8 @@ export default function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        hadConnected = true;
+        failedInitialAttempts = 0;
         ws.send(
           JSON.stringify({
             type: 'session:hello',
@@ -1731,8 +1760,20 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (!closed) {
+        if (closed) return;
+        if (hadConnected) {
           reconnectTimer = setTimeout(connect, 1500);
+          return;
+        }
+        failedInitialAttempts += 1;
+        if (failedInitialAttempts <= 3) {
+          const backoffMs =
+            failedInitialAttempts === 1
+              ? 2000
+              : failedInitialAttempts === 2
+                ? 5000
+                : 12000;
+          reconnectTimer = setTimeout(connect, backoffMs);
         }
       };
     };
