@@ -104,6 +104,12 @@ const DIRTY_DOZEN_TESTS: DirtyPayloadCase[] = [
     collection: 'lobbyPresence',
     requiredRuleSignature: /matchesUserProfileAfter\(userId,\s*incoming\(\)\)/,
   },
+  {
+    id: 16,
+    name: 'Allows match stake-lock/settlement idempotency maps while bounding balance transitions',
+    collection: 'users',
+    requiredRuleSignature: /affectedKeys\(\)\.hasOnly\(\['balanceETB',\s*'lockedStakeETB',\s*'lockedMatchIds',\s*'settledMatchIds',\s*'wins',\s*'losses',\s*'matchesPlayed',\s*'matchStats',\s*'matchHistory',\s*'updatedAt'\]\)/,
+  },
 ];
 
 test('Dirty Dozen security invariants are enforced in firestore.rules', () => {

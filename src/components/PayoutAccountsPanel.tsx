@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Landmark, Save, Smartphone } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { PreferredPayoutMethod, UserProfile } from '../shared/types';
-import { safeJson } from '../utils/safeFetch';
+import { getClubAuthHeaders, safeJson } from '../utils/safeFetch';
 
 interface PayoutAccountsPanelProps {
   user: UserProfile;
@@ -155,10 +155,11 @@ export function PayoutAccountsPanel({
 
       const res = await fetch('/api/users/payout-accounts', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers: getClubAuthHeaders(
+          authToken,
+          { 'Content-Type': 'application/json' },
+          user.id
+        ),
         body: JSON.stringify(payload),
       });
       const data =

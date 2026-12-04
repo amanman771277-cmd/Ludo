@@ -39,6 +39,8 @@
         "matchesPlayed": { "type": "number" },
         "matchStats": { "type": "object" },
         "matchHistory": { "type": "array" },
+        "lockedMatchIds": { "type": "object" },
+        "settledMatchIds": { "type": "object" },
         "payoutSettings": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

@@ -10,6 +10,10 @@ import {
   type NormalizedStoredSmsRecord,
 } from '../src/shared/smsParser.ts';
 import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
+import {
+  computeMatchStatsShared,
+  mergeMatchHistories,
+} from '../src/shared/matchHistory.ts';
 import type {
   DepositAuditLogEntry,
   DepositRecord,
@@ -575,6 +579,7 @@ async function approveDepositAtomicallyInRtdb(params: {
           ...userGet.data,
           balanceETB: nextBal,
           lastDepositAtMs: nowMs,
+          rev: (Number(userGet.data.rev ?? 0) || 0) + 1,
           updatedAt: nowMs,
         },
         userGet.etag,
@@ -1980,6 +1985,8 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
         }
       : computeMatchStatsServer(matchesPlayed, wins, losses);
 
+  const revRaw = Number(data.rev ?? 0);
+
   return {
     id: String(data.id ?? uid),
     ...(typeof data.email === 'string' && data.email ? { email: data.email } : {}),
@@ -2023,6 +2030,7 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
     ...(data.payoutSettings && typeof data.payoutSettings === 'object'
       ? { payoutSettings: data.payoutSettings as UserProfile['payoutSettings'] }
       : {}),
+    ...(Number.isFinite(revRaw) && revRaw > 0 ? { rev: revRaw } : {}),
   };
 }
 
@@ -2206,6 +2214,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       matchesPlayed: 0,
       matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
       matchHistory: [],
+      rev: 1,
       payoutSettings: userProfile.payoutSettings,
       createdAt: nowMs,
       updatedAt: nowMs,
@@ -2292,7 +2301,8 @@ export async function syncServerUserStateToRtdb(user: UserProfile): Promise<void
     [`users/${user.id}/losses`]: user.losses,
     [`users/${user.id}/matchesPlayed`]: user.matchesPlayed,
     [`users/${user.id}/matchStats`]: user.matchStats,
-    [`users/${user.id}/matchHistory`]: user.matchHistory ?? [],
+    [`users/${user.id}/matchHistory`]: mergeMatchHistories(user.matchHistory),
+    ...(typeof user.rev === 'number' ? { [`users/${user.id}/rev`]: user.rev } : {}),
     ...(user.payoutSettings ? { [`users/${user.id}/payoutSettings`]: user.payoutSettings } : {}),
     [`users/${user.id}/updatedAt`]: nowMs,
     [`lobbyPresence/${user.id}`]: {
@@ -2355,6 +2365,9 @@ export async function persistDepositAndAuditInRtdb(params: {
   if (params.user && params.deposit.status === 'Verified') {
     updates[`users/${params.user.id}/balanceETB`] = params.user.balanceETB;
     updates[`users/${params.user.id}/lastDepositAtMs`] = params.user.lastDepositAt ?? nowMs;
+    if (typeof params.user.rev === 'number') {
+      updates[`users/${params.user.id}/rev`] = params.user.rev;
+    }
     updates[`users/${params.user.id}/updatedAt`] = nowMs;
     updates[`lobbyPresence/${params.user.id}/balanceETB`] = params.user.balanceETB;
     updates[`lobbyPresence/${params.user.id}/updatedAt`] = nowMs;
@@ -2424,6 +2437,9 @@ export async function persistWithdrawalAndLedgerInRtdb(params: {
   if (params.user) {
     updates[`users/${params.user.id}/balanceETB`] = params.user.balanceETB;
     updates[`users/${params.user.id}/lockedWithdrawalETB`] = params.user.lockedWithdrawalETB ?? 0;
+    if (typeof params.user.rev === 'number') {
+      updates[`users/${params.user.id}/rev`] = params.user.rev;
+    }
     updates[`users/${params.user.id}/updatedAt`] = nowMs;
     updates[`lobbyPresence/${params.user.id}/balanceETB`] = params.user.balanceETB;
     updates[`lobbyPresence/${params.user.id}/updatedAt`] = nowMs;
@@ -2584,6 +2600,7 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
       balanceETB: nextBal,
       lockedStakeETB: nextStake,
       lockedMatchIds: lockedMap,
+      rev: (Number(d.rev ?? 0) || 0) + 1,
       updatedAt: nowMs,
     };
 
@@ -2725,25 +2742,27 @@ export async function settleMatchAtomicallyInRtdb(input: {
       nextWins + nextLosses
     );
     const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
-    const nextHistory: UserMatchRecord[] = [
-      {
-        id: input.matchId,
-        matchId: input.matchId,
-        stakeETB: input.stakeETB,
-        stake: input.stakeETB,
-        opponentName: input.opponentName,
-        opponent: input.opponentName,
-        result,
-        outcome: result,
-        payoutETB: payoutAmount,
-        payout: payoutAmount,
-        fee: input.commissionETB,
-        endedAt: nowMs,
-        timestamp: nowMs,
-        ...(input.finishReason ? { finishReason: input.finishReason } : {}),
-      },
-      ...existingHistory,
-    ].slice(0, 100);
+    const nextHistory = mergeMatchHistories(
+      [
+        {
+          id: input.matchId,
+          matchId: input.matchId,
+          stakeETB: input.stakeETB,
+          stake: input.stakeETB,
+          opponentName: input.opponentName,
+          opponent: input.opponentName,
+          result,
+          outcome: result,
+          payoutETB: payoutAmount,
+          payout: payoutAmount,
+          fee: input.commissionETB,
+          endedAt: nowMs,
+          timestamp: nowMs,
+          ...(input.finishReason ? { finishReason: input.finishReason } : {}),
+        },
+      ],
+      existingHistory
+    );
 
     delete lockedMap[input.matchId];
     settledMap[input.matchId] = nowMs;
@@ -2758,8 +2777,9 @@ export async function settleMatchAtomicallyInRtdb(input: {
       wins: nextWins,
       losses: nextLosses,
       matchesPlayed: nextPlayed,
-      matchStats: computeMatchStatsServer(nextPlayed, nextWins, nextLosses),
+      matchStats: computeMatchStatsShared(nextPlayed, nextWins, nextLosses),
       matchHistory: nextHistory,
+      rev: (Number(d.rev ?? 0) || 0) + 1,
       updatedAt: nowMs,
     };
 

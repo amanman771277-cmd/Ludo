@@ -343,10 +343,30 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
         }
       : computeMatchStats(matchesPlayed, wins, losses);
 
+  const rawAuthProvider =
+    data.authProvider === 'telegram' || data.authProvider === 'local' || data.authProvider === 'google'
+      ? data.authProvider
+      : /^\d{5,20}$/.test(id)
+        ? 'telegram'
+        : 'google';
+  const telegramId =
+    typeof data.telegramId === 'string' && data.telegramId.trim().length > 0
+      ? data.telegramId.trim()
+      : rawAuthProvider === 'telegram'
+        ? id
+        : undefined;
+  const telegramUsername =
+    typeof data.telegramUsername === 'string' && data.telegramUsername.trim().length > 0
+      ? data.telegramUsername.trim()
+      : undefined;
+  const revRaw = Number(data.rev ?? 0);
+
   return {
     id,
     email,
-    authProvider: 'google',
+    authProvider: rawAuthProvider,
+    ...(telegramId ? { telegramId } : {}),
+    ...(telegramUsername ? { telegramUsername } : {}),
     displayName: String(data.displayName ?? 'Player'),
     handle: String(data.handle ?? '@player'),
     phoneNumber,
@@ -364,6 +384,7 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
     matchStats,
     matchHistory: rawHistory,
     payoutSettings: (data.payoutSettings as PayoutAccountSettings | undefined) ?? undefined,
+    ...(Number.isFinite(revRaw) && revRaw > 0 ? { rev: revRaw } : {}),
   };
 }
 

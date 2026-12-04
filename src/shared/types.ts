@@ -64,6 +64,7 @@ export interface UserProfile {
   matchStats: UserMatchStats;
   matchHistory?: UserMatchRecord[];
   payoutSettings?: PayoutAccountSettings;
+  rev?: number;
 }
 
 export interface AuthResponse {
@@ -77,6 +78,7 @@ export interface AuthResponse {
   withdrawals: WithdrawalRequest[];
   activeMatch: MatchState | null;
   notifications?: string[];
+  walletCheckpoint?: string;
 }
 
 export interface SystemConfig {

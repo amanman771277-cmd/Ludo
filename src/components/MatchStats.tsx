@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
+import { mergeMatchHistories } from '../shared/matchHistory';
 import { normalizeUserMatchRecord, toSafeArray } from '../services/dbMappers';
-import { safeJson } from '../utils/safeFetch';
+import { getClubAuthHeaders, safeJson } from '../utils/safeFetch';
 
 interface MatchStatsProps {
   user: UserProfile;
@@ -31,7 +32,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
     setLoading(true);
 
     fetch('/api/users/me/match-stats', {
-      headers: { Authorization: `Bearer ${authToken}` },
+      headers: getClubAuthHeaders(authToken, undefined, user.id),
     })
       .then((res) => (res.ok ? safeJson<MatchStatsApiPayload>(res) : null))
       .then((data) => {
@@ -58,7 +59,7 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
     const apiHistory = toSafeArray<unknown>(fetchedHistory)
       .map((item, idx) => normalizeUserMatchRecord(item, idx))
       .filter((item): item is UserMatchRecord => item !== null);
-    const history = apiHistory.length >= userHistory.length && apiHistory.length > 0 ? apiHistory : userHistory;
+    const history = mergeMatchHistories(apiHistory, userHistory);
     const baseStats =
       fetchedStats && (fetchedStats.totalGames ?? 0) >= (user.matchStats?.totalGames ?? 0)
         ? fetchedStats
@@ -67,26 +68,27 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
     const historyWins = history.filter((m) => m?.result === 'win').length;
     const historyLosses = history.filter((m) => m?.result === 'loss').length;
 
-    const totalGames =
-      history.length > 0
-        ? Math.max(history.length, baseStats?.totalGames ?? user.matchesPlayed ?? 0)
-        : baseStats?.totalGames ?? user.matchesPlayed ?? 0;
+    const totalGames = Math.max(
+      history.length,
+      baseStats?.totalGames ?? 0,
+      user.matchesPlayed ?? 0
+    );
 
     const wins =
       history.length >= totalGames && history.length > 0
         ? historyWins
-        : baseStats?.wins ?? user.wins ?? 0;
+        : Math.max(historyWins, baseStats?.wins ?? 0, user.wins ?? 0);
 
     const losses =
       history.length >= totalGames && history.length > 0
         ? historyLosses
-        : baseStats?.losses ?? user.losses ?? Math.max(0, totalGames - wins);
+        : Math.max(historyLosses, baseStats?.losses ?? 0, user.losses ?? 0, Math.max(0, totalGames - wins));
 
     const rawWinRate =
-      typeof baseStats?.winPercentage === 'number' && history.length < totalGames
-        ? baseStats.winPercentage
-        : totalGames > 0
-          ? Math.round((wins / totalGames) * 1000) / 10
+      totalGames > 0
+        ? Math.round((wins / totalGames) * 1000) / 10
+        : typeof baseStats?.winPercentage === 'number'
+          ? baseStats.winPercentage
           : 0;
 
     const formattedWinRate =

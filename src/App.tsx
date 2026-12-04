@@ -73,7 +73,8 @@ import {
   isTelegramMiniApp,
   isTelegramWebView,
 } from './services/telegramWebApp';
-import { safeJson } from './utils/safeFetch';
+import { reconcileUserProfileProgress } from './shared/matchHistory';
+import { getClubAuthHeaders, safeJson, setClubWalletCheckpoint } from './utils/safeFetch';
 import type {
   AdminDashboardPayload,
   AuthResponse,
@@ -207,9 +208,21 @@ export default function App() {
   const globalSeenDepositsRef = useRef<Map<string, DepositRecord['status']>>(new Map());
   const globalSeenDepsInitUserRef = useRef<string | null>(null);
   const reconciledPairsAttemptedRef = useRef<Set<string>>(new Set());
+  const explicitGoogleFlowRef = useRef(false);
   const rtdbMatchIdsRef = useRef<Set<string>>(new Set());
   const rtdbActiveMatchIdRef = useRef<string | null>(null);
   rtdbActiveMatchIdRef.current = rtdbActiveMatchId;
+
+  const commitServerUserProfile = useCallback((incoming: UserProfile | null) => {
+    if (!incoming) {
+      userRef.current = null;
+      setUser(null);
+      return;
+    }
+    const next = reconcileUserProfileProgress(userRef.current, incoming);
+    userRef.current = next;
+    setUser(next);
+  }, []);
 
   const isRtdbMatchId = useCallback((matchId?: string | null) => {
     if (!matchId || databaseBackend !== 'rtdb') return false;
@@ -268,7 +281,11 @@ export default function App() {
         try {
           const res = await fetch('/api/auth/telegram', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getClubAuthHeaders(
+              null,
+              { 'Content-Type': 'application/json' },
+              tgCtx.user?.id ? String(tgCtx.user.id) : null
+            ),
             body: JSON.stringify({
               initData: tgCtx.initData,
               user: tgCtx.user,
@@ -289,6 +306,9 @@ export default function App() {
             return false;
           }
 
+          if (data.walletCheckpoint) {
+            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+          }
           setAuthToken(data.authToken);
           authTokenRef.current = data.authToken;
           setAdminToken(null);
@@ -298,12 +318,21 @@ export default function App() {
           setPendingGoogleUser(null);
           setAuthFlowError(null);
           setAuthModalOpen(false);
-          setUser(data.user);
-          userRef.current = data.user;
+          commitServerUserProfile(data.user);
           setPublicTier(data.user.currentTier);
-          setLedger(toSafeArray<LedgerEntry>(data.ledger));
-          setDeposits(toSafeArray<DepositRecord>(data.deposits));
-          setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          const isIncomingStaleForSameUser = Boolean(
+            userRef.current &&
+              userRef.current.id === data.user.id &&
+              ((data.user.matchesPlayed ?? 0) < (userRef.current.matchesPlayed ?? 0) ||
+                ((userRef.current.rev ?? 0) > 0 &&
+                  (data.user.rev ?? 0) > 0 &&
+                  (data.user.rev ?? 0) < (userRef.current.rev ?? 0)))
+          );
+          if (!isIncomingStaleForSameUser) {
+            setLedger(toSafeArray<LedgerEntry>(data.ledger));
+            setDeposits(toSafeArray<DepositRecord>(data.deposits));
+            setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          }
           if (data.activeMatch) {
             applyIncomingMatchState(data.activeMatch);
           }
@@ -342,7 +371,7 @@ export default function App() {
       telegramSignInInFlightRef.current = task;
       return task;
     },
-    [applyIncomingMatchState, showToast]
+    [applyIncomingMatchState, commitServerUserProfile, showToast]
   );
 
   const openAuthModal = useCallback(
@@ -357,6 +386,9 @@ export default function App() {
           }
         });
         return;
+      }
+      if (!tgCtx) {
+        explicitGoogleFlowRef.current = true;
       }
       setAuthFlowError(null);
       setAuthModalMode(mode);
@@ -423,7 +455,7 @@ export default function App() {
       const timeoutId = setTimeout(() => controller.abort(), 7000);
       try {
         const res = await fetch(`/api/bootstrap${qs ? `?${qs}` : ''}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          headers: token ? getClubAuthHeaders(token, undefined, userRef.current?.id) : undefined,
           signal: controller.signal,
         });
         clearTimeout(timeoutId);
@@ -441,22 +473,38 @@ export default function App() {
           withdrawals: WithdrawalRequest[];
           activeMatch: MatchState | null;
           notifications?: string[];
+          walletCheckpoint?: string;
         }>(res);
         if (!mountedRef.current || !data) return;
         const isGoogleUser = userRef.current?.authProvider === 'google';
         const isTelegramWithoutToken =
           userRef.current?.authProvider === 'telegram' && !token;
         if (!isGoogleUser && !isTelegramWithoutToken) {
-          setUser(data.user ?? null);
+          const prevUser = userRef.current;
+          const isIncomingStale = Boolean(
+            prevUser &&
+              data.user &&
+              prevUser.id === data.user.id &&
+              ((data.user.matchesPlayed ?? 0) < (prevUser.matchesPlayed ?? 0) ||
+                ((prevUser.rev ?? 0) > 0 &&
+                  (data.user.rev ?? 0) > 0 &&
+                  (data.user.rev ?? 0) < (prevUser.rev ?? 0)))
+          );
+          if (data.walletCheckpoint && data.user && !isIncomingStale) {
+            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+          }
+          commitServerUserProfile(data.user ?? null);
           if (!hasFirestoreConfigRef.current && data.config) {
             setConfig({
               ...data.config,
               stakeTiers: toSafeArray<number>(data.config.stakeTiers),
             });
           }
-          setLedger(toSafeArray<LedgerEntry>(data.ledger));
-          setDeposits(toSafeArray<DepositRecord>(data.deposits));
-          setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          if (!isIncomingStale) {
+            setLedger(toSafeArray<LedgerEntry>(data.ledger));
+            setDeposits(toSafeArray<DepositRecord>(data.deposits));
+            setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          }
         }
         setOnlineInTier(toSafeArray<UserProfile>(data.onlineInTier));
         setTierCounts(data.tierCounts && typeof data.tierCounts === 'object' ? data.tierCounts : {});
@@ -476,7 +524,7 @@ export default function App() {
         }
       }
     },
-    [applyIncomingMatchState, showToast]
+    [applyIncomingMatchState, commitServerUserProfile, showToast]
   );
 
   useEffect(() => {
@@ -737,9 +785,19 @@ export default function App() {
         return;
       }
 
+      const emailAdminFlag = isBootstrapAdminEmail(fbUser.email);
+      const telegramSessionActive =
+        isTelegramMiniApp() || userRef.current?.authProvider === 'telegram';
+      const allowGoogleOverTelegram =
+        activeViewRef.current === 'admin' ||
+        explicitGoogleFlowRef.current ||
+        emailAdminFlag;
+      if (telegramSessionActive && !allowGoogleOverTelegram) {
+        return;
+      }
+
       setFirebaseUser(fbUser);
       setAuthFlowError(null);
-      const emailAdminFlag = isBootstrapAdminEmail(fbUser.email);
       setIsFirebaseAdmin(emailAdminFlag);
 
       const unsubProfile = subscribeUserProfile(
@@ -764,6 +822,14 @@ export default function App() {
           const effectiveAdmin = Boolean(
             emailAdminFlag || isDesignatedAdminAccount(fsProfile) || fsProfile.isAdmin
           );
+          if (
+            (isTelegramMiniApp() || userRef.current?.authProvider === 'telegram') &&
+            activeViewRef.current !== 'admin' &&
+            !explicitGoogleFlowRef.current &&
+            !effectiveAdmin
+          ) {
+            return;
+          }
           setIsFirebaseAdmin(effectiveAdmin);
 
           const effectiveProfile: UserProfile =
@@ -771,7 +837,7 @@ export default function App() {
 
           setPendingGoogleUser(null);
           setAuthFlowError(null);
-          setUser(effectiveProfile);
+          commitServerUserProfile(effectiveProfile);
           if (authModalOpenRef.current) {
             setAuthModalOpen(false);
             if (authModalModeRef.current !== 'complete-google') {
@@ -793,6 +859,12 @@ export default function App() {
         },
         (err) => {
           if (!mountedRef.current) return;
+          if (
+            (isTelegramMiniApp() || userRef.current?.authProvider === 'telegram') &&
+            activeViewRef.current !== 'admin'
+          ) {
+            return;
+          }
           const msg = formatFirestoreUserError(err);
           setAuthFlowError(msg);
           showToast(msg, 'error');
@@ -803,13 +875,13 @@ export default function App() {
       );
 
       const unsubDeps = subscribeUserDeposits(fbUser.uid, (items) => {
-        if (mountedRef.current) setDeposits(items);
+        if (mountedRef.current && userRef.current?.authProvider !== 'telegram') setDeposits(items);
       });
       const unsubWds = subscribeUserWithdrawals(fbUser.uid, (items) => {
-        if (mountedRef.current) setWithdrawals(items);
+        if (mountedRef.current && userRef.current?.authProvider !== 'telegram') setWithdrawals(items);
       });
       const unsubLed = subscribeUserLedger(fbUser.uid, (items) => {
-        if (mountedRef.current) setLedger(items);
+        if (mountedRef.current && userRef.current?.authProvider !== 'telegram') setLedger(items);
       });
 
       unsubUserListeners = [unsubProfile, unsubDeps, unsubWds, unsubLed];
@@ -819,7 +891,7 @@ export default function App() {
       unsubAuth();
       cleanupDataListeners();
     };
-  }, [applyIncomingMatchState, showToast]);
+  }, [applyIncomingMatchState, commitServerUserProfile, showToast]);
 
   // Live Admin dashboard collections subscription (supports both designated email & designated phone admins)
   useEffect(() => {
@@ -1136,24 +1208,31 @@ export default function App() {
     ) {
       lockedMatchIdsRef.current.add(activeMatch.id);
       if (u.authProvider === 'google') {
-        markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
         const lockPromise = syncMatchStakeLockInFirestore(
           u.id,
           activeMatch.stakeETB,
           opponentName,
           activeMatch.id
-        ).catch(() => {
-          lockedMatchIdsRef.current.delete(activeMatch.id);
-        });
+        )
+          .then(() => {
+            markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
+          })
+          .catch((err) => {
+            lockedMatchIdsRef.current.delete(activeMatch.id);
+            if (mountedRef.current) {
+              showToast(formatFirestoreUserError(err), 'error');
+            }
+          });
         lockPromisesRef.current.set(activeMatch.id, lockPromise);
       } else if (authTokenRef.current) {
         const token = authTokenRef.current;
         const lockPromise = fetch('/api/matches/stake-lock', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
+          headers: getClubAuthHeaders(
+            token,
+            { 'Content-Type': 'application/json' },
+            u.id
+          ),
           body: JSON.stringify({
             matchId: activeMatch.id,
             stakeETB: activeMatch.stakeETB,
@@ -1161,15 +1240,22 @@ export default function App() {
           }),
         })
           .then(async (res) => {
-            if (!res.ok || !mountedRef.current) return;
+            if (!res.ok || !mountedRef.current) {
+              lockedMatchIdsRef.current.delete(activeMatch.id);
+              return;
+            }
             markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
             const data = await safeJson<{
               user?: UserProfile;
               ledger?: LedgerEntry[];
+              walletCheckpoint?: string;
             }>(res);
             if (!mountedRef.current || !data) return;
+            if (data.walletCheckpoint && data.user) {
+              setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+            }
             if (data.user && userRef.current?.id === data.user.id) {
-              setUser(data.user);
+              commitServerUserProfile(data.user);
             }
             if (Array.isArray(data.ledger)) {
               setLedger(toSafeArray<LedgerEntry>(data.ledger));
@@ -1219,8 +1305,11 @@ export default function App() {
               finishReason: activeMatch.finishReason,
             });
             markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
-          } catch {
+          } catch (err) {
             settledMatchIdsRef.current.delete(activeMatch.id);
+            if (mountedRef.current) {
+              showToast(formatFirestoreUserError(err), 'error');
+            }
           }
           return;
         }
@@ -1234,10 +1323,11 @@ export default function App() {
         try {
           const res = await fetch('/api/matches/settle', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              u.id
+            ),
             body: JSON.stringify({
               matchId: activeMatch.id,
               stakeETB: activeMatch.stakeETB,
@@ -1255,10 +1345,14 @@ export default function App() {
           const data = await safeJson<{
             user?: UserProfile;
             ledger?: LedgerEntry[];
+            walletCheckpoint?: string;
           }>(res);
           if (!mountedRef.current || !data) return;
+          if (data.walletCheckpoint && data.user) {
+            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+          }
           if (data.user && userRef.current?.id === data.user.id) {
-            setUser(data.user);
+            commitServerUserProfile(data.user);
           }
           if (Array.isArray(data.ledger)) {
             setLedger(toSafeArray<LedgerEntry>(data.ledger));
@@ -1268,7 +1362,7 @@ export default function App() {
         }
       })();
     }
-  }, [activeMatch, config.commissionRate, user?.id, user?.authProvider, authToken]);
+  }, [activeMatch, commitServerUserProfile, config.commissionRate, user?.id, user?.authProvider, authToken, showToast]);
 
   // Live RTDB challenges & active match listeners (works seamlessly alongside or without Express WS)
   useEffect(() => {
@@ -1595,7 +1689,7 @@ export default function App() {
 
       try {
         const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}`, {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: getClubAuthHeaders(token, undefined, userRef.current?.id),
         });
         if (res.status === 404 && databaseBackend === 'rtdb') {
           const rtdbMatch = await fetchRealtimeMatchState(matchId);
@@ -1656,7 +1750,7 @@ export default function App() {
     void (async () => {
       try {
         const res = await fetch('/api/matches/active', {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: getClubAuthHeaders(token, undefined, userRef.current?.id),
           signal: controller.signal,
         });
         if (!res.ok || !mountedRef.current) return;
@@ -1718,7 +1812,7 @@ export default function App() {
               tierCounts: Record<number, number>;
             };
             if (userRef.current?.authProvider !== 'google') {
-              setUser(p.user);
+              commitServerUserProfile(p.user);
               if (!hasFirestoreConfigRef.current && p.config) {
                 setConfig({
                   ...p.config,
@@ -1863,7 +1957,7 @@ export default function App() {
               notice?: string;
             };
             if (userRef.current?.authProvider !== 'google') {
-              if (p.user) setUser(p.user);
+              if (p.user) commitServerUserProfile(p.user);
               if (p.deposits) setDeposits(toSafeArray<DepositRecord>(p.deposits));
               if (p.withdrawals) setWithdrawals(toSafeArray<WithdrawalRequest>(p.withdrawals));
               if (p.ledger) setLedger(toSafeArray<LedgerEntry>(p.ledger));
@@ -1937,9 +2031,12 @@ export default function App() {
 
   const handleAuthenticated = useCallback(
     (auth: AuthResponse) => {
+      if (auth.walletCheckpoint) {
+        setClubWalletCheckpoint(auth.walletCheckpoint, auth.user.id);
+      }
       setAuthToken(auth.authToken);
       authTokenRef.current = auth.authToken;
-      setUser(auth.user);
+      commitServerUserProfile(auth.user);
       setLedger(auth.ledger);
       setDeposits(auth.deposits);
       setWithdrawals(auth.withdrawals);
@@ -2030,6 +2127,8 @@ export default function App() {
       }
     }
     sendWs('session:logout', {});
+    explicitGoogleFlowRef.current = false;
+    setClubWalletCheckpoint(null);
     adminAutoRedirectedUidRef.current = null;
     setAuthToken(null);
     authTokenRef.current = null;
@@ -2039,7 +2138,7 @@ export default function App() {
     setPendingGoogleUser(null);
     setIsFirebaseAdmin(false);
     lastSyncedFirebaseKeyRef.current = null;
-    setUser(null);
+    commitServerUserProfile(null);
     setActiveMatch(null);
     autoOpenedMatchIdRef.current = null;
     setLedger([]);
@@ -2106,10 +2205,11 @@ export default function App() {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
             body: JSON.stringify({}),
           });
           if (res.ok) {
@@ -2199,10 +2299,11 @@ export default function App() {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
             body: JSON.stringify({ tokenIndex }),
           });
           if (res.ok) {
@@ -2300,10 +2401,11 @@ export default function App() {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
             body: JSON.stringify({}),
           });
           if (res.ok) {
@@ -2394,15 +2496,16 @@ export default function App() {
     }
     const res = await fetch('/api/users/profile', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers: getClubAuthHeaders(
+        token,
+        { 'Content-Type': 'application/json' },
+        currentUser.id
+      ),
       body: JSON.stringify({ username: cleanName }),
     });
     const data = (await safeJson<{ user?: UserProfile; error?: string }>(res)) ?? {};
     if (res.ok && data.user) {
-      setUser(data.user);
+      commitServerUserProfile(data.user);
       showToast(`${copyRef.current.app.usernameUpdatedPrefix} ${data.user.displayName}.`);
     } else if (data.error) {
       showToast(data.error, 'error');
@@ -2767,7 +2870,7 @@ export default function App() {
             ledger={ledger}
             onRequireAuth={() => openAuthModal('login')}
             onUserUpdated={(nextUser) => {
-              setUser(nextUser);
+              commitServerUserProfile(nextUser);
               showToast(copyRef.current.app.payoutUpdated);
             }}
             onDepositQueued={({ deposits: nextDeps, ledger: nextLedger }) => {
@@ -2779,7 +2882,7 @@ export default function App() {
               withdrawals: nextWds,
               ledger: nextLedger,
             }) => {
-              setUser(nextUser);
+              commitServerUserProfile(nextUser);
               setWithdrawals(nextWds);
               setLedger(nextLedger);
             }}
@@ -2796,7 +2899,7 @@ export default function App() {
               void handleUpdateProfileName(name);
             }}
             onUserUpdated={(nextUser) => {
-              setUser(nextUser);
+              commitServerUserProfile(nextUser);
               showToast(copyRef.current.app.payoutUpdated);
             }}
             onLogout={() => {
@@ -2857,7 +2960,8 @@ export default function App() {
             isDesignatedAdminAccount(profile) || profile.isAdmin
           );
           const normalizedProfile = effectiveAdmin && !profile.isAdmin ? { ...profile, isAdmin: true } : profile;
-          setUser(normalizedProfile);
+          explicitGoogleFlowRef.current = true;
+          commitServerUserProfile(normalizedProfile);
           if (effectiveAdmin) {
             setIsFirebaseAdmin(true);
             setActiveView('admin');

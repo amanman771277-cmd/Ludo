@@ -106,7 +106,8 @@ service cloud.firestore {
           'telegramId', 'telegramUsername', 'isAdmin',
           'balanceETB', 'lockedStakeETB', 'lockedWithdrawalETB', 'lastDepositAtMs',
           'online', 'currentTier', 'status', 'wins', 'losses', 'matchesPlayed',
-          'matchStats', 'matchHistory', 'payoutSettings', 'createdAt', 'updatedAt'
+          'matchStats', 'matchHistory', 'lockedMatchIds', 'settledMatchIds',
+          'payoutSettings', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
@@ -130,6 +131,8 @@ service cloud.firestore {
         && isValidMatchStats(data.matchStats)
         && data.matchHistory is list && data.matchHistory.size() <= 100
         && (data.matchHistory.size() == 0 || data.matchHistory[0] is map)
+        && (!('lockedMatchIds' in data) || data.lockedMatchIds == null || (data.lockedMatchIds is map && data.lockedMatchIds.size() <= 50))
+        && (!('settledMatchIds' in data) || data.settledMatchIds == null || (data.settledMatchIds is map && data.settledMatchIds.size() <= 100))
         && (!('payoutSettings' in data) || data.payoutSettings == null || isValidPayoutSettings(data.payoutSettings))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -400,19 +403,30 @@ service cloud.firestore {
               )
               // Action 3: Match stake lock conservation (balanceETB + lockedStakeETB unchanged)
               || (
-                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'lockedMatchIds', 'updatedAt'])
                 && (incoming().balanceETB + incoming().lockedStakeETB) == (existing().balanceETB + existing().lockedStakeETB)
               )
-              // Action 4: Match settlement (requires active stake lock and bounded payout)
+              // Action 4: Match settlement (bounded payout with active lock or non-inflating recovery)
               || (
-                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'wins', 'losses', 'matchesPlayed', 'matchStats', 'matchHistory', 'updatedAt'])
-                && existing().lockedStakeETB > 0
-                && incoming().lockedStakeETB < existing().lockedStakeETB
+                incoming().diff(existing()).affectedKeys().hasOnly(['balanceETB', 'lockedStakeETB', 'lockedMatchIds', 'settledMatchIds', 'wins', 'losses', 'matchesPlayed', 'matchStats', 'matchHistory', 'updatedAt'])
                 && incoming().matchesPlayed == existing().matchesPlayed + 1
                 && incoming().wins >= existing().wins
                 && incoming().losses >= existing().losses
                 && (incoming().wins + incoming().losses) == incoming().matchesPlayed
-                && incoming().balanceETB <= existing().balanceETB + (existing().lockedStakeETB * 2)
+                && (
+                  (
+                    existing().lockedStakeETB > 0
+                    && incoming().lockedStakeETB < existing().lockedStakeETB
+                    && incoming().balanceETB <= existing().balanceETB + ((existing().lockedStakeETB - incoming().lockedStakeETB) * 2)
+                  )
+                  || (
+                    incoming().lockedStakeETB == existing().lockedStakeETB
+                    && (
+                      (incoming().wins == existing().wins && incoming().losses == existing().losses + 1 && incoming().balanceETB <= existing().balanceETB)
+                      || (incoming().wins == existing().wins + 1 && incoming().losses == existing().losses && incoming().balanceETB <= existing().balanceETB * 2)
+                    )
+                  )
+                )
               )
             )
           )

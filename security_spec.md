@@ -9,6 +9,7 @@
 6. **Financial Conservation & Terminal State Locking**:
    - Users cannot elevate `isAdmin`, `status`, or arbitrarily inflate `balanceETB`.
    - Withdrawal creation atomically deducts `balanceETB` and adds the exact same amount to `lockedWithdrawalETB` while locking status to `Pending`.
+   - Match stake locks strictly conserve `balanceETB + lockedStakeETB` while recording bounded `lockedMatchIds`; match settlements strictly increment `matchesPlayed` by `1` (`wins + losses == matchesPlayed`), record bounded `settledMatchIds`, and cap `balanceETB` payouts to the unlocked stake pool (or prevent balance increase on loss).
    - 24-hour auto-refund on `withdrawals/{withdrawalId}` checks `request.time.toMillis() >= existing().refundDeadlineMs` server-side.
    - Once a deposit (`Verified` | `Rejected`) or withdrawal (`Approved` | `Rejected` | `Expired / Refunded`) reaches a terminal state, non-admins cannot mutate it.
 7. **Admin-Only SMS & System Controls**: `/smsLogs` (`receivedBankSMS`) and `/systemSettings` mutations are strictly limited to verified admins (`amanuelyohannes929@gmail.com` with `email_verified == true` or `/admins/{uid}`).

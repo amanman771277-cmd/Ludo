@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   compactTransactionRef,
   doesSmsRecordMatchRef,
@@ -6,6 +8,10 @@ import {
   verifyDepositMatch,
 } from '../src/shared/smsParser.ts';
 import { calculateMatchEconomics, getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
+import {
+  mergeMatchHistories,
+  reconcileUserProfileProgress,
+} from '../src/shared/matchHistory.ts';
 import type {
   AdminDashboardPayload,
   ChallengeInvite,
@@ -77,6 +83,7 @@ export class ClubStore {
   private adminTokens = new Set<string>();
   private revokedAdminTokens = new Set<string>();
   private readonly sessionSigningKey: Buffer;
+  private snapshotSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     this.adminPhone = this.normalizePhone(process.env.ADMIN_PHONE || '0977127799') ?? '0977127799';
@@ -90,6 +97,259 @@ export class ClubStore {
       ? crypto.createHmac('sha256', 'addis-ludo-club-session-v1').update(secretSeed).digest()
       : crypto.randomBytes(32);
     this.seedInitialState();
+    this.loadSnapshotFromDisk();
+  }
+
+  private getSnapshotFilePath(): string | null {
+    if (
+      process.env.VERCEL ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.DISABLE_CLUB_DISK_SNAPSHOT === '1'
+    ) {
+      return null;
+    }
+    const custom = (process.env.CLUB_SNAPSHOT_FILE ?? '').trim();
+    if (custom) return path.resolve(custom);
+    return path.resolve(process.cwd(), '.data', 'club-store.json');
+  }
+
+  private loadSnapshotFromDisk(): void {
+    const filePath = this.getSnapshotFilePath();
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (!raw.trim()) return;
+      const snap = JSON.parse(raw) as {
+        config?: SystemConfig;
+        users?: UserProfile[];
+        phoneToUserId?: Array<[string, string]>;
+        userCredentials?: Array<[string, { salt: string; hash: string }]>;
+        usedTransactionCodes?: string[];
+        deposits?: DepositRecord[];
+        withdrawals?: WithdrawalRequest[];
+        ledger?: LedgerEntry[];
+        smsLogs?: SmsLogRecord[];
+        depositAuditLogs?: DepositAuditLogEntry[];
+        recentMatches?: AdminDashboardPayload['recentMatches'];
+        lockedMatchUserKeys?: string[];
+        settledMatchUserKeys?: string[];
+        totalCommissionEarnedETB?: number;
+        completedMatchesCount?: number;
+      };
+
+      if (snap.config && Array.isArray(snap.config.stakeTiers) && snap.config.stakeTiers.length > 0) {
+        this.config = { ...this.config, ...snap.config };
+      }
+      if (Array.isArray(snap.users)) {
+        for (const u of snap.users) {
+          if (!u || !u.id || u.isBot || u.id === 'usr_admin') continue;
+          const cleanHistory = mergeMatchHistories(u.matchHistory);
+          const merged = reconcileUserProfileProgress(this.users.get(u.id), {
+            ...u,
+            online: false,
+            matchHistory: cleanHistory,
+          });
+          this.users.set(u.id, merged);
+          for (const m of cleanHistory) {
+            const mId = (m.matchId || m.id || '').trim();
+            if (mId) this.settledMatchUserKeys.add(`${mId}:${u.id}`);
+          }
+        }
+      }
+      if (Array.isArray(snap.phoneToUserId)) {
+        for (const [phone, uid] of snap.phoneToUserId) {
+          if (phone && uid && uid !== 'usr_admin') {
+            this.phoneToUserId.set(phone, uid);
+          }
+        }
+      }
+      if (Array.isArray(snap.userCredentials)) {
+        for (const [uid, cred] of snap.userCredentials) {
+          if (uid && uid !== 'usr_admin' && cred?.salt && cred?.hash) {
+            this.userCredentials.set(uid, cred);
+          }
+        }
+      }
+      if (Array.isArray(snap.usedTransactionCodes)) {
+        for (const code of snap.usedTransactionCodes) {
+          if (typeof code === 'string' && code) this.usedTransactionCodes.add(code);
+        }
+      }
+      if (Array.isArray(snap.deposits)) this.deposits = snap.deposits.slice(0, 500);
+      if (Array.isArray(snap.withdrawals)) this.withdrawals = snap.withdrawals.slice(0, 500);
+      if (Array.isArray(snap.ledger)) this.ledger = snap.ledger.slice(0, 800);
+      if (Array.isArray(snap.smsLogs)) this.smsLogs = snap.smsLogs.slice(0, 200);
+      if (Array.isArray(snap.depositAuditLogs)) {
+        this.depositAuditLogs = snap.depositAuditLogs.slice(0, 300);
+      }
+      if (Array.isArray(snap.recentMatches)) {
+        this.recentMatches = snap.recentMatches.slice(0, 100);
+      }
+      if (Array.isArray(snap.lockedMatchUserKeys)) {
+        for (const k of snap.lockedMatchUserKeys) {
+          if (typeof k === 'string' && k) this.lockedMatchUserKeys.add(k);
+        }
+      }
+      if (Array.isArray(snap.settledMatchUserKeys)) {
+        for (const k of snap.settledMatchUserKeys) {
+          if (typeof k === 'string' && k) this.settledMatchUserKeys.add(k);
+        }
+      }
+      if (typeof snap.totalCommissionEarnedETB === 'number' && Number.isFinite(snap.totalCommissionEarnedETB)) {
+        this.totalCommissionEarnedETB = snap.totalCommissionEarnedETB;
+      }
+      if (typeof snap.completedMatchesCount === 'number' && Number.isFinite(snap.completedMatchesCount)) {
+        this.completedMatchesCount = snap.completedMatchesCount;
+      }
+    } catch {
+      // Ignore corrupt snapshot file cleanly
+    }
+  }
+
+  flushSnapshotSync(): void {
+    const filePath = this.getSnapshotFilePath();
+    if (!filePath) return;
+    if (this.snapshotSaveTimer) {
+      clearTimeout(this.snapshotSaveTimer);
+      this.snapshotSaveTimer = null;
+    }
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const payload = {
+        savedAt: Date.now(),
+        config: this.config,
+        users: Array.from(this.users.values()).filter((u) => !u.isBot && u.id !== 'usr_admin'),
+        phoneToUserId: Array.from(this.phoneToUserId.entries()).filter(([, uid]) => uid !== 'usr_admin'),
+        userCredentials: Array.from(this.userCredentials.entries()).filter(([uid]) => uid !== 'usr_admin'),
+        usedTransactionCodes: Array.from(this.usedTransactionCodes.values()).slice(-2000),
+        deposits: this.deposits.slice(0, 500),
+        withdrawals: this.withdrawals.slice(0, 500),
+        ledger: this.ledger.slice(0, 800),
+        smsLogs: this.smsLogs.slice(0, 200),
+        depositAuditLogs: this.depositAuditLogs.slice(0, 300),
+        recentMatches: this.recentMatches.slice(0, 100),
+        lockedMatchUserKeys: Array.from(this.lockedMatchUserKeys.values()).slice(-1000),
+        settledMatchUserKeys: Array.from(this.settledMatchUserKeys.values()).slice(-2000),
+        totalCommissionEarnedETB: this.totalCommissionEarnedETB,
+        completedMatchesCount: this.completedMatchesCount,
+      };
+      const tmpPath = `${filePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Non-fatal in read-only runtimes
+    }
+  }
+
+  scheduleSnapshotSave(): void {
+    if (!this.getSnapshotFilePath()) return;
+    if (this.snapshotSaveTimer) return;
+    this.snapshotSaveTimer = setTimeout(() => {
+      this.snapshotSaveTimer = null;
+      this.flushSnapshotSync();
+    }, 40);
+    if (typeof this.snapshotSaveTimer.unref === 'function') {
+      this.snapshotSaveTimer.unref();
+    }
+  }
+
+  bumpUserRev(user: UserProfile | null | undefined): number {
+    if (!user || user.isBot) return 0;
+    const next = (typeof user.rev === 'number' && Number.isFinite(user.rev) ? user.rev : 0) + 1;
+    user.rev = next;
+    return next;
+  }
+
+  issueWalletCheckpoint(userId: string): string | undefined {
+    const u = this.users.get(userId);
+    if (!u || u.isBot || u.isAdmin) return undefined;
+    const now = Date.now();
+    const compactHist = mergeMatchHistories(u.matchHistory).slice(0, 30);
+    return this.signPayload('alcw1', {
+      uid: u.id,
+      prv: u.authProvider ?? 'local',
+      bal: u.balanceETB,
+      lck: u.lockedStakeETB,
+      wdl: u.lockedWithdrawalETB ?? 0,
+      lda: u.lastDepositAt,
+      w: u.wins,
+      l: u.losses,
+      mp: u.matchesPlayed,
+      rev: u.rev ?? 0,
+      tier: u.currentTier,
+      name: u.displayName,
+      hdl: u.handle,
+      ...(u.telegramUsername ? { tgu: u.telegramUsername } : {}),
+      hist: compactHist,
+      iat: now,
+      exp: now + 24 * 60 * 60 * 1000,
+    });
+  }
+
+  hydrateFromWalletCheckpoint(token: string | undefined, expectedUid: string): UserProfile | null {
+    const parsed = this.verifySignedPayload<{
+      uid?: string;
+      prv?: 'telegram' | 'google' | 'local';
+      bal?: number;
+      lck?: number;
+      wdl?: number;
+      lda?: number | null;
+      w?: number;
+      l?: number;
+      mp?: number;
+      rev?: number;
+      tier?: number;
+      name?: string;
+      hdl?: string;
+      tgu?: string;
+      hist?: UserMatchRecord[];
+      exp?: number;
+    }>(token, 'alcw1');
+
+    if (!parsed || parsed.uid !== expectedUid) return null;
+
+    const history = mergeMatchHistories(parsed.hist);
+    const wins = Math.max(Number(parsed.w ?? 0) || 0, history.filter((m) => m.result === 'win').length);
+    const losses = Math.max(Number(parsed.l ?? 0) || 0, history.filter((m) => m.result === 'loss').length);
+    const matchesPlayed = Math.max(Number(parsed.mp ?? 0) || 0, wins + losses, history.length);
+    const rev = Math.max(Number(parsed.rev ?? 0) || 0, 1);
+
+    const checkpointProfile: UserProfile = {
+      id: expectedUid,
+      authProvider: parsed.prv ?? (/^\d{5,20}$/.test(expectedUid) ? 'telegram' : 'local'),
+      ...((parsed.prv === 'telegram' || /^\d{5,20}$/.test(expectedUid))
+        ? { telegramId: expectedUid }
+        : {}),
+      ...(parsed.tgu ? { telegramUsername: parsed.tgu } : {}),
+      displayName: String(parsed.name ?? `Player ${expectedUid.slice(-4)}`),
+      handle: String(parsed.hdl ?? `@tg_${expectedUid.slice(-6)}`),
+      isAdmin: false,
+      balanceETB: Number(parsed.bal ?? 0) || 0,
+      lockedStakeETB: Number(parsed.lck ?? 0) || 0,
+      lockedWithdrawalETB: Number(parsed.wdl ?? 0) || 0,
+      lastDepositAt: typeof parsed.lda === 'number' ? parsed.lda : null,
+      online: true,
+      currentTier: Number(parsed.tier ?? 100) || 100,
+      status: 'active',
+      wins,
+      losses,
+      matchesPlayed,
+      matchStats: this.computeMatchStats(matchesPlayed, wins, losses),
+      matchHistory: history,
+      rev,
+    };
+
+    const current = this.users.get(expectedUid);
+    const merged = reconcileUserProfileProgress(current, checkpointProfile);
+    if (current?.payoutSettings && !merged.payoutSettings) {
+      merged.payoutSettings = current.payoutSettings;
+    }
+    this.users.set(expectedUid, merged);
+    for (const m of merged.matchHistory ?? []) {
+      const mId = (m.matchId || m.id || '').trim();
+      if (mId) this.settledMatchUserKeys.add(`${mId}:${expectedUid}`);
+    }
+    return merged;
   }
 
   isDesignatedAdminAccount(account?: { email?: string; phoneNumber?: string } | null): boolean {
@@ -251,6 +511,7 @@ export class ClubStore {
       matchesPlayed: 0,
       matchStats: this.computeMatchStats(0, 0, 0),
       matchHistory: [],
+      rev: 1,
       payoutSettings: {
         preferredMethod: 'Telebirr',
         telebirr: {
@@ -273,6 +534,7 @@ export class ClubStore {
       createdAt: Date.now(),
     });
 
+    this.scheduleSnapshotSave();
     const authToken = this.issueSessionToken(id);
     return { user: profile, authToken };
   }
@@ -504,6 +766,7 @@ export class ClubStore {
           Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
         );
         user.balanceETB = Math.round((user.balanceETB + wd.amountETB) * 100) / 100;
+        this.bumpUserRev(user);
 
         this.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
@@ -518,6 +781,10 @@ export class ClubStore {
 
       const notice = `Your ${wd.amountETB.toLocaleString()} ETB withdrawal request expired after 24 hours without processing and was automatically returned to your Available Balance.`;
       expiredEvents.push({ withdrawal: wd, user, notice });
+    }
+
+    if (expiredEvents.length > 0) {
+      this.scheduleSnapshotSave();
     }
 
     return expiredEvents;
@@ -696,21 +963,40 @@ export class ClubStore {
 
     let profile: UserProfile;
     if (baseUser) {
-      const mergedHistory =
-        rtdbUser
-          ? (rtdbUser.matchHistory ?? [])
-          : existing?.matchHistory ?? baseUser.matchHistory ?? [];
+      const mergedHistory = mergeMatchHistories(
+        rtdbUser?.matchHistory,
+        existing?.matchHistory,
+        baseUser.matchHistory
+      );
+      const reconciledBase =
+        rtdbUser && existing
+          ? reconcileUserProfileProgress(existing, {
+              ...rtdbUser,
+              id: telegramId,
+              authProvider: 'telegram',
+              telegramId,
+              matchHistory: mergedHistory,
+            })
+          : {
+              ...baseUser,
+              matchHistory: mergedHistory,
+            };
       profile = {
-        ...baseUser,
+        ...reconciledBase,
         id: telegramId,
         authProvider: 'telegram',
         telegramId,
-        ...(input.username ? { telegramUsername: input.username } : baseUser.telegramUsername ? { telegramUsername: baseUser.telegramUsername } : {}),
-        displayName: baseUser.displayName || input.displayName,
-        handle: baseUser.handle || input.handle,
+        ...(input.username
+          ? { telegramUsername: input.username }
+          : reconciledBase.telegramUsername
+            ? { telegramUsername: reconciledBase.telegramUsername }
+            : {}),
+        displayName: reconciledBase.displayName || input.displayName,
+        handle: reconciledBase.handle || input.handle,
         isAdmin: false, // Telegram Mini App sessions never elevate to admin
         online: true,
         matchHistory: mergedHistory,
+        rev: Math.max(reconciledBase.rev ?? 0, 1),
       };
     } else {
       profile = {
@@ -733,6 +1019,7 @@ export class ClubStore {
         matchesPlayed: 0,
         matchStats: this.computeMatchStats(0, 0, 0),
         matchHistory: [],
+        rev: 1,
         payoutSettings: {
           preferredMethod: 'Telebirr',
           telebirr: {
@@ -754,6 +1041,10 @@ export class ClubStore {
     }
 
     this.users.set(telegramId, profile);
+    for (const m of profile.matchHistory ?? []) {
+      const mId = (m.matchId || m.id || '').trim();
+      if (mId) this.settledMatchUserKeys.add(`${mId}:${telegramId}`);
+    }
 
     if (input.rtdbHydration) {
       for (const dep of input.rtdbHydration.deposits) {
@@ -780,6 +1071,7 @@ export class ClubStore {
       this.ledger.sort((a, b) => b.createdAt - a.createdAt);
     }
 
+    this.scheduleSnapshotSave();
     const authToken = this.issueSessionToken(telegramId);
     return { user: profile, authToken, isNewUser };
   }
@@ -814,6 +1106,7 @@ export class ClubStore {
         };
 
     this.users.set(synced.id, synced);
+    this.bumpUserRev(synced);
     if (synced.phoneNumber) {
       const normalized = this.normalizePhone(synced.phoneNumber);
       if (normalized && this.phoneToUserId.get(normalized) !== 'usr_admin') {
@@ -821,6 +1114,7 @@ export class ClubStore {
       }
     }
 
+    this.scheduleSnapshotSave();
     const authToken = this.issueSessionToken(synced.id);
     const adminToken = isDesignatedAdmin ? this.issueAdminToken() : undefined;
 
@@ -939,6 +1233,7 @@ export class ClubStore {
             user.balanceETB =
               Math.round((user.balanceETB + pending.requestedAmountETB) * 100) / 100;
             user.lastDepositAt = Date.now();
+            this.bumpUserRev(user);
             this.ledger.unshift({
               id: `led_${crypto.randomBytes(4).toString('hex')}`,
               userId: user.id,
@@ -997,6 +1292,7 @@ export class ClubStore {
 
     this.smsLogs.unshift(smsLog);
     this.smsLogs = this.smsLogs.slice(0, 100);
+    this.scheduleSnapshotSave();
 
     return {
       smsLog,
@@ -1097,6 +1393,7 @@ export class ClubStore {
         user.balanceETB =
           Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
         user.lastDepositAt = Date.now();
+        this.bumpUserRev(user);
         this.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: user.id,
@@ -1121,6 +1418,7 @@ export class ClubStore {
 
       smsLog.matched = true;
       smsLog.matchedDepositId = deposit.id;
+      this.scheduleSnapshotSave();
       return { matchedSms: smsLog, creditedUser: user };
     }
 
@@ -1203,6 +1501,7 @@ export class ClubStore {
     this.lockedMatchUserKeys.add(key);
     user.balanceETB = Math.round((user.balanceETB - input.stakeETB) * 100) / 100;
     user.lockedStakeETB = Math.round((user.lockedStakeETB + input.stakeETB) * 100) / 100;
+    this.bumpUserRev(user);
     this.ledger.unshift({
       id: `led_${crypto.randomBytes(4).toString('hex')}`,
       userId: user.id,
@@ -1212,6 +1511,7 @@ export class ClubStore {
       status: 'Locked',
       createdAt: Date.now(),
     });
+    this.scheduleSnapshotSave();
     return { locked: true, duplicate: false };
   }
 
@@ -1306,25 +1606,28 @@ export class ClubStore {
 
     user.matchesPlayed += 1;
     user.matchStats = this.computeMatchStats(user.matchesPlayed, user.wins, user.losses);
-    user.matchHistory = [
-      {
-        id: input.matchId,
-        matchId: input.matchId,
-        stakeETB: economics.stakeETB,
-        stake: economics.stakeETB,
-        opponentName: input.opponentName,
-        opponent: input.opponentName,
-        result: input.won ? ('win' as const) : ('loss' as const),
-        outcome: input.won ? ('win' as const) : ('loss' as const),
-        payoutETB,
-        payout: payoutETB,
-        fee: economics.commissionETB,
-        endedAt: now,
-        timestamp: now,
-        ...(input.finishReason ? { finishReason: input.finishReason } : {}),
-      },
-      ...(user.matchHistory ?? []),
-    ].slice(0, 100);
+    user.matchHistory = mergeMatchHistories(
+      [
+        {
+          id: input.matchId,
+          matchId: input.matchId,
+          stakeETB: economics.stakeETB,
+          stake: economics.stakeETB,
+          opponentName: input.opponentName,
+          opponent: input.opponentName,
+          result: input.won ? ('win' as const) : ('loss' as const),
+          outcome: input.won ? ('win' as const) : ('loss' as const),
+          payoutETB,
+          payout: payoutETB,
+          fee: economics.commissionETB,
+          endedAt: now,
+          timestamp: now,
+          ...(input.finishReason ? { finishReason: input.finishReason } : {}),
+        },
+      ],
+      user.matchHistory
+    );
+    this.bumpUserRev(user);
 
     this.totalCommissionEarnedETB =
       Math.round((this.totalCommissionEarnedETB + economics.commissionETB) * 100) / 100;
@@ -1340,6 +1643,7 @@ export class ClubStore {
         endedAt: now,
       });
     }
+    this.scheduleSnapshotSave();
 
     return {
       settled: true,
@@ -1387,25 +1691,28 @@ export class ClubStore {
           winnerUser.wins,
           winnerUser.losses
         );
-        winnerUser.matchHistory = [
-          {
-            id: match.id,
-            matchId: match.id,
-            stakeETB: match.stakeETB,
-            stake: match.stakeETB,
-            opponentName: loserSeat.displayName,
-            opponent: loserSeat.displayName,
-            result: 'win' as const,
-            outcome: 'win' as const,
-            payoutETB: match.winnerPayoutETB,
-            payout: match.winnerPayoutETB,
-            fee: match.commissionETB,
-            endedAt: now,
-            timestamp: now,
-            ...(match.finishReason ? { finishReason: match.finishReason } : {}),
-          },
-          ...(winnerUser.matchHistory ?? []),
-        ].slice(0, 100);
+        winnerUser.matchHistory = mergeMatchHistories(
+          [
+            {
+              id: match.id,
+              matchId: match.id,
+              stakeETB: match.stakeETB,
+              stake: match.stakeETB,
+              opponentName: loserSeat.displayName,
+              opponent: loserSeat.displayName,
+              result: 'win' as const,
+              outcome: 'win' as const,
+              payoutETB: match.winnerPayoutETB,
+              payout: match.winnerPayoutETB,
+              fee: match.commissionETB,
+              endedAt: now,
+              timestamp: now,
+              ...(match.finishReason ? { finishReason: match.finishReason } : {}),
+            },
+          ],
+          winnerUser.matchHistory
+        );
+        this.bumpUserRev(winnerUser);
         this.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: winnerUser.id,
@@ -1438,25 +1745,28 @@ export class ClubStore {
           loserUser.wins,
           loserUser.losses
         );
-        loserUser.matchHistory = [
-          {
-            id: match.id,
-            matchId: match.id,
-            stakeETB: match.stakeETB,
-            stake: match.stakeETB,
-            opponentName: winnerSeat.displayName,
-            opponent: winnerSeat.displayName,
-            result: 'loss' as const,
-            outcome: 'loss' as const,
-            payoutETB: 0,
-            payout: 0,
-            fee: match.commissionETB,
-            endedAt: now,
-            timestamp: now,
-            ...(match.finishReason ? { finishReason: match.finishReason } : {}),
-          },
-          ...(loserUser.matchHistory ?? []),
-        ].slice(0, 100);
+        loserUser.matchHistory = mergeMatchHistories(
+          [
+            {
+              id: match.id,
+              matchId: match.id,
+              stakeETB: match.stakeETB,
+              stake: match.stakeETB,
+              opponentName: winnerSeat.displayName,
+              opponent: winnerSeat.displayName,
+              result: 'loss' as const,
+              outcome: 'loss' as const,
+              payoutETB: 0,
+              payout: 0,
+              fee: match.commissionETB,
+              endedAt: now,
+              timestamp: now,
+              ...(match.finishReason ? { finishReason: match.finishReason } : {}),
+            },
+          ],
+          loserUser.matchHistory
+        );
+        this.bumpUserRev(loserUser);
       }
     }
 
@@ -1473,6 +1783,9 @@ export class ClubStore {
         winnerColor,
         endedAt: now,
       });
+    }
+    if (winnerSettled || loserSettled) {
+      this.scheduleSnapshotSave();
     }
 
     return { winnerSettled, loserSettled };

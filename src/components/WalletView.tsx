@@ -29,7 +29,7 @@ import {
   submitDepositInFirestore,
 } from '../services/firestoreService';
 import { toSafeArray } from '../services/dbMappers';
-import { safeJson } from '../utils/safeFetch';
+import { getClubAuthHeaders, safeJson } from '../utils/safeFetch';
 
 const CLOUDINARY_CLOUD_NAME = 'du5fpqadb';
 const CLOUDINARY_UPLOAD_PRESET = 'Ludovico';
@@ -592,10 +592,11 @@ export function WalletView({
 
       const res = await fetch('/api/deposits/submit', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers: getClubAuthHeaders(
+          authToken,
+          { 'Content-Type': 'application/json' },
+          user.id
+        ),
         body: JSON.stringify({
           requestedAmountETB: amountNum,
           extractedAmountETB: ocrResult?.amountETB ?? null,
@@ -726,10 +727,11 @@ export function WalletView({
 
       const res = await fetch('/api/withdrawals', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
+        headers: getClubAuthHeaders(
+          authToken,
+          { 'Content-Type': 'application/json' },
+          user.id
+        ),
         body: JSON.stringify({
           amountETB: Number(withdrawAmount),
           payoutMethod,

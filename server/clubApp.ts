@@ -42,6 +42,7 @@ import {
   doesSmsRecordMatchRef,
   normalizeTransactionRef,
 } from '../src/shared/smsParser.ts';
+import { reconcileUserProfileProgress } from '../src/shared/matchHistory.ts';
 import type {
   ChallengeInvite,
   DepositRecord,
@@ -243,29 +244,59 @@ export function createClubServer(): ClubServerInstance {
     }
   };
 
-  const inFlightMatchRtdbOps = new Map<string, Promise<unknown>>();
+  const userRtdbChains = new Map<string, Promise<unknown>>();
 
-  const serializeMatchRtdbOp = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = inFlightMatchRtdbOps.get(key) ?? Promise.resolve();
+  const awaitPendingUserRtdbOps = async (uid: string): Promise<void> => {
+    const pending = userRtdbChains.get(uid);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
+  };
+
+  const serializeMatchRtdbOp = <T>(
+    key: string,
+    fn: () => Promise<T>,
+    uid?: string
+  ): Promise<T> => {
+    const chainKey = uid || key;
+    const prev = userRtdbChains.get(chainKey) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(fn);
     const wrapped = next.finally(() => {
-      if (inFlightMatchRtdbOps.get(key) === wrapped) {
-        inFlightMatchRtdbOps.delete(key);
+      if (userRtdbChains.get(chainKey) === wrapped) {
+        userRtdbChains.delete(chainKey);
       }
     });
-    inFlightMatchRtdbOps.set(key, wrapped);
+    userRtdbChains.set(chainKey, wrapped);
     return next;
   };
 
-  const applyRtdbUserAndLedgerToStore = (
+  const reconcileUserInStore = (
     rtdbUser: UserProfile | null,
     ledgerEntry: LedgerEntry | null
-  ) => {
-    if (!rtdbUser) return;
-    store.users.set(rtdbUser.id, rtdbUser);
+  ): UserProfile | null => {
     if (ledgerEntry && !store.ledger.some((l) => l.id === ledgerEntry.id)) {
       store.ledger.unshift(ledgerEntry);
     }
+    if (!rtdbUser) return null;
+    const existing = store.users.get(rtdbUser.id);
+    const reconciled = reconcileUserProfileProgress(existing, {
+      ...rtdbUser,
+      ...(existing?.authProvider === 'telegram'
+        ? { authProvider: 'telegram' as const, isAdmin: false }
+        : {}),
+    });
+    store.users.set(rtdbUser.id, reconciled);
+    if (
+      existing &&
+      ((existing.rev ?? 0) > (rtdbUser.rev ?? 0) ||
+        (existing.matchesPlayed ?? 0) > (rtdbUser.matchesPlayed ?? 0)) &&
+      reconciled.authProvider === 'telegram' &&
+      isRtdbBridgeReady()
+    ) {
+      void syncServerUserStateToRtdb(reconciled);
+    }
+    store.scheduleSnapshotSave();
+    return reconciled;
   };
 
   const persistServerMatchLockToRtdb = (
@@ -275,21 +306,25 @@ export function createClubServer(): ClubServerInstance {
     opponentName: string
   ) => {
     if (user.isBot || user.authProvider !== 'telegram' || !isRtdbBridgeReady()) return;
-    void serializeMatchRtdbOp(`${matchId}:${user.id}`, async () => {
-      const outcome = await lockMatchStakeAtomicallyInRtdb({
-        uid: user.id,
-        matchId,
-        stakeETB,
-        opponentName,
-      }).catch(() => null);
-      if (outcome?.ok && outcome.user) {
-        applyRtdbUserAndLedgerToStore(outcome.user, outcome.ledgerEntry);
-        sendToUser(user.id, 'wallet:updated', {
-          user: outcome.user,
-          ledger: store.getUserLedger(user.id),
-        });
-      }
-    });
+    void serializeMatchRtdbOp(
+      `${matchId}:${user.id}`,
+      async () => {
+        const outcome = await lockMatchStakeAtomicallyInRtdb({
+          uid: user.id,
+          matchId,
+          stakeETB,
+          opponentName,
+        }).catch(() => null);
+        if (outcome?.ok && outcome.user) {
+          const updated = reconcileUserInStore(outcome.user, outcome.ledgerEntry) ?? outcome.user;
+          sendToUser(user.id, 'wallet:updated', {
+            user: updated,
+            ledger: store.getUserLedger(user.id),
+          });
+        }
+      },
+      user.id
+    );
   };
 
   const persistServerMatchSettlementToRtdb = (
@@ -308,35 +343,40 @@ export function createClubServer(): ClubServerInstance {
       const u = store.users.get(p.seat.userId);
       if (!u || u.isBot) continue;
       if (u.authProvider === 'telegram' && isRtdbBridgeReady()) {
-        void serializeMatchRtdbOp(`${match.id}:${u.id}`, async () => {
-          const outcome = await settleMatchAtomicallyInRtdb({
-            uid: u.id,
-            matchId: match.id,
-            stakeETB: match.stakeETB,
-            won: p.won,
-            payoutETB: p.won ? match.winnerPayoutETB : 0,
-            commissionETB: match.commissionETB,
-            commissionRate: match.commissionRate ?? store.config.commissionRate,
-            opponentName: p.oppName,
-            winnerName: winnerSeat.displayName,
-            winnerColor,
-            finishReason: match.finishReason,
-          }).catch(() => null);
-          if (outcome?.ok && outcome.user) {
-            applyRtdbUserAndLedgerToStore(outcome.user, outcome.ledgerEntry);
-            sendToUser(u.id, 'wallet:updated', {
-              user: outcome.user,
-              ledger: store.getUserLedger(u.id),
-            });
-            broadcastLobbyState();
-            broadcastAdminDashboard();
-          } else {
-            sendToUser(u.id, 'wallet:updated', {
-              user: u,
-              ledger: store.getUserLedger(u.id),
-            });
-          }
-        });
+        void serializeMatchRtdbOp(
+          `${match.id}:${u.id}`,
+          async () => {
+            const outcome = await settleMatchAtomicallyInRtdb({
+              uid: u.id,
+              matchId: match.id,
+              stakeETB: match.stakeETB,
+              won: p.won,
+              payoutETB: p.won ? match.winnerPayoutETB : 0,
+              commissionETB: match.commissionETB,
+              commissionRate: match.commissionRate ?? store.config.commissionRate,
+              opponentName: p.oppName,
+              winnerName: winnerSeat.displayName,
+              winnerColor,
+              finishReason: match.finishReason,
+            }).catch(() => null);
+            if (outcome?.ok && outcome.user) {
+              const updated = reconcileUserInStore(outcome.user, outcome.ledgerEntry) ?? outcome.user;
+              sendToUser(u.id, 'wallet:updated', {
+                user: updated,
+                ledger: store.getUserLedger(u.id),
+              });
+              broadcastLobbyState();
+              broadcastAdminDashboard();
+            } else {
+              const current = store.users.get(u.id) ?? u;
+              sendToUser(u.id, 'wallet:updated', {
+                user: current,
+                ledger: store.getUserLedger(u.id),
+              });
+            }
+          },
+          u.id
+        );
       } else {
         sendToUser(u.id, 'wallet:updated', {
           user: u,
@@ -595,8 +635,9 @@ export function createClubServer(): ClubServerInstance {
     stakeETB: number
   ): MatchState => {
     if (!redUser.isBot) {
-      redUser.balanceETB -= stakeETB;
-      redUser.lockedStakeETB += stakeETB;
+      redUser.balanceETB = Math.round((redUser.balanceETB - stakeETB) * 100) / 100;
+      redUser.lockedStakeETB = Math.round((redUser.lockedStakeETB + stakeETB) * 100) / 100;
+      store.bumpUserRev(redUser);
       store.ledger.unshift({
         id: `led_${crypto.randomBytes(4).toString('hex')}`,
         userId: redUser.id,
@@ -608,8 +649,9 @@ export function createClubServer(): ClubServerInstance {
       });
     }
     if (!yellowUser.isBot) {
-      yellowUser.balanceETB -= stakeETB;
-      yellowUser.lockedStakeETB += stakeETB;
+      yellowUser.balanceETB = Math.round((yellowUser.balanceETB - stakeETB) * 100) / 100;
+      yellowUser.lockedStakeETB = Math.round((yellowUser.lockedStakeETB + stakeETB) * 100) / 100;
+      store.bumpUserRev(yellowUser);
       store.ledger.unshift({
         id: `led_${crypto.randomBytes(4).toString('hex')}`,
         userId: yellowUser.id,
@@ -620,6 +662,7 @@ export function createClubServer(): ClubServerInstance {
         createdAt: Date.now(),
       });
     }
+    store.scheduleSnapshotSave();
 
     const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
     const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
@@ -691,11 +734,37 @@ export function createClubServer(): ClubServerInstance {
     return header?.startsWith('Bearer ') ? header.slice(7).trim() : undefined;
   };
 
-  const resolveUserByToken = async (token: string | undefined): Promise<UserProfile | null> => {
+  const getRequestCheckpoint = (req: Request): string | undefined => {
+    const raw = req.headers['x-club-checkpoint'];
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+  };
+
+  const attachCheckpointHeader = (res: Response, userId: string): string | undefined => {
+    const cp = store.issueWalletCheckpoint(userId);
+    if (cp) {
+      res.setHeader('X-Club-Checkpoint', cp);
+    }
+    return cp;
+  };
+
+  const resolveUserByToken = async (
+    token: string | undefined,
+    checkpointToken?: string
+  ): Promise<UserProfile | null> => {
     const claims = store.verifySessionTokenClaims(token);
     if (!claims) return null;
 
+    await awaitPendingUserRtdbOps(claims.uid);
+
     let user = store.users.get(claims.uid) ?? null;
+    if (checkpointToken) {
+      const hydrated = store.hydrateFromWalletCheckpoint(checkpointToken, claims.uid);
+      if (hydrated) {
+        user = hydrated;
+      }
+    }
+
     if (!user && (claims.prv === 'telegram' || /^\d{5,20}$/.test(claims.uid))) {
       const displayName = (claims.tgName ?? '').trim() || `Player ${claims.uid.slice(-4)}`;
       const handle = (claims.tgHandle ?? '').trim() || `@tg_${claims.uid.slice(-6)}`;
@@ -714,6 +783,13 @@ export function createClubServer(): ClubServerInstance {
         username: claims.tgUsername,
         rtdbHydration,
       }).user;
+
+      if (checkpointToken) {
+        const hydrated = store.hydrateFromWalletCheckpoint(checkpointToken, claims.uid);
+        if (hydrated) {
+          user = hydrated;
+        }
+      }
     }
 
     return user;
@@ -724,7 +800,8 @@ export function createClubServer(): ClubServerInstance {
     res: Response
   ): Promise<UserProfile | null> => {
     const token = extractBearerToken(req);
-    const user = await resolveUserByToken(token);
+    const checkpointToken = getRequestCheckpoint(req);
+    const user = await resolveUserByToken(token, checkpointToken);
     if (!user) {
       res.status(401).json({ error: 'Your session expired. Please sign in again.' });
       return null;
@@ -887,7 +964,8 @@ export function createClubServer(): ClubServerInstance {
     await syncServerConfigFromFirebase();
     reconcileExpiredWithdrawals();
     const token = extractBearerToken(req);
-    const user = await resolveUserByToken(token);
+    const checkpointToken = getRequestCheckpoint(req);
+    const user = await resolveUserByToken(token, checkpointToken);
     const requestedTier = Number(req.query.tier);
     const tier = store.config.stakeTiers.includes(requestedTier)
       ? requestedTier
@@ -908,20 +986,29 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
-    let responseUser = user;
-    const activeMatch = store.getActiveMatchForUser(user.id);
+    let responseUser = store.users.get(user.id) ?? user;
+    const activeMatch = store.getActiveMatchForUser(responseUser.id);
 
-    if (user.authProvider === 'telegram' && isRtdbBridgeReady() && !activeMatch) {
-      const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
+    if (responseUser.authProvider === 'telegram' && isRtdbBridgeReady() && !activeMatch) {
+      await awaitPendingUserRtdbOps(responseUser.id);
+      const fresh = await fetchRtdbUserAndLedger(responseUser.id).catch(() => null);
       if (fresh?.user) {
+        const currentInStore = store.users.get(responseUser.id) ?? responseUser;
         const refreshed: UserProfile = {
           ...fresh.user,
           authProvider: 'telegram',
-          telegramId: user.telegramId ?? fresh.user.id,
+          telegramId: currentInStore.telegramId ?? fresh.user.id,
           isAdmin: false,
           online: true,
         };
-        store.users.set(refreshed.id, refreshed);
+        const reconciled = reconcileUserProfileProgress(currentInStore, refreshed);
+        store.users.set(reconciled.id, reconciled);
+        if (
+          (currentInStore.rev ?? 0) > (refreshed.rev ?? 0) ||
+          (currentInStore.matchesPlayed ?? 0) > (refreshed.matchesPlayed ?? 0)
+        ) {
+          void syncServerUserStateToRtdb(reconciled);
+        }
         for (const led of fresh.ledger) {
           if (!store.ledger.some((l) => l.id === led.id)) {
             store.ledger.push(led);
@@ -940,13 +1027,15 @@ export function createClubServer(): ClubServerInstance {
         store.ledger.sort((a, b) => b.createdAt - a.createdAt);
         store.deposits.sort((a, b) => b.createdAt - a.createdAt);
         store.withdrawals.sort((a, b) => b.createdAt - a.createdAt);
-        responseUser = refreshed;
+        store.scheduleSnapshotSave();
+        responseUser = reconciled;
       }
     }
 
     if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
       if (responseUser.currentTier !== requestedTier) {
         responseUser.currentTier = requestedTier;
+        store.scheduleSnapshotSave();
         if (responseUser.authProvider === 'telegram') {
           await patchUserFieldsInRtdb(
             responseUser.id,
@@ -966,8 +1055,10 @@ export function createClubServer(): ClubServerInstance {
     }
 
     const notifications = store.consumeUserNotices(responseUser.id);
+    const walletCheckpoint = attachCheckpointHeader(res, responseUser.id);
     res.json({
       user: responseUser,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       config: store.config,
       onlineInTier: store.getOnlinePlayersForTier(tier, responseUser.id),
       tierCounts: getTierOnlineCounts(),
@@ -993,9 +1084,11 @@ export function createClubServer(): ClubServerInstance {
       });
       broadcastLobbyState();
       broadcastAdminDashboard();
+      const walletCheckpoint = attachCheckpointHeader(res, user.id);
       res.status(201).json({
         authToken,
         user,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         isAdmin: false,
         ledger: store.getUserLedger(user.id),
         deposits: store.getUserDeposits(user.id),
@@ -1038,9 +1131,11 @@ export function createClubServer(): ClubServerInstance {
       broadcastAdminDashboard();
 
       const notifications = store.consumeUserNotices(user.id);
+      const walletCheckpoint = attachCheckpointHeader(res, user.id);
       res.json({
         authToken,
         user,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         isAdmin: Boolean(adminToken),
         adminToken,
         adminDashboard: adminToken ? store.getAdminDashboard() : undefined,
@@ -1069,6 +1164,13 @@ export function createClubServer(): ClubServerInstance {
         user: body.user,
       });
 
+      await awaitPendingUserRtdbOps(verified.telegramId);
+
+      const checkpointToken = getRequestCheckpoint(req);
+      if (checkpointToken) {
+        store.hydrateFromWalletCheckpoint(checkpointToken, verified.telegramId);
+      }
+
       const rtdbHydration = await upsertAndLoadTelegramUserInRtdb({
         telegramId: verified.telegramId,
         firstName: verified.firstName,
@@ -1077,13 +1179,29 @@ export function createClubServer(): ClubServerInstance {
         username: verified.username,
       }).catch(() => null);
 
-      const { user, authToken, isNewUser } = store.authenticateTelegramUser({
+      const { user: authUser, authToken, isNewUser } = store.authenticateTelegramUser({
         telegramId: verified.telegramId,
         displayName: verified.displayName,
         handle: verified.handle,
         username: verified.username,
         rtdbHydration,
       });
+
+      let user = authUser;
+      if (checkpointToken) {
+        const hydrated = store.hydrateFromWalletCheckpoint(checkpointToken, verified.telegramId);
+        if (hydrated) {
+          user = hydrated;
+          if (
+            rtdbHydration?.user &&
+            ((user.rev ?? 0) > (rtdbHydration.user.rev ?? 0) ||
+              (user.matchesPlayed ?? 0) > (rtdbHydration.user.matchesPlayed ?? 0)) &&
+            isRtdbBridgeReady()
+          ) {
+            void syncServerUserStateToRtdb(user);
+          }
+        }
+      }
 
       const activeMatch = store.getActiveMatchForUser(user.id);
       if (activeMatch) {
@@ -1103,9 +1221,11 @@ export function createClubServer(): ClubServerInstance {
       broadcastAdminDashboard();
 
       const notifications = store.consumeUserNotices(user.id);
+      const walletCheckpoint = attachCheckpointHeader(res, user.id);
       res.status(isNewUser ? 201 : 200).json({
         authToken,
         user,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         isAdmin: false,
         ledger: store.getUserLedger(user.id),
         deposits: store.getUserDeposits(user.id),
@@ -1186,10 +1306,12 @@ export function createClubServer(): ClubServerInstance {
     broadcastLobbyState();
     broadcastAdminDashboard();
 
+    const walletCheckpoint = attachCheckpointHeader(res, synced.user.id);
     res.json({
       authToken: synced.authToken,
       adminToken: synced.adminToken,
       user: synced.user,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       activeMatch: store.getActiveMatchForUser(synced.user.id),
       pendingSmsLogs: synced.adminToken ? Array.from(pendingFirebaseSmsLogs.values()) : undefined,
     });
@@ -1206,36 +1328,50 @@ export function createClubServer(): ClubServerInstance {
     }
     user.displayName = cleanName;
     user.handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
+    store.bumpUserRev(user);
+    store.scheduleSnapshotSave();
     if (user.authProvider === 'telegram') {
       await patchUserFieldsInRtdb(
         user.id,
-        { displayName: user.displayName, handle: user.handle },
+        { displayName: user.displayName, handle: user.handle, rev: user.rev },
         { displayName: user.displayName, handle: user.handle }
       );
     }
     broadcastLobbyState();
     broadcastAdminDashboard();
-    res.json({ user });
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
+    res.json({ user, ...(walletCheckpoint ? { walletCheckpoint } : {}) });
   });
 
   app.get('/api/users/me/match-stats', async (req, res) => {
     const user = await resolveSessionUser(req, res);
     if (!user) return;
+    await awaitPendingUserRtdbOps(user.id);
     if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
       const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
       if (fresh?.user) {
-        const merged: UserProfile = {
+        const current = store.users.get(user.id) ?? user;
+        const merged = reconcileUserProfileProgress(current, {
           ...fresh.user,
           authProvider: 'telegram',
-          telegramId: user.telegramId ?? fresh.user.id,
+          telegramId: current.telegramId ?? fresh.user.id,
           isAdmin: false,
-        };
+        });
         store.users.set(user.id, merged);
+        if (
+          (current.rev ?? 0) > (fresh.user.rev ?? 0) ||
+          (current.matchesPlayed ?? 0) > (fresh.user.matchesPlayed ?? 0)
+        ) {
+          void syncServerUserStateToRtdb(merged);
+        }
+        store.scheduleSnapshotSave();
       }
     }
     const stats = store.getUserMatchStatistics(user.id);
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
     res.json({
       userId: user.id,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       matchStats: stats.matchStats,
       matchHistory: stats.matchHistory,
     });
@@ -1319,14 +1455,20 @@ export function createClubServer(): ClubServerInstance {
       ...(nextTelebirr ? { telebirr: nextTelebirr } : {}),
       ...(nextCbe ? { cbe: nextCbe } : {}),
     };
+    store.bumpUserRev(user);
+    store.scheduleSnapshotSave();
 
     if (user.authProvider === 'telegram') {
-      await patchUserFieldsInRtdb(user.id, { payoutSettings: user.payoutSettings });
+      await patchUserFieldsInRtdb(user.id, {
+        payoutSettings: user.payoutSettings,
+        rev: user.rev,
+      });
     }
 
     broadcastLobbyState();
     broadcastAdminDashboard();
-    res.json({ user });
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
+    res.json({ user, ...(walletCheckpoint ? { walletCheckpoint } : {}) });
   });
 
   // --- Atomic Stake Lock & Match Settlement (Authenticated, Idempotent) ---
@@ -1358,27 +1500,36 @@ export function createClubServer(): ClubServerInstance {
         return;
       }
       if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
-        const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
-          lockMatchStakeAtomicallyInRtdb({
-            uid: user.id,
-            matchId,
-            stakeETB: serverMatch.stakeETB,
-            opponentName,
-          })
+        const result = await serializeMatchRtdbOp(
+          `${matchId}:${user.id}`,
+          async () =>
+            lockMatchStakeAtomicallyInRtdb({
+              uid: user.id,
+              matchId,
+              stakeETB: serverMatch.stakeETB,
+              opponentName,
+            }),
+          user.id
         );
-        if (result.user) {
-          applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
-        }
+        const finalUser =
+          (result.user ? reconcileUserInStore(result.user, result.ledgerEntry) : null) ??
+          store.users.get(user.id) ??
+          user;
+        const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
         res.json({
-          user: result.user ?? store.users.get(user.id) ?? user,
+          user: finalUser,
+          ...(walletCheckpoint ? { walletCheckpoint } : {}),
           ledger: store.getUserLedger(user.id),
           locked: result.locked,
           duplicate: result.duplicate,
         });
         return;
       }
+      const finalUser = store.users.get(user.id) ?? user;
+      const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
       res.json({
-        user,
+        user: finalUser,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         ledger: store.getUserLedger(user.id),
         locked: false,
         duplicate: true,
@@ -1392,28 +1543,34 @@ export function createClubServer(): ClubServerInstance {
     }
 
     if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
-      const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
-        lockMatchStakeAtomicallyInRtdb({
-          uid: user.id,
-          matchId,
-          stakeETB,
-          opponentName,
-        })
+      const result = await serializeMatchRtdbOp(
+        `${matchId}:${user.id}`,
+        async () =>
+          lockMatchStakeAtomicallyInRtdb({
+            uid: user.id,
+            matchId,
+            stakeETB,
+            opponentName,
+          }),
+        user.id
       );
-      if (result.user) {
-        applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
-      }
+      const finalUser =
+        (result.user ? reconcileUserInStore(result.user, result.ledgerEntry) : null) ??
+        store.users.get(user.id) ??
+        user;
       if (!result.ok && !result.duplicate) {
         res.status(400).json({
           error: 'Insufficient available balance to lock match stake.',
-          user: result.user ?? user,
+          user: finalUser,
           ledger: store.getUserLedger(user.id),
         });
         return;
       }
       broadcastLobbyState();
+      const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
       res.json({
-        user: result.user ?? user,
+        user: finalUser,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         ledger: store.getUserLedger(user.id),
         locked: result.locked,
         duplicate: result.duplicate,
@@ -1432,8 +1589,11 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
     broadcastLobbyState();
+    const finalUser = store.users.get(user.id) ?? user;
+    const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
     res.json({
-      user: store.users.get(user.id) ?? user,
+      user: finalUser,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       ledger: store.getUserLedger(user.id),
       locked: memResult.locked,
       duplicate: memResult.duplicate,
@@ -1537,25 +1697,29 @@ export function createClubServer(): ClubServerInstance {
     const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
 
     if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
-      const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
-        settleMatchAtomicallyInRtdb({
-          uid: user.id,
-          matchId,
-          stakeETB: economics.stakeETB,
-          won,
-          payoutETB: won ? economics.winnerPayoutETB : 0,
-          commissionETB: economics.commissionETB,
-          commissionRate: economics.commissionRate,
-          opponentName,
-          winnerName,
-          winnerColor,
-          finishReason,
-        })
+      const result = await serializeMatchRtdbOp(
+        `${matchId}:${user.id}`,
+        async () =>
+          settleMatchAtomicallyInRtdb({
+            uid: user.id,
+            matchId,
+            stakeETB: economics.stakeETB,
+            won,
+            payoutETB: won ? economics.winnerPayoutETB : 0,
+            commissionETB: economics.commissionETB,
+            commissionRate: economics.commissionRate,
+            opponentName,
+            winnerName,
+            winnerColor,
+            finishReason,
+          }),
+        user.id
       );
 
-      if (result.user) {
-        applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
-      }
+      const finalUser =
+        (result.user ? reconcileUserInStore(result.user, result.ledgerEntry) : null) ??
+        store.users.get(user.id) ??
+        user;
       if (!serverMatch && result.settled) {
         store.totalCommissionEarnedETB =
           Math.round((store.totalCommissionEarnedETB + economics.commissionETB) * 100) / 100;
@@ -1572,11 +1736,14 @@ export function createClubServer(): ClubServerInstance {
           });
         }
       }
+      store.scheduleSnapshotSave();
 
       broadcastLobbyState();
       broadcastAdminDashboard();
+      const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
       res.json({
-        user: result.user ?? store.users.get(user.id) ?? user,
+        user: finalUser,
+        ...(walletCheckpoint ? { walletCheckpoint } : {}),
         ledger: store.getUserLedger(user.id),
         settled: result.settled,
         duplicate: result.duplicate,
@@ -1600,10 +1767,14 @@ export function createClubServer(): ClubServerInstance {
           finishReason,
         });
 
+    store.scheduleSnapshotSave();
     broadcastLobbyState();
     broadcastAdminDashboard();
+    const finalUser = store.users.get(user.id) ?? user;
+    const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
     res.json({
-      user: store.users.get(user.id) ?? user,
+      user: finalUser,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       ledger: store.getUserLedger(user.id),
       settled: memOutcome.settled,
       duplicate: memOutcome.duplicate,
@@ -2006,6 +2177,7 @@ export function createClubServer(): ClubServerInstance {
 
         user.balanceETB = Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
         user.lastDepositAt = Date.now();
+        store.bumpUserRev(user);
         store.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: user.id,
@@ -2122,10 +2294,13 @@ export function createClubServer(): ClubServerInstance {
       );
     }
 
+    store.scheduleSnapshotSave();
     broadcastAdminDashboard();
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
     res.status(201).json({
       deposit,
       user,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       deposits: store.getUserDeposits(user.id),
       ledger: store.getUserLedger(user.id),
       autoMatched: Boolean(reverseMatch.matchedSms),
@@ -2298,6 +2473,7 @@ export function createClubServer(): ClubServerInstance {
 
     user.balanceETB = Math.round((user.balanceETB - amount) * 100) / 100;
     user.lockedWithdrawalETB = Math.round(((user.lockedWithdrawalETB ?? 0) + amount) * 100) / 100;
+    store.bumpUserRev(user);
 
     const withdrawal: WithdrawalRequest = {
       id: `wd_${crypto.randomBytes(5).toString('hex')}`,
@@ -2325,6 +2501,7 @@ export function createClubServer(): ClubServerInstance {
 
     store.withdrawals.unshift(withdrawal);
     store.ledger.unshift(withdrawalLedger);
+    store.scheduleSnapshotSave();
 
     if (user.authProvider === 'telegram') {
       await persistWithdrawalAndLedgerInRtdb({
@@ -2337,9 +2514,11 @@ export function createClubServer(): ClubServerInstance {
     broadcastLobbyState();
     broadcastAdminDashboard();
 
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
     res.status(201).json({
       withdrawal,
       user,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
       withdrawals: store.getUserWithdrawals(user.id),
       ledger: store.getUserLedger(user.id),
     });
@@ -2408,6 +2587,7 @@ export function createClubServer(): ClubServerInstance {
       if (user) {
         user.balanceETB = Math.round((user.balanceETB + deposit.requestedAmountETB) * 100) / 100;
         user.lastDepositAt = Date.now();
+        store.bumpUserRev(user);
         store.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: user.id,
@@ -2482,6 +2662,7 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
+    store.scheduleSnapshotSave();
     broadcastLobbyState();
     broadcastAdminDashboard();
     res.json({ deposit, dashboard: store.getAdminDashboard() });
@@ -2520,6 +2701,7 @@ export function createClubServer(): ClubServerInstance {
           0,
           Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
         );
+        store.bumpUserRev(user);
         store.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: user.id,
@@ -2546,6 +2728,7 @@ export function createClubServer(): ClubServerInstance {
           Math.round(((user.lockedWithdrawalETB ?? 0) - wd.amountETB) * 100) / 100
         );
         user.balanceETB = Math.round((user.balanceETB + wd.amountETB) * 100) / 100;
+        store.bumpUserRev(user);
         store.ledger.unshift({
           id: `led_${crypto.randomBytes(4).toString('hex')}`,
           userId: user.id,
@@ -2569,6 +2752,7 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
+    store.scheduleSnapshotSave();
     if (user && user.authProvider === 'telegram') {
       const latestLedgerEntry = store.ledger.find((l) => l.userId === user.id) ?? null;
       await persistWithdrawalAndLedgerInRtdb({
@@ -2666,6 +2850,8 @@ export function createClubServer(): ClubServerInstance {
       user.lastDepositAt = Date.now() - store.config.withdrawalCooldownMs - 1000;
     }
 
+    store.bumpUserRev(user);
+    store.scheduleSnapshotSave();
     if (user.authProvider === 'telegram') {
       void syncServerUserStateToRtdb(user);
     }
@@ -3192,6 +3378,7 @@ export function createClubServer(): ClubServerInstance {
                 const sender = store.users.get(meta.userId);
                 if (sender) {
                   sender.currentTier = tier;
+                  store.scheduleSnapshotSave();
                   if (sender.authProvider === 'telegram') {
                     void patchUserFieldsInRtdb(
                       sender.id,
