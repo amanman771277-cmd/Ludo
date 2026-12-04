@@ -5,7 +5,7 @@ import {
   parseBankSmsPayload,
   verifyDepositMatch,
 } from '../src/shared/smsParser.ts';
-import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
+import { calculateMatchEconomics, getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import type {
   AdminDashboardPayload,
   ChallengeInvite,
@@ -62,6 +62,8 @@ export class ClubStore {
   challenges = new Map<string, ChallengeInvite>();
   matches = new Map<string, MatchState>();
   recentMatches: AdminDashboardPayload['recentMatches'] = [];
+  private lockedMatchUserKeys = new Set<string>();
+  private settledMatchUserKeys = new Set<string>();
 
   totalCommissionEarnedETB = 0;
   completedMatchesCount = 0;
@@ -695,8 +697,8 @@ export class ClubStore {
     let profile: UserProfile;
     if (baseUser) {
       const mergedHistory =
-        Array.isArray(rtdbUser?.matchHistory) && rtdbUser.matchHistory.length > 0
-          ? rtdbUser.matchHistory
+        rtdbUser
+          ? (rtdbUser.matchHistory ?? [])
           : existing?.matchHistory ?? baseUser.matchHistory ?? [];
       profile = {
         ...baseUser,
@@ -1180,7 +1182,177 @@ export class ClubStore {
     return { matchedSms: null, creditedUser: null };
   }
 
-  recordMatchSettlement(match: MatchState, winnerColor: PlayerSeatColor) {
+  lockMatchStakeForUser(input: {
+    userId: string;
+    matchId: string;
+    stakeETB: number;
+    opponentName: string;
+  }): { locked: boolean; duplicate: boolean } {
+    const user = this.users.get(input.userId);
+    if (!user || user.isBot) return { locked: false, duplicate: false };
+    const key = `${input.matchId}:${input.userId}`;
+    if (this.lockedMatchUserKeys.has(key) || this.settledMatchUserKeys.has(key)) {
+      return { locked: false, duplicate: true };
+    }
+    if ((user.matchHistory ?? []).some((m) => m.id === input.matchId || m.matchId === input.matchId)) {
+      return { locked: false, duplicate: true };
+    }
+    if (user.balanceETB < input.stakeETB) {
+      return { locked: false, duplicate: false };
+    }
+    this.lockedMatchUserKeys.add(key);
+    user.balanceETB = Math.round((user.balanceETB - input.stakeETB) * 100) / 100;
+    user.lockedStakeETB = Math.round((user.lockedStakeETB + input.stakeETB) * 100) / 100;
+    this.ledger.unshift({
+      id: `led_${crypto.randomBytes(4).toString('hex')}`,
+      userId: user.id,
+      type: 'stake_lock',
+      amountETB: -input.stakeETB,
+      description: `Escrowed stake for ${input.stakeETB} ETB match vs ${input.opponentName}`.slice(0, 240),
+      status: 'Locked',
+      createdAt: Date.now(),
+    });
+    return { locked: true, duplicate: false };
+  }
+
+  settleSinglePlayerMatch(input: {
+    userId: string;
+    matchId: string;
+    stakeETB: number;
+    won: boolean;
+    opponentName: string;
+    winnerName: string;
+    winnerColor: PlayerSeatColor;
+    finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
+  }): { settled: boolean; duplicate: boolean; commissionETB: number; payoutETB: number } {
+    const user = this.users.get(input.userId);
+    const economics = calculateMatchEconomics(input.stakeETB, this.config.commissionRate);
+    if (!user || user.isBot) {
+      return {
+        settled: false,
+        duplicate: false,
+        commissionETB: economics.commissionETB,
+        payoutETB: input.won ? economics.winnerPayoutETB : 0,
+      };
+    }
+
+    const key = `${input.matchId}:${input.userId}`;
+    const alreadyInHistory = (user.matchHistory ?? []).some(
+      (m) => m.id === input.matchId || m.matchId === input.matchId
+    );
+    if (this.settledMatchUserKeys.has(key) || alreadyInHistory) {
+      return {
+        settled: false,
+        duplicate: true,
+        commissionETB: economics.commissionETB,
+        payoutETB: input.won ? economics.winnerPayoutETB : 0,
+      };
+    }
+
+    const wasLocked = this.lockedMatchUserKeys.has(key) || user.lockedStakeETB >= economics.stakeETB;
+    if (!wasLocked && user.balanceETB < economics.stakeETB) {
+      return {
+        settled: false,
+        duplicate: false,
+        commissionETB: economics.commissionETB,
+        payoutETB: 0,
+      };
+    }
+
+    this.settledMatchUserKeys.add(key);
+    this.lockedMatchUserKeys.delete(key);
+
+    if (wasLocked) {
+      user.lockedStakeETB = Math.max(
+        0,
+        Math.round((user.lockedStakeETB - economics.stakeETB) * 100) / 100
+      );
+    } else {
+      user.balanceETB = Math.max(
+        0,
+        Math.round((user.balanceETB - economics.stakeETB) * 100) / 100
+      );
+    }
+
+    const now = Date.now();
+    const payoutETB = input.won ? economics.winnerPayoutETB : 0;
+    const feePct = getMatchCommissionPercent(
+      {
+        poolETB: economics.poolETB,
+        commissionETB: economics.commissionETB,
+        commissionRate: economics.commissionRate,
+      },
+      this.config.commissionRate
+    );
+
+    if (input.won) {
+      user.balanceETB = Math.round((user.balanceETB + payoutETB) * 100) / 100;
+      user.wins += 1;
+      this.ledger.unshift({
+        id: `led_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        type: 'match_win',
+        amountETB: payoutETB,
+        description: `Won ${economics.stakeETB} ETB match vs ${input.opponentName} (${feePct}% fee: ${economics.commissionETB} ETB)`.slice(
+          0,
+          240
+        ),
+        status: 'Credited',
+        createdAt: now,
+      });
+    } else {
+      user.losses += 1;
+    }
+
+    user.matchesPlayed += 1;
+    user.matchStats = this.computeMatchStats(user.matchesPlayed, user.wins, user.losses);
+    user.matchHistory = [
+      {
+        id: input.matchId,
+        matchId: input.matchId,
+        stakeETB: economics.stakeETB,
+        stake: economics.stakeETB,
+        opponentName: input.opponentName,
+        opponent: input.opponentName,
+        result: input.won ? ('win' as const) : ('loss' as const),
+        outcome: input.won ? ('win' as const) : ('loss' as const),
+        payoutETB,
+        payout: payoutETB,
+        fee: economics.commissionETB,
+        endedAt: now,
+        timestamp: now,
+        ...(input.finishReason ? { finishReason: input.finishReason } : {}),
+      },
+      ...(user.matchHistory ?? []),
+    ].slice(0, 100);
+
+    this.totalCommissionEarnedETB =
+      Math.round((this.totalCommissionEarnedETB + economics.commissionETB) * 100) / 100;
+    this.completedMatchesCount += 1;
+    if (!this.recentMatches.some((rm) => rm.id === input.matchId)) {
+      this.recentMatches.unshift({
+        id: input.matchId,
+        stakeETB: economics.stakeETB,
+        poolETB: economics.poolETB,
+        commissionETB: economics.commissionETB,
+        winnerName: input.winnerName,
+        winnerColor: input.winnerColor,
+        endedAt: now,
+      });
+    }
+
+    return {
+      settled: true,
+      duplicate: false,
+      commissionETB: economics.commissionETB,
+      payoutETB,
+    };
+  }
+
+  recordMatchSettlement(match: MatchState, winnerColor: PlayerSeatColor): {
+    winnerSettled: boolean;
+    loserSettled: boolean;
+  } {
     const winnerSeat = match.players[winnerColor];
     const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
     const loserSeat = match.players[loserColor];
@@ -1189,74 +1361,121 @@ export class ClubStore {
     const loserUser = this.users.get(loserSeat.userId);
 
     const feePct = getMatchCommissionPercent(match, this.config.commissionRate);
+    const now = Date.now();
+    let winnerSettled = false;
+    let loserSettled = false;
 
     if (winnerUser && !winnerUser.isBot) {
-      winnerUser.lockedStakeETB = Math.max(0, winnerUser.lockedStakeETB - match.stakeETB);
-      winnerUser.balanceETB =
-        Math.round((winnerUser.balanceETB + match.winnerPayoutETB) * 100) / 100;
-      winnerUser.wins += 1;
-      winnerUser.matchesPlayed += 1;
-      winnerUser.matchStats = this.computeMatchStats(
-        winnerUser.matchesPlayed,
-        winnerUser.wins,
-        winnerUser.losses
+      const wKey = `${match.id}:${winnerUser.id}`;
+      const alreadyInWinnerHistory = (winnerUser.matchHistory ?? []).some(
+        (m) => m.id === match.id || m.matchId === match.id
       );
-      winnerUser.matchHistory = [
-        {
-          id: match.id,
-          stakeETB: match.stakeETB,
-          opponentName: loserSeat.displayName,
-          result: 'win' as const,
-          payoutETB: match.winnerPayoutETB,
-          endedAt: Date.now(),
-        },
-        ...(winnerUser.matchHistory ?? []),
-      ].slice(0, 100);
-      this.ledger.unshift({
-        id: `led_${crypto.randomBytes(4).toString('hex')}`,
-        userId: winnerUser.id,
-        type: 'match_win',
-        amountETB: match.winnerPayoutETB,
-        description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (${feePct}% fee: ${match.commissionETB} ETB)`,
-        status: 'Credited',
-        createdAt: Date.now(),
-      });
+      if (!this.settledMatchUserKeys.has(wKey) && !alreadyInWinnerHistory) {
+        this.settledMatchUserKeys.add(wKey);
+        this.lockedMatchUserKeys.delete(wKey);
+        winnerSettled = true;
+        winnerUser.lockedStakeETB = Math.max(
+          0,
+          Math.round((winnerUser.lockedStakeETB - match.stakeETB) * 100) / 100
+        );
+        winnerUser.balanceETB =
+          Math.round((winnerUser.balanceETB + match.winnerPayoutETB) * 100) / 100;
+        winnerUser.wins += 1;
+        winnerUser.matchesPlayed += 1;
+        winnerUser.matchStats = this.computeMatchStats(
+          winnerUser.matchesPlayed,
+          winnerUser.wins,
+          winnerUser.losses
+        );
+        winnerUser.matchHistory = [
+          {
+            id: match.id,
+            matchId: match.id,
+            stakeETB: match.stakeETB,
+            stake: match.stakeETB,
+            opponentName: loserSeat.displayName,
+            opponent: loserSeat.displayName,
+            result: 'win' as const,
+            outcome: 'win' as const,
+            payoutETB: match.winnerPayoutETB,
+            payout: match.winnerPayoutETB,
+            fee: match.commissionETB,
+            endedAt: now,
+            timestamp: now,
+            ...(match.finishReason ? { finishReason: match.finishReason } : {}),
+          },
+          ...(winnerUser.matchHistory ?? []),
+        ].slice(0, 100);
+        this.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: winnerUser.id,
+          type: 'match_win',
+          amountETB: match.winnerPayoutETB,
+          description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (${feePct}% fee: ${match.commissionETB} ETB)`,
+          status: 'Credited',
+          createdAt: now,
+        });
+      }
     }
 
     if (loserUser && !loserUser.isBot) {
-      loserUser.lockedStakeETB = Math.max(0, loserUser.lockedStakeETB - match.stakeETB);
-      loserUser.losses += 1;
-      loserUser.matchesPlayed += 1;
-      loserUser.matchStats = this.computeMatchStats(
-        loserUser.matchesPlayed,
-        loserUser.wins,
-        loserUser.losses
+      const lKey = `${match.id}:${loserUser.id}`;
+      const alreadyInLoserHistory = (loserUser.matchHistory ?? []).some(
+        (m) => m.id === match.id || m.matchId === match.id
       );
-      loserUser.matchHistory = [
-        {
-          id: match.id,
-          stakeETB: match.stakeETB,
-          opponentName: winnerSeat.displayName,
-          result: 'loss' as const,
-          payoutETB: 0,
-          endedAt: Date.now(),
-        },
-        ...(loserUser.matchHistory ?? []),
-      ].slice(0, 100);
+      if (!this.settledMatchUserKeys.has(lKey) && !alreadyInLoserHistory) {
+        this.settledMatchUserKeys.add(lKey);
+        this.lockedMatchUserKeys.delete(lKey);
+        loserSettled = true;
+        loserUser.lockedStakeETB = Math.max(
+          0,
+          Math.round((loserUser.lockedStakeETB - match.stakeETB) * 100) / 100
+        );
+        loserUser.losses += 1;
+        loserUser.matchesPlayed += 1;
+        loserUser.matchStats = this.computeMatchStats(
+          loserUser.matchesPlayed,
+          loserUser.wins,
+          loserUser.losses
+        );
+        loserUser.matchHistory = [
+          {
+            id: match.id,
+            matchId: match.id,
+            stakeETB: match.stakeETB,
+            stake: match.stakeETB,
+            opponentName: winnerSeat.displayName,
+            opponent: winnerSeat.displayName,
+            result: 'loss' as const,
+            outcome: 'loss' as const,
+            payoutETB: 0,
+            payout: 0,
+            fee: match.commissionETB,
+            endedAt: now,
+            timestamp: now,
+            ...(match.finishReason ? { finishReason: match.finishReason } : {}),
+          },
+          ...(loserUser.matchHistory ?? []),
+        ].slice(0, 100);
+      }
     }
 
-    this.totalCommissionEarnedETB =
-      Math.round((this.totalCommissionEarnedETB + match.commissionETB) * 100) / 100;
-    this.completedMatchesCount += 1;
-    this.recentMatches.unshift({
-      id: match.id,
-      stakeETB: match.stakeETB,
-      poolETB: match.poolETB,
-      commissionETB: match.commissionETB,
-      winnerName: winnerSeat.displayName,
-      winnerColor,
-      endedAt: Date.now(),
-    });
+    if (!this.recentMatches.some((rm) => rm.id === match.id)) {
+      this.totalCommissionEarnedETB =
+        Math.round((this.totalCommissionEarnedETB + match.commissionETB) * 100) / 100;
+      this.completedMatchesCount += 1;
+      this.recentMatches.unshift({
+        id: match.id,
+        stakeETB: match.stakeETB,
+        poolETB: match.poolETB,
+        commissionETB: match.commissionETB,
+        winnerName: winnerSeat.displayName,
+        winnerColor,
+        endedAt: now,
+      });
+    }
+
+    return { winnerSettled, loserSettled };
   }
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
-import { toSafeArray } from '../services/dbMappers';
+import { normalizeUserMatchRecord, toSafeArray } from '../services/dbMappers';
 import { safeJson } from '../utils/safeFetch';
 
 interface MatchStatsProps {
@@ -49,13 +49,20 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
     return () => {
       cancelled = true;
     };
-  }, [authToken, user.id, user.matchesPlayed, user.authProvider]);
+  }, [authToken, user.id, user.matchesPlayed, user.wins, user.losses, user.matchHistory?.length, user.authProvider]);
 
   const metrics = useMemo(() => {
-    const history = toSafeArray<UserMatchRecord>(fetchedHistory ?? user.matchHistory).filter(
-      (item): item is UserMatchRecord => Boolean(item && typeof item === 'object')
-    );
-    const baseStats = fetchedStats ?? user.matchStats;
+    const userHistory = toSafeArray<unknown>(user.matchHistory)
+      .map((item, idx) => normalizeUserMatchRecord(item, idx))
+      .filter((item): item is UserMatchRecord => item !== null);
+    const apiHistory = toSafeArray<unknown>(fetchedHistory)
+      .map((item, idx) => normalizeUserMatchRecord(item, idx))
+      .filter((item): item is UserMatchRecord => item !== null);
+    const history = apiHistory.length >= userHistory.length && apiHistory.length > 0 ? apiHistory : userHistory;
+    const baseStats =
+      fetchedStats && (fetchedStats.totalGames ?? 0) >= (user.matchStats?.totalGames ?? 0)
+        ? fetchedStats
+        : user.matchStats;
 
     const historyWins = history.filter((m) => m?.result === 'win').length;
     const historyLosses = history.filter((m) => m?.result === 'loss').length;

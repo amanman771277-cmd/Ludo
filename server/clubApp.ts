@@ -7,16 +7,21 @@ import { analyzePaymentScreenshot } from './geminiOcr.ts';
 import { isSafeReceiptReference, uploadReceiptToCloudinary } from './cloudinary.ts';
 import {
   checkTxRefUsedInRtdb,
+  fetchRtdbMatchRawServer,
+  fetchRtdbUserAndLedger,
   fetchSystemConfigFromFirebase,
   findAndClaimSmsInRtdbForServerDeposit,
   ingestAndMatchSmsInRtdb,
   isRtdbBridgeReady,
+  lockMatchStakeAtomicallyInRtdb,
   NOT_FOUND_SMS_REASON,
+  patchUserFieldsInRtdb,
   persistDepositAndAuditInRtdb,
   persistWithdrawalAndLedgerInRtdb,
   reconcileDepositWithUnmatchedSmsInRtdb,
   reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
+  settleMatchAtomicallyInRtdb,
   syncServerUserStateToRtdb,
   syncSystemConfigToRtdb,
   upsertAndLoadTelegramUserInRtdb,
@@ -238,6 +243,109 @@ export function createClubServer(): ClubServerInstance {
     }
   };
 
+  const inFlightMatchRtdbOps = new Map<string, Promise<unknown>>();
+
+  const serializeMatchRtdbOp = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = inFlightMatchRtdbOps.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const wrapped = next.finally(() => {
+      if (inFlightMatchRtdbOps.get(key) === wrapped) {
+        inFlightMatchRtdbOps.delete(key);
+      }
+    });
+    inFlightMatchRtdbOps.set(key, wrapped);
+    return next;
+  };
+
+  const applyRtdbUserAndLedgerToStore = (
+    rtdbUser: UserProfile | null,
+    ledgerEntry: LedgerEntry | null
+  ) => {
+    if (!rtdbUser) return;
+    store.users.set(rtdbUser.id, rtdbUser);
+    if (ledgerEntry && !store.ledger.some((l) => l.id === ledgerEntry.id)) {
+      store.ledger.unshift(ledgerEntry);
+    }
+  };
+
+  const persistServerMatchLockToRtdb = (
+    user: UserProfile,
+    matchId: string,
+    stakeETB: number,
+    opponentName: string
+  ) => {
+    if (user.isBot || user.authProvider !== 'telegram' || !isRtdbBridgeReady()) return;
+    void serializeMatchRtdbOp(`${matchId}:${user.id}`, async () => {
+      const outcome = await lockMatchStakeAtomicallyInRtdb({
+        uid: user.id,
+        matchId,
+        stakeETB,
+        opponentName,
+      }).catch(() => null);
+      if (outcome?.ok && outcome.user) {
+        applyRtdbUserAndLedgerToStore(outcome.user, outcome.ledgerEntry);
+        sendToUser(user.id, 'wallet:updated', {
+          user: outcome.user,
+          ledger: store.getUserLedger(user.id),
+        });
+      }
+    });
+  };
+
+  const persistServerMatchSettlementToRtdb = (
+    match: MatchState,
+    winnerColor: PlayerSeatColor
+  ) => {
+    const winnerSeat = match.players[winnerColor];
+    const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
+    const loserSeat = match.players[loserColor];
+    const participants: Array<{ seat: typeof winnerSeat; oppName: string; won: boolean }> = [
+      { seat: winnerSeat, oppName: loserSeat.displayName, won: true },
+      { seat: loserSeat, oppName: winnerSeat.displayName, won: false },
+    ];
+
+    for (const p of participants) {
+      const u = store.users.get(p.seat.userId);
+      if (!u || u.isBot) continue;
+      if (u.authProvider === 'telegram' && isRtdbBridgeReady()) {
+        void serializeMatchRtdbOp(`${match.id}:${u.id}`, async () => {
+          const outcome = await settleMatchAtomicallyInRtdb({
+            uid: u.id,
+            matchId: match.id,
+            stakeETB: match.stakeETB,
+            won: p.won,
+            payoutETB: p.won ? match.winnerPayoutETB : 0,
+            commissionETB: match.commissionETB,
+            commissionRate: match.commissionRate ?? store.config.commissionRate,
+            opponentName: p.oppName,
+            winnerName: winnerSeat.displayName,
+            winnerColor,
+            finishReason: match.finishReason,
+          }).catch(() => null);
+          if (outcome?.ok && outcome.user) {
+            applyRtdbUserAndLedgerToStore(outcome.user, outcome.ledgerEntry);
+            sendToUser(u.id, 'wallet:updated', {
+              user: outcome.user,
+              ledger: store.getUserLedger(u.id),
+            });
+            broadcastLobbyState();
+            broadcastAdminDashboard();
+          } else {
+            sendToUser(u.id, 'wallet:updated', {
+              user: u,
+              ledger: store.getUserLedger(u.id),
+            });
+          }
+        });
+      } else {
+        sendToUser(u.id, 'wallet:updated', {
+          user: u,
+          ledger: store.getUserLedger(u.id),
+        });
+      }
+    }
+  };
+
   const maybeScheduleBotAction = (match: MatchState) => {
     if (match.phase !== 'ROLL') return;
     const activeSeat = match.players[match.currentTurn];
@@ -327,14 +435,7 @@ export function createClubServer(): ClubServerInstance {
       match.legalTokenIndices = [];
       match.updatedAt = now;
       store.recordMatchSettlement(match, color);
-      const redU = store.users.get(match.players.red.userId);
-      const yellowU = store.users.get(match.players.yellow.userId);
-      if (redU && !redU.isBot && redU.authProvider === 'telegram') {
-        void syncServerUserStateToRtdb(redU);
-      }
-      if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
-        void syncServerUserStateToRtdb(yellowU);
-      }
+      persistServerMatchSettlementToRtdb(match, color);
       broadcastMatchState(match);
       broadcastLobbyState();
       broadcastAdminDashboard();
@@ -482,14 +583,7 @@ export function createClubServer(): ClubServerInstance {
     });
     match.updatedAt = now;
     store.recordMatchSettlement(match, winnerColor);
-    const redU = store.users.get(match.players.red.userId);
-    const yellowU = store.users.get(match.players.yellow.userId);
-    if (redU && !redU.isBot && redU.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(redU);
-    }
-    if (yellowU && !yellowU.isBot && yellowU.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(yellowU);
-    }
+    persistServerMatchSettlementToRtdb(match, winnerColor);
     broadcastMatchState(match);
     broadcastLobbyState();
     broadcastAdminDashboard();
@@ -581,10 +675,10 @@ export function createClubServer(): ClubServerInstance {
 
     store.matches.set(match.id, match);
     if (!redUser.isBot && redUser.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(redUser);
+      persistServerMatchLockToRtdb(redUser, match.id, stakeETB, yellowUser.displayName);
     }
     if (!yellowUser.isBot && yellowUser.authProvider === 'telegram') {
-      void syncServerUserStateToRtdb(yellowUser);
+      persistServerMatchLockToRtdb(yellowUser, match.id, stakeETB, redUser.displayName);
     }
     broadcastMatchState(match);
     broadcastLobbyState();
@@ -814,28 +908,72 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
+    let responseUser = user;
+    const activeMatch = store.getActiveMatchForUser(user.id);
+
+    if (user.authProvider === 'telegram' && isRtdbBridgeReady() && !activeMatch) {
+      const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
+      if (fresh?.user) {
+        const refreshed: UserProfile = {
+          ...fresh.user,
+          authProvider: 'telegram',
+          telegramId: user.telegramId ?? fresh.user.id,
+          isAdmin: false,
+          online: true,
+        };
+        store.users.set(refreshed.id, refreshed);
+        for (const led of fresh.ledger) {
+          if (!store.ledger.some((l) => l.id === led.id)) {
+            store.ledger.push(led);
+          }
+        }
+        for (const dep of fresh.deposits) {
+          if (!store.deposits.some((d) => d.id === dep.id)) {
+            store.deposits.push(dep);
+          }
+        }
+        for (const wd of fresh.withdrawals) {
+          if (!store.withdrawals.some((w) => w.id === wd.id)) {
+            store.withdrawals.push(wd);
+          }
+        }
+        store.ledger.sort((a, b) => b.createdAt - a.createdAt);
+        store.deposits.sort((a, b) => b.createdAt - a.createdAt);
+        store.withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+        responseUser = refreshed;
+      }
+    }
+
     if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
-      if (user.currentTier !== requestedTier) {
-        user.currentTier = requestedTier;
-        if (user.authProvider === 'telegram') {
-          await syncServerUserStateToRtdb(user).catch(() => {});
+      if (responseUser.currentTier !== requestedTier) {
+        responseUser.currentTier = requestedTier;
+        if (responseUser.authProvider === 'telegram') {
+          await patchUserFieldsInRtdb(
+            responseUser.id,
+            { currentTier: requestedTier, online: true },
+            { currentTier: requestedTier, isOnline: true, online: true }
+          );
         }
         broadcastLobbyState();
       }
-    } else if (user.authProvider === 'telegram') {
-      user.online = true;
-      await syncServerUserStateToRtdb(user).catch(() => {});
+    } else if (responseUser.authProvider === 'telegram') {
+      responseUser.online = true;
+      await patchUserFieldsInRtdb(
+        responseUser.id,
+        { online: true },
+        { isOnline: true, online: true }
+      );
     }
-    const activeMatch = store.getActiveMatchForUser(user.id);
-    const notifications = store.consumeUserNotices(user.id);
+
+    const notifications = store.consumeUserNotices(responseUser.id);
     res.json({
-      user,
+      user: responseUser,
       config: store.config,
-      onlineInTier: store.getOnlinePlayersForTier(tier, user.id),
+      onlineInTier: store.getOnlinePlayersForTier(tier, responseUser.id),
       tierCounts: getTierOnlineCounts(),
-      ledger: store.getUserLedger(user.id),
-      deposits: store.getUserDeposits(user.id),
-      withdrawals: store.getUserWithdrawals(user.id),
+      ledger: store.getUserLedger(responseUser.id),
+      deposits: store.getUserDeposits(responseUser.id),
+      withdrawals: store.getUserWithdrawals(responseUser.id),
       activeMatch,
       notifications,
     });
@@ -993,7 +1131,7 @@ export function createClubServer(): ClubServerInstance {
       if (!sockets || sockets.size === 0) {
         user.online = false;
         if (user.authProvider === 'telegram') {
-          void syncServerUserStateToRtdb(user);
+          void patchUserFieldsInRtdb(user.id, { online: false }, { isOnline: false, online: false });
         }
       }
       broadcastLobbyState();
@@ -1069,7 +1207,11 @@ export function createClubServer(): ClubServerInstance {
     user.displayName = cleanName;
     user.handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'player'}`;
     if (user.authProvider === 'telegram') {
-      await syncServerUserStateToRtdb(user).catch(() => {});
+      await patchUserFieldsInRtdb(
+        user.id,
+        { displayName: user.displayName, handle: user.handle },
+        { displayName: user.displayName, handle: user.handle }
+      );
     }
     broadcastLobbyState();
     broadcastAdminDashboard();
@@ -1079,6 +1221,18 @@ export function createClubServer(): ClubServerInstance {
   app.get('/api/users/me/match-stats', async (req, res) => {
     const user = await resolveSessionUser(req, res);
     if (!user) return;
+    if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
+      const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
+      if (fresh?.user) {
+        const merged: UserProfile = {
+          ...fresh.user,
+          authProvider: 'telegram',
+          telegramId: user.telegramId ?? fresh.user.id,
+          isAdmin: false,
+        };
+        store.users.set(user.id, merged);
+      }
+    }
     const stats = store.getUserMatchStatistics(user.id);
     res.json({
       userId: user.id,
@@ -1167,12 +1321,293 @@ export function createClubServer(): ClubServerInstance {
     };
 
     if (user.authProvider === 'telegram') {
-      await syncServerUserStateToRtdb(user).catch(() => {});
+      await patchUserFieldsInRtdb(user.id, { payoutSettings: user.payoutSettings });
     }
 
     broadcastLobbyState();
     broadcastAdminDashboard();
     res.json({ user });
+  });
+
+  // --- Atomic Stake Lock & Match Settlement (Authenticated, Idempotent) ---
+  app.post('/api/matches/stake-lock', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+
+    const body = (req.body ?? {}) as {
+      matchId?: string;
+      stakeETB?: number;
+      opponentName?: string;
+    };
+    const matchId = typeof body.matchId === 'string' ? body.matchId.trim().slice(0, 80) : '';
+    const stakeETB = Number(body.stakeETB);
+    const opponentName =
+      typeof body.opponentName === 'string' && body.opponentName.trim().length > 0
+        ? body.opponentName.trim().slice(0, 60)
+        : 'Addis Club Bot';
+
+    if (!matchId || !/^[a-zA-Z0-9_-]{4,80}$/.test(matchId)) {
+      res.status(400).json({ error: 'Valid matchId is required.' });
+      return;
+    }
+
+    const serverMatch = store.matches.get(matchId);
+    if (serverMatch) {
+      if (!getSeatColorForUser(serverMatch, user.id)) {
+        res.status(403).json({ error: 'Not a participant in this match.' });
+        return;
+      }
+      if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
+        const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
+          lockMatchStakeAtomicallyInRtdb({
+            uid: user.id,
+            matchId,
+            stakeETB: serverMatch.stakeETB,
+            opponentName,
+          })
+        );
+        if (result.user) {
+          applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
+        }
+        res.json({
+          user: result.user ?? store.users.get(user.id) ?? user,
+          ledger: store.getUserLedger(user.id),
+          locked: result.locked,
+          duplicate: result.duplicate,
+        });
+        return;
+      }
+      res.json({
+        user,
+        ledger: store.getUserLedger(user.id),
+        locked: false,
+        duplicate: true,
+      });
+      return;
+    }
+
+    if (!Number.isFinite(stakeETB) || stakeETB <= 0 || !store.config.stakeTiers.includes(stakeETB)) {
+      res.status(400).json({ error: 'Invalid match stake tier.' });
+      return;
+    }
+
+    if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
+      const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
+        lockMatchStakeAtomicallyInRtdb({
+          uid: user.id,
+          matchId,
+          stakeETB,
+          opponentName,
+        })
+      );
+      if (result.user) {
+        applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
+      }
+      if (!result.ok && !result.duplicate) {
+        res.status(400).json({
+          error: 'Insufficient available balance to lock match stake.',
+          user: result.user ?? user,
+          ledger: store.getUserLedger(user.id),
+        });
+        return;
+      }
+      broadcastLobbyState();
+      res.json({
+        user: result.user ?? user,
+        ledger: store.getUserLedger(user.id),
+        locked: result.locked,
+        duplicate: result.duplicate,
+      });
+      return;
+    }
+
+    const memResult = store.lockMatchStakeForUser({
+      userId: user.id,
+      matchId,
+      stakeETB,
+      opponentName,
+    });
+    if (!memResult.locked && !memResult.duplicate) {
+      res.status(400).json({ error: 'Insufficient available balance to lock match stake.' });
+      return;
+    }
+    broadcastLobbyState();
+    res.json({
+      user: store.users.get(user.id) ?? user,
+      ledger: store.getUserLedger(user.id),
+      locked: memResult.locked,
+      duplicate: memResult.duplicate,
+    });
+  });
+
+  app.post('/api/matches/settle', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    await syncServerConfigFromFirebase();
+
+    const body = (req.body ?? {}) as {
+      matchId?: string;
+      stakeETB?: number;
+      won?: boolean;
+      opponentName?: string;
+      winnerColor?: PlayerSeatColor;
+      finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
+    };
+    const matchId = typeof body.matchId === 'string' ? body.matchId.trim().slice(0, 80) : '';
+    if (!matchId || !/^[a-zA-Z0-9_-]{4,80}$/.test(matchId)) {
+      res.status(400).json({ error: 'Valid matchId is required.' });
+      return;
+    }
+
+    let stakeETB = Number(body.stakeETB);
+    let won = Boolean(body.won);
+    let opponentName =
+      typeof body.opponentName === 'string' && body.opponentName.trim().length > 0
+        ? body.opponentName.trim().slice(0, 60)
+        : 'Addis Club Bot';
+    let winnerColor: PlayerSeatColor = body.winnerColor === 'yellow' ? 'yellow' : 'red';
+    let finishReason: 'home' | 'forfeit' | 'disconnect_timeout' | undefined =
+      body.finishReason === 'home' ||
+      body.finishReason === 'forfeit' ||
+      body.finishReason === 'disconnect_timeout'
+        ? body.finishReason
+        : undefined;
+    let winnerName = won ? user.displayName : opponentName;
+
+    const serverMatch = store.matches.get(matchId);
+    if (serverMatch) {
+      const seatColor = getSeatColorForUser(serverMatch, user.id);
+      if (!seatColor) {
+        res.status(403).json({ error: 'Not a participant in this match.' });
+        return;
+      }
+      if (serverMatch.phase !== 'FINISHED' || !serverMatch.winner) {
+        res.status(400).json({ error: 'Match is not finished yet.' });
+        return;
+      }
+      const oppColor: PlayerSeatColor = seatColor === 'red' ? 'yellow' : 'red';
+      stakeETB = serverMatch.stakeETB;
+      winnerColor = serverMatch.winner;
+      won = serverMatch.winner === seatColor;
+      opponentName = serverMatch.players[oppColor].displayName;
+      winnerName = serverMatch.players[serverMatch.winner].displayName;
+      finishReason = serverMatch.finishReason;
+    } else if (isRtdbBridgeReady()) {
+      const rtdbMatch = await fetchRtdbMatchRawServer(matchId);
+      if (rtdbMatch) {
+        const players = (rtdbMatch.players ?? {}) as Record<
+          string,
+          { userId?: string; displayName?: string } | undefined
+        >;
+        const redUid = String(players.red?.userId ?? '');
+        const yellowUid = String(players.yellow?.userId ?? '');
+        const seatColor: PlayerSeatColor | null =
+          redUid === user.id ? 'red' : yellowUid === user.id ? 'yellow' : null;
+        if (!seatColor) {
+          res.status(403).json({ error: 'Not a participant in this match.' });
+          return;
+        }
+        const rtdbWinner =
+          rtdbMatch.winner === 'red' || rtdbMatch.winner === 'yellow' ? rtdbMatch.winner : null;
+        if (rtdbMatch.phase !== 'FINISHED' || !rtdbWinner) {
+          res.status(400).json({ error: 'Match is not finished yet.' });
+          return;
+        }
+        const oppColor: PlayerSeatColor = seatColor === 'red' ? 'yellow' : 'red';
+        stakeETB = Number(rtdbMatch.stakeETB ?? stakeETB);
+        winnerColor = rtdbWinner;
+        won = rtdbWinner === seatColor;
+        opponentName = String(players[oppColor]?.displayName ?? opponentName).slice(0, 60);
+        winnerName = String(players[rtdbWinner]?.displayName ?? winnerName).slice(0, 60);
+        finishReason =
+          rtdbMatch.finishReason === 'home' ||
+          rtdbMatch.finishReason === 'forfeit' ||
+          rtdbMatch.finishReason === 'disconnect_timeout'
+            ? rtdbMatch.finishReason
+            : finishReason;
+      } else if (!Number.isFinite(stakeETB) || !store.config.stakeTiers.includes(stakeETB)) {
+        res.status(400).json({ error: 'Invalid match stake tier.' });
+        return;
+      }
+    } else if (!Number.isFinite(stakeETB) || !store.config.stakeTiers.includes(stakeETB)) {
+      res.status(400).json({ error: 'Invalid match stake tier.' });
+      return;
+    }
+
+    const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
+
+    if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
+      const result = await serializeMatchRtdbOp(`${matchId}:${user.id}`, async () =>
+        settleMatchAtomicallyInRtdb({
+          uid: user.id,
+          matchId,
+          stakeETB: economics.stakeETB,
+          won,
+          payoutETB: won ? economics.winnerPayoutETB : 0,
+          commissionETB: economics.commissionETB,
+          commissionRate: economics.commissionRate,
+          opponentName,
+          winnerName,
+          winnerColor,
+          finishReason,
+        })
+      );
+
+      if (result.user) {
+        applyRtdbUserAndLedgerToStore(result.user, result.ledgerEntry);
+      }
+      if (!serverMatch && result.settled) {
+        store.totalCommissionEarnedETB =
+          Math.round((store.totalCommissionEarnedETB + economics.commissionETB) * 100) / 100;
+        store.completedMatchesCount += 1;
+        if (!store.recentMatches.some((rm) => rm.id === matchId)) {
+          store.recentMatches.unshift({
+            id: matchId,
+            stakeETB: economics.stakeETB,
+            poolETB: economics.poolETB,
+            commissionETB: economics.commissionETB,
+            winnerName,
+            winnerColor,
+            endedAt: Date.now(),
+          });
+        }
+      }
+
+      broadcastLobbyState();
+      broadcastAdminDashboard();
+      res.json({
+        user: result.user ?? store.users.get(user.id) ?? user,
+        ledger: store.getUserLedger(user.id),
+        settled: result.settled,
+        duplicate: result.duplicate,
+      });
+      return;
+    }
+
+    const memOutcome = serverMatch
+      ? {
+          settled: false,
+          duplicate: true,
+        }
+      : store.settleSinglePlayerMatch({
+          userId: user.id,
+          matchId,
+          stakeETB: economics.stakeETB,
+          won,
+          opponentName,
+          winnerName,
+          winnerColor,
+          finishReason,
+        });
+
+    broadcastLobbyState();
+    broadcastAdminDashboard();
+    res.json({
+      user: store.users.get(user.id) ?? user,
+      ledger: store.getUserLedger(user.id),
+      settled: memOutcome.settled,
+      duplicate: memOutcome.duplicate,
+    });
   });
 
   // --- Match State & Action REST Fallbacks (Authenticated) ---
@@ -2726,7 +3161,7 @@ export function createClubServer(): ClubServerInstance {
                 if (u && !u.isBot) {
                   u.online = false;
                   if (u.authProvider === 'telegram') {
-                    void syncServerUserStateToRtdb(u);
+                    void patchUserFieldsInRtdb(u.id, { online: false }, { isOnline: false, online: false });
                   }
                 }
               }
@@ -2758,7 +3193,11 @@ export function createClubServer(): ClubServerInstance {
                 if (sender) {
                   sender.currentTier = tier;
                   if (sender.authProvider === 'telegram') {
-                    void syncServerUserStateToRtdb(sender);
+                    void patchUserFieldsInRtdb(
+                      sender.id,
+                      { currentTier: tier },
+                      { currentTier: tier }
+                    );
                   }
                   broadcastLobbyState();
                 }
@@ -2966,7 +3405,7 @@ export function createClubServer(): ClubServerInstance {
             if (user && !user.isBot) {
               user.online = false;
               if (user.authProvider === 'telegram') {
-                void syncServerUserStateToRtdb(user);
+                void patchUserFieldsInRtdb(user.id, { online: false }, { isOnline: false, online: false });
               }
             }
             const activeMatch = store.getActiveMatchForUser(meta.userId);

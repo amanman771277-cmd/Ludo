@@ -9,11 +9,14 @@ import {
   verifyDepositMatch,
   type NormalizedStoredSmsRecord,
 } from '../src/shared/smsParser.ts';
+import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import type {
   DepositAuditLogEntry,
   DepositRecord,
   LedgerEntry,
+  PlayerSeatColor,
   SmsLogRecord,
+  UserMatchRecord,
   UserProfile,
   WithdrawalRequest,
 } from '../src/shared/types.ts';
@@ -1877,12 +1880,105 @@ export async function syncSystemConfigToRtdb(config: {
   }
 }
 
+function toSafeArrayServer<T>(val: unknown): T[] {
+  if (Array.isArray(val)) {
+    return val.filter((item): item is T => item !== undefined && item !== null);
+  }
+  if (val && typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>);
+    entries.sort(([a], [b]) => {
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return a.localeCompare(b);
+    });
+    return entries
+      .map(([, v]) => v)
+      .filter((item): item is T => item !== undefined && item !== null);
+  }
+  return [];
+}
+
+function normalizeUserMatchRecordServer(raw: unknown, fallbackIndex = 0): UserMatchRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const endedAtRaw = Number(d.endedAt ?? d.endedAtMs ?? d.timestamp ?? Date.now());
+  const endedAt = Number.isFinite(endedAtRaw) && endedAtRaw > 0 ? endedAtRaw : Date.now();
+  const rawId =
+    typeof d.id === 'string' && d.id.trim().length > 0
+      ? d.id.trim()
+      : typeof d.matchId === 'string' && d.matchId.trim().length > 0
+        ? d.matchId.trim()
+        : '';
+  const id = rawId || `match_${endedAt}_${fallbackIndex}`;
+  const stakeRaw = Number(d.stakeETB ?? d.stake ?? 0);
+  const stakeETB = Number.isFinite(stakeRaw) ? stakeRaw : 0;
+  const payoutRaw = Number(d.payoutETB ?? d.payout ?? 0);
+  const payoutETB = Number.isFinite(payoutRaw) ? payoutRaw : 0;
+  const feeRaw = Number(d.fee ?? d.commissionETB ?? 0);
+  const fee = Number.isFinite(feeRaw) ? feeRaw : undefined;
+  const opponentName =
+    typeof d.opponentName === 'string' && d.opponentName.trim().length > 0
+      ? d.opponentName
+      : typeof d.opponent === 'string' && d.opponent.trim().length > 0
+        ? d.opponent
+        : 'Opponent';
+  const result: 'win' | 'loss' = d.result === 'win' || d.outcome === 'win' ? 'win' : 'loss';
+  const finishReason =
+    d.finishReason === 'home' ||
+    d.finishReason === 'forfeit' ||
+    d.finishReason === 'disconnect_timeout'
+      ? d.finishReason
+      : undefined;
+  return {
+    id,
+    matchId: id,
+    stakeETB,
+    stake: stakeETB,
+    opponentName,
+    opponent: opponentName,
+    result,
+    outcome: result,
+    payoutETB,
+    payout: payoutETB,
+    ...(fee !== undefined ? { fee } : {}),
+    endedAt,
+    timestamp: endedAt,
+    ...(finishReason ? { finishReason } : {}),
+  };
+}
+
+function computeMatchStatsServer(totalGames: number, wins: number, losses: number) {
+  const winPercentage = totalGames > 0 ? Math.round((wins / totalGames) * 1000) / 10 : 0;
+  return { totalGames, wins, losses, winPercentage };
+}
+
 function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>): UserProfile {
-  const wins = Number(data.wins ?? 0) || 0;
-  const losses = Number(data.losses ?? 0) || 0;
-  const matchesPlayed = Number(data.matchesPlayed ?? wins + losses) || wins + losses;
-  const winPercentage =
-    matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 1000) / 10 : 0;
+  const matchHistory = toSafeArrayServer<unknown>(data.matchHistory)
+    .map((item, idx) => normalizeUserMatchRecordServer(item, idx))
+    .filter((item): item is UserMatchRecord => item !== null);
+  const historyWins = matchHistory.filter((m) => m.result === 'win').length;
+  const historyLosses = matchHistory.filter((m) => m.result === 'loss').length;
+  const rawWins = Number(data.wins ?? 0) || 0;
+  const rawLosses = Number(data.losses ?? 0) || 0;
+  const rawMatchesPlayed = Number(data.matchesPlayed ?? rawWins + rawLosses) || rawWins + rawLosses;
+  const wins = rawMatchesPlayed === 0 && matchHistory.length > 0 ? historyWins : rawWins;
+  const losses = rawMatchesPlayed === 0 && matchHistory.length > 0 ? historyLosses : rawLosses;
+  const matchesPlayed =
+    rawMatchesPlayed === 0 && matchHistory.length > 0 ? matchHistory.length : rawMatchesPlayed;
+  const rawStats = data.matchStats as UserProfile['matchStats'] | undefined;
+  const matchStats =
+    rawStats && typeof rawStats === 'object' && Number(rawStats.totalGames ?? 0) >= matchesPlayed
+      ? {
+          totalGames: Number(rawStats.totalGames ?? matchesPlayed),
+          wins: Number(rawStats.wins ?? wins),
+          losses: Number(rawStats.losses ?? losses),
+          winPercentage: Number(
+            rawStats.winPercentage ??
+              (matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 1000) / 10 : 0)
+          ),
+        }
+      : computeMatchStatsServer(matchesPlayed, wins, losses);
 
   return {
     id: String(data.id ?? uid),
@@ -1922,13 +2018,8 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
     wins,
     losses,
     matchesPlayed,
-    matchStats:
-      data.matchStats && typeof data.matchStats === 'object'
-        ? (data.matchStats as UserProfile['matchStats'])
-        : { totalGames: matchesPlayed, wins, losses, winPercentage },
-    matchHistory: Array.isArray(data.matchHistory)
-      ? (data.matchHistory as UserProfile['matchHistory'])
-      : [],
+    matchStats,
+    matchHistory,
     ...(data.payoutSettings && typeof data.payoutSettings === 'object'
       ? { payoutSettings: data.payoutSettings as UserProfile['payoutSettings'] }
       : {}),
@@ -2353,5 +2444,407 @@ export async function persistWithdrawalAndLedgerInRtdb(params: {
   }
 
   await rtdbPatch('', updates).catch(() => {});
+}
+
+export async function patchUserFieldsInRtdb(
+  uid: string,
+  userFields: Record<string, unknown>,
+  lobbyFields?: Record<string, unknown>
+): Promise<void> {
+  if (!isRtdbBridgeReady() || !uid) return;
+  const nowMs = Date.now();
+  const updates: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(userFields)) {
+    updates[`users/${uid}/${k}`] = v;
+  }
+  updates[`users/${uid}/updatedAt`] = nowMs;
+  if (lobbyFields) {
+    for (const [k, v] of Object.entries(lobbyFields)) {
+      updates[`lobbyPresence/${uid}/${k}`] = v;
+    }
+    updates[`lobbyPresence/${uid}/lastActiveAtMs`] = nowMs;
+    updates[`lobbyPresence/${uid}/updatedAt`] = nowMs;
+  }
+  await rtdbPatch('', updates).catch(() => {});
+}
+
+export async function fetchRtdbUserAndLedger(uid: string): Promise<{
+  user: UserProfile | null;
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRequest[];
+  ledger: LedgerEntry[];
+} | null> {
+  if (!isRtdbBridgeReady() || !uid) return null;
+  const [userRes, depositsRes, withdrawalsRes, ledgerRes] = await Promise.all([
+    rtdbGetWithEtag<Record<string, unknown>>(`users/${uid}`),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('deposits', 'userId', uid),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('withdrawals', 'userId', uid),
+    rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('ledger', 'userId', uid),
+  ]);
+  if (!userRes.ok) return null;
+  const user = userRes.data ? mapRtdbRecordToUserProfile(uid, userRes.data) : null;
+  const deposits =
+    depositsRes.ok && depositsRes.data
+      ? Object.entries(depositsRes.data).map(([id, d]) => mapRtdbRecordToDeposit(id, d))
+      : [];
+  const withdrawals =
+    withdrawalsRes.ok && withdrawalsRes.data
+      ? Object.entries(withdrawalsRes.data).map(([id, w]) => mapRtdbRecordToWithdrawal(id, w))
+      : [];
+  const ledger =
+    ledgerRes.ok && ledgerRes.data
+      ? Object.entries(ledgerRes.data).map(([id, l]) => mapRtdbRecordToLedger(id, l))
+      : [];
+  return {
+    user,
+    deposits: deposits.sort((a, b) => b.createdAt - a.createdAt),
+    withdrawals: withdrawals.sort((a, b) => b.createdAt - a.createdAt),
+    ledger: ledger.sort((a, b) => b.createdAt - a.createdAt),
+  };
+}
+
+export async function fetchRtdbMatchRawServer(
+  matchId: string
+): Promise<Record<string, unknown> | null> {
+  if (!isRtdbBridgeReady() || !matchId) return null;
+  const res = await rtdbGetWithEtag<Record<string, unknown>>(`matches/${matchId}`).catch(() => null);
+  return res?.ok && res.data ? res.data : null;
+}
+
+export async function lockMatchStakeAtomicallyInRtdb(input: {
+  uid: string;
+  matchId: string;
+  stakeETB: number;
+  opponentName: string;
+}): Promise<{
+  ok: boolean;
+  locked: boolean;
+  duplicate: boolean;
+  user: UserProfile | null;
+  ledgerEntry: LedgerEntry | null;
+}> {
+  if (!isRtdbBridgeReady() || !input.uid || !input.matchId) {
+    return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+  }
+
+  const nowMs = Date.now();
+  const ledId = makeServerId('led');
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const userRes = await rtdbGetWithEtag<Record<string, unknown>>(`users/${input.uid}`);
+    if (!userRes.ok || !userRes.data) {
+      return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+    }
+
+    const d = userRes.data;
+    const existingHistory = toSafeArrayServer<unknown>(d.matchHistory)
+      .map((item, idx) => normalizeUserMatchRecordServer(item, idx))
+      .filter((item): item is UserMatchRecord => item !== null);
+    const settledMap =
+      d.settledMatchIds && typeof d.settledMatchIds === 'object'
+        ? (d.settledMatchIds as Record<string, unknown>)
+        : {};
+    const lockedMap =
+      d.lockedMatchIds && typeof d.lockedMatchIds === 'object'
+        ? { ...(d.lockedMatchIds as Record<string, unknown>) }
+        : {};
+
+    if (
+      settledMap[input.matchId] ||
+      lockedMap[input.matchId] ||
+      existingHistory.some((m) => m.id === input.matchId || m.matchId === input.matchId)
+    ) {
+      return {
+        ok: true,
+        locked: false,
+        duplicate: true,
+        user: mapRtdbRecordToUserProfile(input.uid, d),
+        ledgerEntry: null,
+      };
+    }
+
+    const curBal = Number(d.balanceETB ?? 0) || 0;
+    const curStake = Number(d.lockedStakeETB ?? 0) || 0;
+    if (curBal < input.stakeETB) {
+      return {
+        ok: false,
+        locked: false,
+        duplicate: false,
+        user: mapRtdbRecordToUserProfile(input.uid, d),
+        ledgerEntry: null,
+      };
+    }
+
+    const nextBal = Math.round((curBal - input.stakeETB) * 100) / 100;
+    const nextStake = Math.round((curStake + input.stakeETB) * 100) / 100;
+    lockedMap[input.matchId] = { stakeETB: input.stakeETB, lockedAtMs: nowMs };
+
+    const nextUserPayload: Record<string, unknown> = {
+      ...d,
+      balanceETB: nextBal,
+      lockedStakeETB: nextStake,
+      lockedMatchIds: lockedMap,
+      updatedAt: nowMs,
+    };
+
+    const putRes = await rtdbPutIfMatch(`users/${input.uid}`, nextUserPayload, userRes.etag);
+    if (putRes.status === 412) continue;
+    if (!putRes.ok) {
+      return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+    }
+
+    const ledgerEntry: LedgerEntry = {
+      id: ledId,
+      userId: input.uid,
+      type: 'stake_lock',
+      amountETB: -input.stakeETB,
+      description: `Escrowed stake for ${input.stakeETB} ETB match vs ${input.opponentName}`.slice(
+        0,
+        240
+      ),
+      status: 'Locked',
+      createdAt: nowMs,
+    };
+
+    await rtdbPatch('', {
+      [`ledger/${ledId}`]: {
+        ...ledgerEntry,
+        createdAtMs: nowMs,
+        updatedAt: nowMs,
+      },
+      [`lobbyPresence/${input.uid}/balanceETB`]: nextBal,
+      [`lobbyPresence/${input.uid}/lastActiveAtMs`]: nowMs,
+      [`lobbyPresence/${input.uid}/updatedAt`]: nowMs,
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      locked: true,
+      duplicate: false,
+      user: mapRtdbRecordToUserProfile(input.uid, nextUserPayload),
+      ledgerEntry,
+    };
+  }
+
+  return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+}
+
+export async function settleMatchAtomicallyInRtdb(input: {
+  uid: string;
+  matchId: string;
+  stakeETB: number;
+  won: boolean;
+  payoutETB: number;
+  commissionETB: number;
+  commissionRate?: number;
+  opponentName: string;
+  winnerName: string;
+  winnerColor: PlayerSeatColor;
+  finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
+}): Promise<{
+  ok: boolean;
+  settled: boolean;
+  duplicate: boolean;
+  user: UserProfile | null;
+  ledgerEntry: LedgerEntry | null;
+}> {
+  if (!isRtdbBridgeReady() || !input.uid || !input.matchId) {
+    return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+  }
+
+  const nowMs = Date.now();
+  const ledId = makeServerId('led');
+  const rmId = `rm_${input.matchId}`;
+  const feePct = getMatchCommissionPercent({
+    poolETB: input.stakeETB * 2,
+    commissionETB: input.commissionETB,
+    commissionRate: input.commissionRate,
+  });
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const userRes = await rtdbGetWithEtag<Record<string, unknown>>(`users/${input.uid}`);
+    if (!userRes.ok || !userRes.data) {
+      return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+    }
+
+    const d = userRes.data;
+    const existingHistory = toSafeArrayServer<unknown>(d.matchHistory)
+      .map((item, idx) => normalizeUserMatchRecordServer(item, idx))
+      .filter((item): item is UserMatchRecord => item !== null);
+    const settledMap =
+      d.settledMatchIds && typeof d.settledMatchIds === 'object'
+        ? { ...(d.settledMatchIds as Record<string, unknown>) }
+        : {};
+    const lockedMap =
+      d.lockedMatchIds && typeof d.lockedMatchIds === 'object'
+        ? { ...(d.lockedMatchIds as Record<string, unknown>) }
+        : {};
+
+    if (
+      settledMap[input.matchId] ||
+      existingHistory.some((m) => m.id === input.matchId || m.matchId === input.matchId)
+    ) {
+      return {
+        ok: true,
+        settled: false,
+        duplicate: true,
+        user: mapRtdbRecordToUserProfile(input.uid, d),
+        ledgerEntry: null,
+      };
+    }
+
+    const curBal = Number(d.balanceETB ?? 0) || 0;
+    const curStake = Number(d.lockedStakeETB ?? 0) || 0;
+    const wasMatchLocked = Boolean(lockedMap[input.matchId]) || curStake >= input.stakeETB;
+
+    if (!wasMatchLocked && curBal < input.stakeETB && input.won) {
+      return {
+        ok: false,
+        settled: false,
+        duplicate: false,
+        user: mapRtdbRecordToUserProfile(input.uid, d),
+        ledgerEntry: null,
+      };
+    }
+
+    let baseBal = curBal;
+    let nextStake = curStake;
+    if (wasMatchLocked) {
+      nextStake = Math.max(0, Math.round((curStake - input.stakeETB) * 100) / 100);
+    } else {
+      const stakeToDeduct = Math.min(curBal, input.stakeETB);
+      baseBal = Math.max(0, Math.round((curBal - stakeToDeduct) * 100) / 100);
+    }
+
+    const payoutAmount = input.won ? input.payoutETB : 0;
+    const nextBal = input.won ? Math.round((baseBal + payoutAmount) * 100) / 100 : baseBal;
+    const nextWins = (Number(d.wins ?? 0) || 0) + (input.won ? 1 : 0);
+    const nextLosses = (Number(d.losses ?? 0) || 0) + (input.won ? 0 : 1);
+    const nextPlayed = Math.max(
+      (Number(d.matchesPlayed ?? 0) || 0) + 1,
+      nextWins + nextLosses
+    );
+    const result: 'win' | 'loss' = input.won ? 'win' : 'loss';
+    const nextHistory: UserMatchRecord[] = [
+      {
+        id: input.matchId,
+        matchId: input.matchId,
+        stakeETB: input.stakeETB,
+        stake: input.stakeETB,
+        opponentName: input.opponentName,
+        opponent: input.opponentName,
+        result,
+        outcome: result,
+        payoutETB: payoutAmount,
+        payout: payoutAmount,
+        fee: input.commissionETB,
+        endedAt: nowMs,
+        timestamp: nowMs,
+        ...(input.finishReason ? { finishReason: input.finishReason } : {}),
+      },
+      ...existingHistory,
+    ].slice(0, 100);
+
+    delete lockedMap[input.matchId];
+    settledMap[input.matchId] = nowMs;
+    const prunedSettledMap = Object.fromEntries(Object.entries(settledMap).slice(-60));
+
+    const nextUserPayload: Record<string, unknown> = {
+      ...d,
+      balanceETB: nextBal,
+      lockedStakeETB: nextStake,
+      lockedMatchIds: lockedMap,
+      settledMatchIds: prunedSettledMap,
+      wins: nextWins,
+      losses: nextLosses,
+      matchesPlayed: nextPlayed,
+      matchStats: computeMatchStatsServer(nextPlayed, nextWins, nextLosses),
+      matchHistory: nextHistory,
+      updatedAt: nowMs,
+    };
+
+    const putRes = await rtdbPutIfMatch(`users/${input.uid}`, nextUserPayload, userRes.etag);
+    if (putRes.status === 412) continue;
+    if (!putRes.ok) {
+      return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+    }
+
+    let ledgerEntry: LedgerEntry | null = null;
+    const updates: Record<string, unknown> = {
+      [`lobbyPresence/${input.uid}/balanceETB`]: nextBal,
+      [`lobbyPresence/${input.uid}/wins`]: nextWins,
+      [`lobbyPresence/${input.uid}/lastActiveAtMs`]: nowMs,
+      [`lobbyPresence/${input.uid}/updatedAt`]: nowMs,
+    };
+
+    if (input.won) {
+      ledgerEntry = {
+        id: ledId,
+        userId: input.uid,
+        type: 'match_win',
+        amountETB: payoutAmount,
+        description: `Won ${input.stakeETB} ETB match vs ${input.opponentName} (${feePct}% fee: ${input.commissionETB} ETB)`.slice(
+          0,
+          240
+        ),
+        status: 'Credited',
+        createdAt: nowMs,
+      };
+      updates[`ledger/${ledId}`] = {
+        ...ledgerEntry,
+        createdAtMs: nowMs,
+        updatedAt: nowMs,
+      };
+    }
+
+    const recentMatchRes = await rtdbGetWithEtag<Record<string, unknown>>(
+      `recentMatches/${rmId}`
+    ).catch(() => null);
+    if (!recentMatchRes || !recentMatchRes.data) {
+      updates[`recentMatches/${rmId}`] = {
+        id: rmId,
+        matchId: input.matchId,
+        stakeETB: input.stakeETB,
+        poolETB: input.stakeETB * 2,
+        commissionETB: input.commissionETB,
+        winnerName: input.winnerName.slice(0, 60),
+        winnerColor: input.winnerColor,
+        endedAtMs: nowMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+    }
+
+    await rtdbPatch('', updates).catch(() => {});
+
+    if (input.won) {
+      for (let sAttempt = 0; sAttempt < 4; sAttempt++) {
+        const clubRes = await rtdbGetWithEtag<Record<string, unknown>>('systemSettings/club');
+        if (!clubRes.ok || !clubRes.data) break;
+        const nextClub = {
+          ...clubRes.data,
+          totalCommissionEarnedETB:
+            Math.round(
+              ((Number(clubRes.data.totalCommissionEarnedETB ?? 0) || 0) + input.commissionETB) *
+                100
+            ) / 100,
+          completedMatchesCount: (Number(clubRes.data.completedMatchesCount ?? 0) || 0) + 1,
+          updatedAt: nowMs,
+        };
+        const clubPut = await rtdbPutIfMatch('systemSettings/club', nextClub, clubRes.etag);
+        if (clubPut.status !== 412) break;
+      }
+    }
+
+    return {
+      ok: true,
+      settled: true,
+      duplicate: false,
+      user: mapRtdbRecordToUserProfile(input.uid, nextUserPayload),
+      ledgerEntry,
+    };
+  }
+
+  return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
 }
 

@@ -1116,10 +1116,10 @@ export default function App() {
     };
   }, [user?.id, user?.authProvider, withdrawals, showToast]);
 
-  // Persist match stake locks and match settlements into Firestore for Google-authenticated players
+  // Persist match stake locks and match settlements into Firebase (Google) or server/RTDB (Telegram/Local)
   useEffect(() => {
     const u = userRef.current;
-    if (!activeMatch || !u || u.authProvider !== 'google') return;
+    if (!activeMatch || !u) return;
 
     const isRed = activeMatch.players.red.userId === u.id;
     const isYellow = activeMatch.players.yellow.userId === u.id;
@@ -1135,14 +1135,52 @@ export default function App() {
       !hasSessionMatchFlag('addis_ludo_locked', activeMatch.id)
     ) {
       lockedMatchIdsRef.current.add(activeMatch.id);
-      markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
-      if (u.lockedStakeETB < activeMatch.stakeETB) {
+      if (u.authProvider === 'google') {
+        markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
         const lockPromise = syncMatchStakeLockInFirestore(
           u.id,
           activeMatch.stakeETB,
-          opponentName
-        ).catch(() => {});
+          opponentName,
+          activeMatch.id
+        ).catch(() => {
+          lockedMatchIdsRef.current.delete(activeMatch.id);
+        });
         lockPromisesRef.current.set(activeMatch.id, lockPromise);
+      } else if (authTokenRef.current) {
+        const token = authTokenRef.current;
+        const lockPromise = fetch('/api/matches/stake-lock', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            matchId: activeMatch.id,
+            stakeETB: activeMatch.stakeETB,
+            opponentName,
+          }),
+        })
+          .then(async (res) => {
+            if (!res.ok || !mountedRef.current) return;
+            markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
+            const data = await safeJson<{
+              user?: UserProfile;
+              ledger?: LedgerEntry[];
+            }>(res);
+            if (!mountedRef.current || !data) return;
+            if (data.user && userRef.current?.id === data.user.id) {
+              setUser(data.user);
+            }
+            if (Array.isArray(data.ledger)) {
+              setLedger(toSafeArray<LedgerEntry>(data.ledger));
+            }
+          })
+          .catch(() => {
+            lockedMatchIdsRef.current.delete(activeMatch.id);
+          });
+        lockPromisesRef.current.set(activeMatch.id, lockPromise);
+      } else {
+        lockedMatchIdsRef.current.delete(activeMatch.id);
       }
     }
 
@@ -1153,7 +1191,6 @@ export default function App() {
       !hasSessionMatchFlag('addis_ludo_settled', activeMatch.id)
     ) {
       settledMatchIdsRef.current.add(activeMatch.id);
-      markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
       const won =
         (isRed && activeMatch.winner === 'red') ||
         (isYellow && activeMatch.winner === 'yellow');
@@ -1165,21 +1202,73 @@ export default function App() {
           await pendingLock;
           lockPromisesRef.current.delete(activeMatch.id);
         }
-        await syncMatchSettlementInFirestore({
-          uid: u.id,
-          matchId: activeMatch.id,
-          stakeETB: activeMatch.stakeETB,
-          won,
-          payoutETB: won ? activeMatch.winnerPayoutETB : 0,
-          commissionETB: activeMatch.commissionETB,
-          commissionRate: activeMatch.commissionRate ?? config.commissionRate,
-          opponentName,
-          winnerName: winnerSeat.displayName,
-          winnerColor: activeMatch.winner!,
-        }).catch(() => {});
+
+        if (u.authProvider === 'google') {
+          try {
+            await syncMatchSettlementInFirestore({
+              uid: u.id,
+              matchId: activeMatch.id,
+              stakeETB: activeMatch.stakeETB,
+              won,
+              payoutETB: won ? activeMatch.winnerPayoutETB : 0,
+              commissionETB: activeMatch.commissionETB,
+              commissionRate: activeMatch.commissionRate ?? config.commissionRate,
+              opponentName,
+              winnerName: winnerSeat.displayName,
+              winnerColor: activeMatch.winner!,
+              finishReason: activeMatch.finishReason,
+            });
+            markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
+          } catch {
+            settledMatchIdsRef.current.delete(activeMatch.id);
+          }
+          return;
+        }
+
+        const token = authTokenRef.current;
+        if (!token) {
+          settledMatchIdsRef.current.delete(activeMatch.id);
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/matches/settle', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              matchId: activeMatch.id,
+              stakeETB: activeMatch.stakeETB,
+              won,
+              opponentName,
+              winnerColor: activeMatch.winner,
+              finishReason: activeMatch.finishReason,
+            }),
+          });
+          if (!res.ok) {
+            settledMatchIdsRef.current.delete(activeMatch.id);
+            return;
+          }
+          markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
+          const data = await safeJson<{
+            user?: UserProfile;
+            ledger?: LedgerEntry[];
+          }>(res);
+          if (!mountedRef.current || !data) return;
+          if (data.user && userRef.current?.id === data.user.id) {
+            setUser(data.user);
+          }
+          if (Array.isArray(data.ledger)) {
+            setLedger(toSafeArray<LedgerEntry>(data.ledger));
+          }
+        } catch {
+          settledMatchIdsRef.current.delete(activeMatch.id);
+        }
       })();
     }
-  }, [activeMatch, config.commissionRate, user?.id, user?.authProvider]);
+  }, [activeMatch, config.commissionRate, user?.id, user?.authProvider, authToken]);
 
   // Live RTDB challenges & active match listeners (works seamlessly alongside or without Express WS)
   useEffect(() => {

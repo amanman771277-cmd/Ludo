@@ -4,11 +4,19 @@ export type UserStatus = 'active' | 'suspended';
 
 export interface UserMatchRecord {
   id: string;
+  matchId?: string;
   stakeETB: number;
+  stake?: number;
   opponentName: string;
+  opponent?: string;
   result: 'win' | 'loss';
+  outcome?: 'win' | 'loss';
   payoutETB: number;
+  payout?: number;
+  fee?: number;
   endedAt: number;
+  timestamp?: number;
+  finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
 }
 
 export interface UserMatchStats {

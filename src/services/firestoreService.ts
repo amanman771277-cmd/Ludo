@@ -1088,10 +1088,11 @@ export async function reconcileExpiredWithdrawalsInFirestore(
 export async function syncMatchStakeLockInFirestore(
   uid: string,
   stakeETB: number,
-  opponentName: string
+  opponentName: string,
+  matchId?: string
 ): Promise<void> {
   if (databaseBackend === 'rtdb') {
-    return rtdbService.syncMatchStakeLockRtdb(uid, stakeETB, opponentName);
+    return rtdbService.syncMatchStakeLockRtdb(uid, stakeETB, opponentName, matchId);
   }
   if (!db) return;
   const ledId = makeDocId('led');
@@ -1103,14 +1104,38 @@ export async function syncMatchStakeLockInFirestore(
       const [userSnap, presenceSnap] = await Promise.all([tx.get(userRef), tx.get(presenceRef)]);
       if (!userSnap.exists()) return;
       const d = userSnap.data() as Record<string, unknown>;
+      const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
+      const settledMap =
+        d.settledMatchIds && typeof d.settledMatchIds === 'object'
+          ? (d.settledMatchIds as Record<string, unknown>)
+          : {};
+      const lockedMap =
+        d.lockedMatchIds && typeof d.lockedMatchIds === 'object'
+          ? { ...(d.lockedMatchIds as Record<string, unknown>) }
+          : {};
+
+      if (matchId) {
+        if (
+          settledMap[matchId] ||
+          lockedMap[matchId] ||
+          existingHistory.some((m) => m.id === matchId || m.matchId === matchId)
+        ) {
+          return;
+        }
+      }
+
       const curBal = Number(d.balanceETB ?? 0);
       const curStake = Number(d.lockedStakeETB ?? 0);
       if (curBal < stakeETB) return;
 
       const nextBal = Math.round((curBal - stakeETB) * 100) / 100;
+      if (matchId) {
+        lockedMap[matchId] = { stakeETB, lockedAtMs: nowMs };
+      }
       tx.update(userRef, {
         balanceETB: nextBal,
         lockedStakeETB: Math.round((curStake + stakeETB) * 100) / 100,
+        ...(matchId ? { lockedMatchIds: lockedMap } : {}),
         updatedAt: serverTimestamp(),
       });
 
@@ -1152,12 +1177,13 @@ export async function syncMatchSettlementInFirestore(input: {
   opponentName: string;
   winnerName: string;
   winnerColor: PlayerSeatColor;
+  finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
 }): Promise<void> {
   if (databaseBackend === 'rtdb') return rtdbService.syncMatchSettlementRtdb(input);
   if (!db) return;
   const nowMs = Date.now();
   const ledId = makeDocId('led');
-  const rmId = makeDocId('rm');
+  const rmId = `rm_${input.matchId}`;
   const feePct = getMatchCommissionPercent({
     poolETB: input.stakeETB * 2,
     commissionETB: input.commissionETB,
@@ -1169,10 +1195,12 @@ export async function syncMatchSettlementInFirestore(input: {
       const userRef = doc(db!, 'users', input.uid);
       const settingsRef = doc(db!, 'systemSettings', 'club');
       const presenceRef = doc(db!, 'lobbyPresence', input.uid);
-      const [userSnap, settingsSnap, presenceSnap] = await Promise.all([
+      const recentRef = doc(db!, 'recentMatches', rmId);
+      const [userSnap, settingsSnap, presenceSnap, recentSnap] = await Promise.all([
         tx.get(userRef),
         tx.get(settingsRef),
         tx.get(presenceRef),
+        tx.get(recentRef),
       ]);
 
       if (!userSnap.exists()) return;
@@ -1180,13 +1208,38 @@ export async function syncMatchSettlementInFirestore(input: {
       const curBal = Number(d.balanceETB ?? 0);
       const curStake = Number(d.lockedStakeETB ?? 0);
       const existingHistory = toSafeArray<UserMatchRecord>(d.matchHistory);
-      if (existingHistory.some((m) => m.id === input.matchId)) return;
-      if (curStake <= 0) return;
+      const settledMap =
+        d.settledMatchIds && typeof d.settledMatchIds === 'object'
+          ? { ...(d.settledMatchIds as Record<string, unknown>) }
+          : {};
+      const lockedMap =
+        d.lockedMatchIds && typeof d.lockedMatchIds === 'object'
+          ? { ...(d.lockedMatchIds as Record<string, unknown>) }
+          : {};
 
-      const nextStake = Math.max(0, Math.round((curStake - input.stakeETB) * 100) / 100);
+      if (
+        settledMap[input.matchId] ||
+        existingHistory.some((m) => m.id === input.matchId || m.matchId === input.matchId)
+      ) {
+        return;
+      }
+
+      const wasMatchLocked = Boolean(lockedMap[input.matchId]) || curStake >= input.stakeETB;
+      if (!wasMatchLocked && curBal < input.stakeETB && input.won) return;
+
+      let baseBal = curBal;
+      let nextStake = curStake;
+      if (wasMatchLocked) {
+        nextStake = Math.max(0, Math.round((curStake - input.stakeETB) * 100) / 100);
+      } else {
+        const stakeToDeduct = Math.min(curBal, input.stakeETB);
+        baseBal = Math.max(0, Math.round((curBal - stakeToDeduct) * 100) / 100);
+      }
+
+      const payoutAmount = input.won ? input.payoutETB : 0;
       const nextBal = input.won
-        ? Math.round((curBal + input.payoutETB) * 100) / 100
-        : curBal;
+        ? Math.round((baseBal + payoutAmount) * 100) / 100
+        : baseBal;
       const nextWins = Number(d.wins ?? 0) + (input.won ? 1 : 0);
       const nextLosses = Number(d.losses ?? 0) + (input.won ? 0 : 1);
       const nextPlayed = Number(d.matchesPlayed ?? 0) + 1;
@@ -1194,18 +1247,32 @@ export async function syncMatchSettlementInFirestore(input: {
       const nextHistory: UserMatchRecord[] = [
         {
           id: input.matchId,
+          matchId: input.matchId,
           stakeETB: input.stakeETB,
+          stake: input.stakeETB,
           opponentName: input.opponentName,
+          opponent: input.opponentName,
           result,
-          payoutETB: input.won ? input.payoutETB : 0,
+          outcome: result,
+          payoutETB: payoutAmount,
+          payout: payoutAmount,
+          fee: input.commissionETB,
           endedAt: nowMs,
+          timestamp: nowMs,
+          ...(input.finishReason ? { finishReason: input.finishReason } : {}),
         },
         ...existingHistory,
       ].slice(0, 100);
 
+      delete lockedMap[input.matchId];
+      settledMap[input.matchId] = nowMs;
+      const prunedSettledMap = Object.fromEntries(Object.entries(settledMap).slice(-60));
+
       tx.update(userRef, {
         balanceETB: nextBal,
         lockedStakeETB: nextStake,
+        lockedMatchIds: lockedMap,
+        settledMatchIds: prunedSettledMap,
         wins: nextWins,
         losses: nextLosses,
         matchesPlayed: nextPlayed,
@@ -1240,19 +1307,22 @@ export async function syncMatchSettlementInFirestore(input: {
         });
       }
 
-      tx.set(doc(db!, 'recentMatches', rmId), {
-        id: rmId,
-        stakeETB: input.stakeETB,
-        poolETB: input.stakeETB * 2,
-        commissionETB: input.commissionETB,
-        winnerName: input.winnerName.slice(0, 60),
-        winnerColor: input.winnerColor,
-        endedAtMs: nowMs,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      if (!recentSnap.exists()) {
+        tx.set(recentRef, {
+          id: rmId,
+          matchId: input.matchId,
+          stakeETB: input.stakeETB,
+          poolETB: input.stakeETB * 2,
+          commissionETB: input.commissionETB,
+          winnerName: input.winnerName.slice(0, 60),
+          winnerColor: input.winnerColor,
+          endedAtMs: nowMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
-      if (settingsSnap.exists()) {
+      if (settingsSnap.exists() && input.won) {
         const s = settingsSnap.data() as Record<string, unknown>;
         tx.update(settingsRef, {
           totalCommissionEarnedETB:

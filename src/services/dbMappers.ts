@@ -90,22 +90,50 @@ function normalizeMatchSeat(val: unknown, color: PlayerSeatColor): MatchPlayerSe
 export function normalizeUserMatchRecord(raw: unknown, fallbackIndex = 0): UserMatchRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const d = raw as Record<string, unknown>;
-  const endedAtRaw = Number(d.endedAt ?? d.endedAtMs ?? Date.now());
+  const endedAtRaw = Number(d.endedAt ?? d.endedAtMs ?? d.timestamp ?? Date.now());
   const endedAt = Number.isFinite(endedAtRaw) && endedAtRaw > 0 ? endedAtRaw : Date.now();
-  const rawId = typeof d.id === 'string' && d.id.trim().length > 0 ? d.id.trim() : '';
+  const rawId =
+    typeof d.id === 'string' && d.id.trim().length > 0
+      ? d.id.trim()
+      : typeof d.matchId === 'string' && d.matchId.trim().length > 0
+        ? d.matchId.trim()
+        : '';
   const id = rawId || `match_${endedAt}_${fallbackIndex}`;
-  const stakeRaw = Number(d.stakeETB ?? 0);
-  const payoutRaw = Number(d.payoutETB ?? 0);
+  const stakeRaw = Number(d.stakeETB ?? d.stake ?? 0);
+  const stakeETB = Number.isFinite(stakeRaw) ? stakeRaw : 0;
+  const payoutRaw = Number(d.payoutETB ?? d.payout ?? 0);
+  const payoutETB = Number.isFinite(payoutRaw) ? payoutRaw : 0;
+  const feeRaw = Number(d.fee ?? d.commissionETB ?? 0);
+  const fee = Number.isFinite(feeRaw) ? feeRaw : undefined;
+  const opponentNameRaw =
+    typeof d.opponentName === 'string' && d.opponentName.trim().length > 0
+      ? d.opponentName
+      : typeof d.opponent === 'string' && d.opponent.trim().length > 0
+        ? d.opponent
+        : 'Opponent';
+  const result: 'win' | 'loss' = d.result === 'win' || d.outcome === 'win' ? 'win' : 'loss';
+  const finishReason =
+    d.finishReason === 'home' ||
+    d.finishReason === 'forfeit' ||
+    d.finishReason === 'disconnect_timeout'
+      ? d.finishReason
+      : undefined;
+
   return {
     id,
-    stakeETB: Number.isFinite(stakeRaw) ? stakeRaw : 0,
-    opponentName:
-      typeof d.opponentName === 'string' && d.opponentName.trim().length > 0
-        ? d.opponentName
-        : 'Opponent',
-    result: d.result === 'win' ? 'win' : 'loss',
-    payoutETB: Number.isFinite(payoutRaw) ? payoutRaw : 0,
+    matchId: id,
+    stakeETB,
+    stake: stakeETB,
+    opponentName: opponentNameRaw,
+    opponent: opponentNameRaw,
+    result,
+    outcome: result,
+    payoutETB,
+    payout: payoutETB,
+    ...(fee !== undefined ? { fee } : {}),
     endedAt,
+    timestamp: endedAt,
+    ...(finishReason ? { finishReason } : {}),
   };
 }
 
@@ -289,12 +317,21 @@ export function computeMatchStats(
 export function mapDocToUserProfile(id: string, data: Record<string, unknown>): UserProfile {
   const email = typeof data.email === 'string' ? data.email : undefined;
   const phoneNumber = typeof data.phoneNumber === 'string' ? data.phoneNumber : undefined;
-  const wins = Number(data.wins ?? 0);
-  const losses = Number(data.losses ?? 0);
-  const matchesPlayed = Number(data.matchesPlayed ?? wins + losses);
+  const rawHistory = toSafeArray<unknown>(data.matchHistory)
+    .map((item, idx) => normalizeUserMatchRecord(item, idx))
+    .filter((item): item is UserMatchRecord => item !== null);
+  const historyWins = rawHistory.filter((m) => m.result === 'win').length;
+  const historyLosses = rawHistory.filter((m) => m.result === 'loss').length;
+  const rawWins = Number(data.wins ?? 0);
+  const rawLosses = Number(data.losses ?? 0);
+  const rawMatchesPlayed = Number(data.matchesPlayed ?? rawWins + rawLosses);
+  const wins = rawMatchesPlayed === 0 && rawHistory.length > 0 ? historyWins : rawWins;
+  const losses = rawMatchesPlayed === 0 && rawHistory.length > 0 ? historyLosses : rawLosses;
+  const matchesPlayed =
+    rawMatchesPlayed === 0 && rawHistory.length > 0 ? rawHistory.length : rawMatchesPlayed;
   const rawStats = data.matchStats as UserMatchStats | undefined;
   const matchStats =
-    rawStats && typeof rawStats.totalGames === 'number'
+    rawStats && typeof rawStats.totalGames === 'number' && rawStats.totalGames >= matchesPlayed
       ? {
           totalGames: Number(rawStats.totalGames ?? matchesPlayed),
           wins: Number(rawStats.wins ?? wins),
@@ -305,10 +342,6 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
           ),
         }
       : computeMatchStats(matchesPlayed, wins, losses);
-
-  const rawHistory = toSafeArray<unknown>(data.matchHistory)
-    .map((item, idx) => normalizeUserMatchRecord(item, idx))
-    .filter((item): item is UserMatchRecord => item !== null);
 
   return {
     id,
