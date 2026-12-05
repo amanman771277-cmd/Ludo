@@ -224,6 +224,7 @@ export async function completeGoogleProfileOnboardingRtdb(input: {
         matchesPlayed: 0,
         matchStats: computeMatchStats(0, 0, 0),
         matchHistory: [],
+        rev: 1,
         payoutSettings: {
           preferredMethod: 'Telebirr',
           telebirr: {
@@ -857,6 +858,7 @@ export async function submitDepositRtdb(input: {
           ...uData,
           balanceETB: nextBal,
           lastDepositAtMs: nowMs,
+          rev: (Number(uData.rev ?? 0) || 0) + 1,
           updatedAt: rtdbServerTimestamp(),
         };
       });
@@ -1267,6 +1269,7 @@ export async function reconcilePendingDepositRtdb(deposit: DepositRecord): Promi
           ...uData,
           balanceETB: nextBal,
           lastDepositAtMs: nowMs,
+          rev: (Number(uData.rev ?? 0) || 0) + 1,
           updatedAt: rtdbServerTimestamp(),
         };
       });
@@ -1471,6 +1474,7 @@ export async function createWithdrawalRtdb(input: {
         ...userData,
         balanceETB: nextBalanceETB,
         lockedWithdrawalETB: nextLockedWithdrawalETB,
+        rev: (Number(userData.rev ?? 0) || 0) + 1,
         updatedAt: rtdbServerTimestamp(),
       };
     });
@@ -1597,6 +1601,7 @@ export async function reconcileExpiredWithdrawalsRtdb(
           ...u,
           balanceETB: nextBal,
           lockedWithdrawalETB: nextLocked,
+          rev: (Number(u.rev ?? 0) || 0) + 1,
           updatedAt: rtdbServerTimestamp(),
         };
       });
@@ -1683,6 +1688,7 @@ export async function syncMatchStakeLockRtdb(
         balanceETB: nextBal,
         lockedStakeETB: Math.round((curStake + stakeETB) * 100) / 100,
         ...(matchId ? { lockedMatchIds: lockedMap } : {}),
+        rev: (Number(d.rev ?? 0) || 0) + 1,
         updatedAt: rtdbServerTimestamp(),
       };
     });
@@ -1825,6 +1831,7 @@ export async function syncMatchSettlementRtdb(input: {
         matchesPlayed: nextPlayed,
         matchStats: computeMatchStats(nextPlayed, nextWins, nextLosses),
         matchHistory: nextHistory,
+        rev: (Number(d.rev ?? 0) || 0) + 1,
         updatedAt: rtdbServerTimestamp(),
       };
     });
@@ -2115,6 +2122,7 @@ export async function adminReviewDepositRtdb(
           ...uData,
           balanceETB: nextBal,
           lastDepositAtMs: nowMs,
+          rev: (Number(uData.rev ?? 0) || 0) + 1,
           updatedAt: rtdbServerTimestamp(),
         };
       });
@@ -2229,6 +2237,7 @@ export async function adminReviewWithdrawalRtdb(
           ...uData,
           balanceETB: nextBal,
           lockedWithdrawalETB: nextLocked,
+          rev: (Number(uData.rev ?? 0) || 0) + 1,
           updatedAt: rtdbServerTimestamp(),
         };
       });
@@ -2336,6 +2345,7 @@ export async function adminUpdateUserRtdb(
       const curBal = Number(d.balanceETB ?? 0);
       const next: Record<string, unknown> = {
         ...d,
+        rev: (Number(d.rev ?? 0) || 0) + 1,
         updatedAt: rtdbServerTimestamp(),
       };
 

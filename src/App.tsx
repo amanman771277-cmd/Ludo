@@ -203,6 +203,7 @@ export default function App() {
   const lockPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const lockedMatchIdsRef = useRef<Set<string>>(new Set());
   const settledMatchIdsRef = useRef<Set<string>>(new Set());
+  const settleRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const autoOpenedMatchIdRef = useRef<string | null>(null);
   const sentChallengeUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const globalSeenDepositsRef = useRef<Map<string, DepositRecord['status']>>(new Map());
@@ -373,6 +374,8 @@ export default function App() {
     },
     [applyIncomingMatchState, commitServerUserProfile, showToast]
   );
+  const performTelegramSignInRef = useRef(performTelegramSignIn);
+  performTelegramSignInRef.current = performTelegramSignIn;
 
   const openAuthModal = useCallback(
     (mode: AuthModalMode = 'login') => {
@@ -440,8 +443,13 @@ export default function App() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const retryTimers = settleRetryTimersRef.current;
     return () => {
       mountedRef.current = false;
+      for (const timer of retryTimers.values()) {
+        clearTimeout(timer);
+      }
+      retryTimers.clear();
     };
   }, []);
 
@@ -460,6 +468,9 @@ export default function App() {
         });
         clearTimeout(timeoutId);
         if (!res.ok) {
+          if (res.status === 401 && userRef.current?.authProvider === 'telegram') {
+            void performTelegramSignInRef.current(false);
+          }
           if (mountedRef.current) setBootstrapReady(true);
           return;
         }
@@ -480,30 +491,40 @@ export default function App() {
         const isTelegramWithoutToken =
           userRef.current?.authProvider === 'telegram' && !token;
         if (!isGoogleUser && !isTelegramWithoutToken) {
-          const prevUser = userRef.current;
-          const isIncomingStale = Boolean(
-            prevUser &&
-              data.user &&
-              prevUser.id === data.user.id &&
-              ((data.user.matchesPlayed ?? 0) < (prevUser.matchesPlayed ?? 0) ||
-                ((prevUser.rev ?? 0) > 0 &&
-                  (data.user.rev ?? 0) > 0 &&
-                  (data.user.rev ?? 0) < (prevUser.rev ?? 0)))
-          );
-          if (data.walletCheckpoint && data.user && !isIncomingStale) {
-            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
-          }
-          commitServerUserProfile(data.user ?? null);
-          if (!hasFirestoreConfigRef.current && data.config) {
-            setConfig({
-              ...data.config,
-              stakeTiers: toSafeArray<number>(data.config.stakeTiers),
-            });
-          }
-          if (!isIncomingStale) {
-            setLedger(toSafeArray<LedgerEntry>(data.ledger));
-            setDeposits(toSafeArray<DepositRecord>(data.deposits));
-            setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+          if (userRef.current?.authProvider === 'telegram' && !data.user) {
+            void performTelegramSignInRef.current(false);
+            if (!hasFirestoreConfigRef.current && data.config) {
+              setConfig({
+                ...data.config,
+                stakeTiers: toSafeArray<number>(data.config.stakeTiers),
+              });
+            }
+          } else {
+            const prevUser = userRef.current;
+            const isIncomingStale = Boolean(
+              prevUser &&
+                data.user &&
+                prevUser.id === data.user.id &&
+                ((data.user.matchesPlayed ?? 0) < (prevUser.matchesPlayed ?? 0) ||
+                  ((prevUser.rev ?? 0) > 0 &&
+                    (data.user.rev ?? 0) > 0 &&
+                    (data.user.rev ?? 0) < (prevUser.rev ?? 0)))
+            );
+            if (data.walletCheckpoint && data.user && !isIncomingStale) {
+              setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+            }
+            commitServerUserProfile(data.user ?? null);
+            if (!hasFirestoreConfigRef.current && data.config) {
+              setConfig({
+                ...data.config,
+                stakeTiers: toSafeArray<number>(data.config.stakeTiers),
+              });
+            }
+            if (!isIncomingStale) {
+              setLedger(toSafeArray<LedgerEntry>(data.ledger));
+              setDeposits(toSafeArray<DepositRecord>(data.deposits));
+              setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+            }
           }
         }
         setOnlineInTier(toSafeArray<UserProfile>(data.onlineInTier));
@@ -1240,17 +1261,23 @@ export default function App() {
           }),
         })
           .then(async (res) => {
-            if (!res.ok || !mountedRef.current) {
-              lockedMatchIdsRef.current.delete(activeMatch.id);
-              return;
-            }
-            markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
             const data = await safeJson<{
               user?: UserProfile;
               ledger?: LedgerEntry[];
               walletCheckpoint?: string;
+              locked?: boolean;
+              duplicate?: boolean;
+              error?: string;
             }>(res);
-            if (!mountedRef.current || !data) return;
+            if (!res.ok || !data || (!data.locked && !data.duplicate)) {
+              lockedMatchIdsRef.current.delete(activeMatch.id);
+              if (mountedRef.current && data?.error && res.status !== 503) {
+                showToast(data.error, 'error');
+              }
+              return;
+            }
+            markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
+            if (!mountedRef.current) return;
             if (data.walletCheckpoint && data.user) {
               setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
             }
@@ -1277,36 +1304,45 @@ export default function App() {
       !hasSessionMatchFlag('addis_ludo_settled', activeMatch.id)
     ) {
       settledMatchIdsRef.current.add(activeMatch.id);
+      const matchId = activeMatch.id;
+      const stakeETB = activeMatch.stakeETB;
+      const winnerColor = activeMatch.winner;
+      const finishReason = activeMatch.finishReason;
       const won =
-        (isRed && activeMatch.winner === 'red') ||
-        (isYellow && activeMatch.winner === 'yellow');
-      const winnerSeat = activeMatch.players[activeMatch.winner];
+        (isRed && winnerColor === 'red') ||
+        (isYellow && winnerColor === 'yellow');
+      const winnerSeat = activeMatch.players[winnerColor];
+      const payoutETB = won ? activeMatch.winnerPayoutETB : 0;
+      const commissionETB = activeMatch.commissionETB;
+      const commissionRate = activeMatch.commissionRate ?? config.commissionRate;
+      const targetUserId = u.id;
+      const targetAuthProvider = u.authProvider;
 
       void (async () => {
-        const pendingLock = lockPromisesRef.current.get(activeMatch.id);
+        const pendingLock = lockPromisesRef.current.get(matchId);
         if (pendingLock) {
           await pendingLock;
-          lockPromisesRef.current.delete(activeMatch.id);
+          lockPromisesRef.current.delete(matchId);
         }
 
-        if (u.authProvider === 'google') {
+        if (targetAuthProvider === 'google') {
           try {
             await syncMatchSettlementInFirestore({
-              uid: u.id,
-              matchId: activeMatch.id,
-              stakeETB: activeMatch.stakeETB,
+              uid: targetUserId,
+              matchId,
+              stakeETB,
               won,
-              payoutETB: won ? activeMatch.winnerPayoutETB : 0,
-              commissionETB: activeMatch.commissionETB,
-              commissionRate: activeMatch.commissionRate ?? config.commissionRate,
+              payoutETB,
+              commissionETB,
+              commissionRate,
               opponentName,
               winnerName: winnerSeat.displayName,
-              winnerColor: activeMatch.winner!,
-              finishReason: activeMatch.finishReason,
+              winnerColor,
+              finishReason,
             });
-            markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
+            markSessionMatchFlag('addis_ludo_settled', matchId);
           } catch (err) {
-            settledMatchIdsRef.current.delete(activeMatch.id);
+            settledMatchIdsRef.current.delete(matchId);
             if (mountedRef.current) {
               showToast(formatFirestoreUserError(err), 'error');
             }
@@ -1314,52 +1350,123 @@ export default function App() {
           return;
         }
 
-        const token = authTokenRef.current;
-        if (!token) {
-          settledMatchIdsRef.current.delete(activeMatch.id);
-          return;
-        }
-
-        try {
-          const res = await fetch('/api/matches/settle', {
-            method: 'POST',
-            headers: getClubAuthHeaders(
-              token,
-              { 'Content-Type': 'application/json' },
-              u.id
-            ),
-            body: JSON.stringify({
-              matchId: activeMatch.id,
-              stakeETB: activeMatch.stakeETB,
-              won,
-              opponentName,
-              winnerColor: activeMatch.winner,
-              finishReason: activeMatch.finishReason,
-            }),
-          });
-          if (!res.ok) {
-            settledMatchIdsRef.current.delete(activeMatch.id);
+        const attemptSettle = async (attempt: number): Promise<void> => {
+          if (!mountedRef.current || hasSessionMatchFlag('addis_ludo_settled', matchId)) {
             return;
           }
-          markSessionMatchFlag('addis_ludo_settled', activeMatch.id);
-          const data = await safeJson<{
-            user?: UserProfile;
-            ledger?: LedgerEntry[];
-            walletCheckpoint?: string;
-          }>(res);
-          if (!mountedRef.current || !data) return;
-          if (data.walletCheckpoint && data.user) {
-            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+
+          let token = authTokenRef.current;
+          if (!token && userRef.current?.authProvider === 'telegram') {
+            await performTelegramSignInRef.current(false);
+            token = authTokenRef.current;
           }
-          if (data.user && userRef.current?.id === data.user.id) {
-            commitServerUserProfile(data.user);
+          if (!token) {
+            if (attempt < 3 && mountedRef.current) {
+              const delayMs = 1500 * Math.pow(2, attempt);
+              const existingTimer = settleRetryTimersRef.current.get(matchId);
+              if (existingTimer) clearTimeout(existingTimer);
+              settleRetryTimersRef.current.set(
+                matchId,
+                setTimeout(() => {
+                  settleRetryTimersRef.current.delete(matchId);
+                  void attemptSettle(attempt + 1);
+                }, delayMs)
+              );
+              return;
+            }
+            settledMatchIdsRef.current.delete(matchId);
+            return;
           }
-          if (Array.isArray(data.ledger)) {
-            setLedger(toSafeArray<LedgerEntry>(data.ledger));
+
+          try {
+            const res = await fetch('/api/matches/settle', {
+              method: 'POST',
+              headers: getClubAuthHeaders(
+                token,
+                { 'Content-Type': 'application/json' },
+                targetUserId
+              ),
+              body: JSON.stringify({
+                matchId,
+                stakeETB,
+                won,
+                opponentName,
+                winnerColor,
+                finishReason,
+              }),
+            });
+            if (res.status === 401 && userRef.current?.authProvider === 'telegram') {
+              await performTelegramSignInRef.current(false);
+            }
+            const data = await safeJson<{
+              user?: UserProfile;
+              ledger?: LedgerEntry[];
+              walletCheckpoint?: string;
+              settled?: boolean;
+              duplicate?: boolean;
+              error?: string;
+            }>(res);
+
+            if (!res.ok || !data || (!data.settled && !data.duplicate)) {
+              const shouldRetry =
+                attempt < 3 &&
+                mountedRef.current &&
+                (res.status >= 500 || res.status === 429 || res.status === 401 || res.status === 408);
+              if (shouldRetry) {
+                const delayMs = 1500 * Math.pow(2, attempt);
+                const existingTimer = settleRetryTimersRef.current.get(matchId);
+                if (existingTimer) clearTimeout(existingTimer);
+                settleRetryTimersRef.current.set(
+                  matchId,
+                  setTimeout(() => {
+                    settleRetryTimersRef.current.delete(matchId);
+                    void attemptSettle(attempt + 1);
+                  }, delayMs)
+                );
+                return;
+              }
+              settledMatchIdsRef.current.delete(matchId);
+              if (mountedRef.current && data?.error) {
+                showToast(data.error, 'error');
+              }
+              return;
+            }
+
+            const existingTimer = settleRetryTimersRef.current.get(matchId);
+            if (existingTimer) {
+              clearTimeout(existingTimer);
+              settleRetryTimersRef.current.delete(matchId);
+            }
+            markSessionMatchFlag('addis_ludo_settled', matchId);
+            if (!mountedRef.current) return;
+            if (data.walletCheckpoint && data.user) {
+              setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+            }
+            if (data.user && userRef.current?.id === data.user.id) {
+              commitServerUserProfile(data.user);
+            }
+            if (Array.isArray(data.ledger)) {
+              setLedger(toSafeArray<LedgerEntry>(data.ledger));
+            }
+          } catch {
+            if (attempt < 3 && mountedRef.current) {
+              const delayMs = 1500 * Math.pow(2, attempt);
+              const existingTimer = settleRetryTimersRef.current.get(matchId);
+              if (existingTimer) clearTimeout(existingTimer);
+              settleRetryTimersRef.current.set(
+                matchId,
+                setTimeout(() => {
+                  settleRetryTimersRef.current.delete(matchId);
+                  void attemptSettle(attempt + 1);
+                }, delayMs)
+              );
+              return;
+            }
+            settledMatchIdsRef.current.delete(matchId);
           }
-        } catch {
-          settledMatchIdsRef.current.delete(activeMatch.id);
-        }
+        };
+
+        await attemptSettle(0);
       })();
     }
   }, [activeMatch, commitServerUserProfile, config.commissionRate, user?.id, user?.authProvider, authToken, showToast]);

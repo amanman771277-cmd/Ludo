@@ -77,6 +77,7 @@ export function getResolvedRtdbUrl(): string {
   const direct =
     extractRtdbUrl(process.env.FIREBASE_DATABASE_URL) ||
     extractRtdbUrl(process.env.VITE_FIREBASE_DATABASE_URL) ||
+    extractRtdbUrl(process.env.FIREBASE_DATABASE_ID) ||
     extractRtdbUrl(process.env.VITE_FIREBASE_DATABASE_ID);
   if (direct) return direct;
 
@@ -85,11 +86,16 @@ export function getResolvedRtdbUrl(): string {
   if (appletUrl) return appletUrl;
 
   const useRtdb = cleanEnv(process.env.VITE_FIREBASE_USE_RTDB).toLowerCase() === 'true';
-  const envProjectId = cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID);
+  const envProjectId =
+    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) || cleanEnv(process.env.FIREBASE_PROJECT_ID);
   if ((useRtdb || envProjectId === 'social-media-54318') && envProjectId) {
     return `https://${envProjectId}-default-rtdb.firebaseio.com`;
   }
   return '';
+}
+
+export function hasRtdbUrlConfigured(): boolean {
+  return Boolean(getResolvedRtdbUrl());
 }
 
 function getFirebaseWebApiKey(): string {
@@ -111,6 +117,12 @@ function getActiveRtdbAuthParam(): string | null {
 
 export function isRtdbBridgeReady(): boolean {
   return Boolean(getResolvedRtdbUrl() && getActiveRtdbAuthParam());
+}
+
+export function isRtdbConfiguredInEnv(): boolean {
+  return Boolean(
+    getResolvedRtdbUrl() || cleanEnv(process.env.FIREBASE_DATABASE_SECRET)
+  );
 }
 
 function parseJwtExpiryMs(token: string): number {
@@ -200,6 +212,8 @@ export async function registerAdminFirebaseIdToken(
   return true;
 }
 
+const RTDB_TIMEOUT_MS = 8000;
+
 async function rtdbGetWithEtag<T>(
   nodePath: string,
   authOverride?: string
@@ -212,15 +226,20 @@ async function rtdbGetWithEtag<T>(
   const url = cleanPath
     ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
     : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
-  const res = await fetch(url, {
-    headers: { 'X-Firebase-ETag': 'true' },
-  });
-  if (!res.ok) {
-    return { ok: false, status: res.status, data: null, etag: null };
+  try {
+    const res = await fetch(url, {
+      headers: { 'X-Firebase-ETag': 'true' },
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null, etag: null };
+    }
+    const data = (await res.json()) as T | null;
+    const etag = res.headers.get('ETag');
+    return { ok: true, status: res.status, data, etag };
+  } catch {
+    return { ok: false, status: 0, data: null, etag: null };
   }
-  const data = (await res.json()) as T | null;
-  const etag = res.headers.get('ETag');
-  return { ok: true, status: res.status, data, etag };
 }
 
 async function rtdbQueryEqualTo<T>(
@@ -239,12 +258,18 @@ async function rtdbQueryEqualTo<T>(
     equalTo: JSON.stringify(equalToValue),
     auth,
   });
-  const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`);
-  if (!res.ok) {
-    return { ok: false, status: res.status, data: null };
+  try {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`, {
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json()) as T | null;
+    return { ok: true, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: null };
   }
-  const data = (await res.json()) as T | null;
-  return { ok: true, status: res.status, data };
 }
 
 async function rtdbQueryLimitToLast<T>(
@@ -262,12 +287,18 @@ async function rtdbQueryLimitToLast<T>(
     limitToLast: String(limit),
     auth,
   });
-  const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`);
-  if (!res.ok) {
-    return { ok: false, status: res.status, data: null };
+  try {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`, {
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json()) as T | null;
+    return { ok: true, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: null };
   }
-  const data = (await res.json()) as T | null;
-  return { ok: true, status: res.status, data };
 }
 
 async function rtdbPutIfMatch(
@@ -285,12 +316,17 @@ async function rtdbPutIfMatch(
   if (etag) {
     headers['if-match'] = etag;
   }
-  const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
-    method: 'PUT',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  return { ok: res.ok, status: res.status };
+  try {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 async function rtdbPatch(
@@ -306,12 +342,17 @@ async function rtdbPatch(
   const url = cleanPath
     ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
     : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
-  const res = await fetch(url, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return { ok: res.ok, status: res.status };
+  try {
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 async function rtdbDelete(
@@ -323,10 +364,15 @@ async function rtdbDelete(
   if (!baseUrl || !auth) return { ok: false, status: 0 };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
-  const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
-    method: 'DELETE',
-  });
-  return { ok: res.ok, status: res.status };
+  try {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+    });
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
 }
 
 function makeServerId(prefix: string): string {
@@ -1959,21 +2005,29 @@ function computeMatchStatsServer(totalGames: number, wins: number, losses: numbe
 }
 
 function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>): UserProfile {
-  const matchHistory = toSafeArrayServer<unknown>(data.matchHistory)
-    .map((item, idx) => normalizeUserMatchRecordServer(item, idx))
-    .filter((item): item is UserMatchRecord => item !== null);
+  const matchHistory = mergeMatchHistories(
+    toSafeArrayServer<unknown>(data.matchHistory)
+      .map((item, idx) => normalizeUserMatchRecordServer(item, idx))
+      .filter((item): item is UserMatchRecord => item !== null)
+  );
   const historyWins = matchHistory.filter((m) => m.result === 'win').length;
   const historyLosses = matchHistory.filter((m) => m.result === 'loss').length;
-  const rawWins = Number(data.wins ?? 0) || 0;
-  const rawLosses = Number(data.losses ?? 0) || 0;
-  const rawMatchesPlayed = Number(data.matchesPlayed ?? rawWins + rawLosses) || rawWins + rawLosses;
-  const wins = rawMatchesPlayed === 0 && matchHistory.length > 0 ? historyWins : rawWins;
-  const losses = rawMatchesPlayed === 0 && matchHistory.length > 0 ? historyLosses : rawLosses;
-  const matchesPlayed =
-    rawMatchesPlayed === 0 && matchHistory.length > 0 ? matchHistory.length : rawMatchesPlayed;
+  const rawWins = Math.max(0, Number(data.wins ?? 0) || 0);
+  const rawLosses = Math.max(0, Number(data.losses ?? 0) || 0);
+  const rawMatchesPlayed = Math.max(
+    0,
+    Number(data.matchesPlayed ?? rawWins + rawLosses) || rawWins + rawLosses
+  );
+  const wins = Math.max(rawWins, historyWins);
+  const losses = Math.max(rawLosses, historyLosses);
+  const matchesPlayed = Math.max(rawMatchesPlayed, wins + losses, matchHistory.length);
   const rawStats = data.matchStats as UserProfile['matchStats'] | undefined;
   const matchStats =
-    rawStats && typeof rawStats === 'object' && Number(rawStats.totalGames ?? 0) >= matchesPlayed
+    rawStats &&
+    typeof rawStats === 'object' &&
+    Number(rawStats.totalGames ?? 0) >= matchesPlayed &&
+    Number(rawStats.wins ?? 0) >= wins &&
+    Number(rawStats.losses ?? 0) >= losses
       ? {
           totalGames: Number(rawStats.totalGames ?? matchesPlayed),
           wins: Number(rawStats.wins ?? wins),
@@ -1986,6 +2040,9 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
       : computeMatchStatsServer(matchesPlayed, wins, losses);
 
   const revRaw = Number(data.rev ?? 0);
+  const balRaw = Number(data.balanceETB ?? 0);
+  const stakeRaw = Number(data.lockedStakeETB ?? 0);
+  const wdRaw = Number(data.lockedWithdrawalETB ?? 0);
 
   return {
     id: String(data.id ?? uid),
@@ -2010,9 +2067,9 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
       ? { phoneNumber: data.phoneNumber }
       : {}),
     isAdmin: Boolean(data.isAdmin),
-    balanceETB: Number(data.balanceETB ?? 0) || 0,
-    lockedStakeETB: Number(data.lockedStakeETB ?? 0) || 0,
-    lockedWithdrawalETB: Number(data.lockedWithdrawalETB ?? 0) || 0,
+    balanceETB: Number.isFinite(balRaw) ? Math.round(balRaw * 100) / 100 : 0,
+    lockedStakeETB: Number.isFinite(stakeRaw) ? Math.round(stakeRaw * 100) / 100 : 0,
+    lockedWithdrawalETB: Number.isFinite(wdRaw) ? Math.round(wdRaw * 100) / 100 : 0,
     lastDepositAt:
       typeof data.lastDepositAtMs === 'number'
         ? data.lastDepositAtMs
@@ -2114,86 +2171,73 @@ function mapRtdbRecordToLedger(id: string, l: Record<string, unknown>): LedgerEn
   };
 }
 
+export type TelegramRtdbLoadResult =
+  | {
+      status: 'ok';
+      isNewUser: boolean;
+      user: UserProfile;
+      deposits: DepositRecord[];
+      withdrawals: WithdrawalRequest[];
+      ledger: LedgerEntry[];
+    }
+  | {
+      status: 'unavailable';
+      reason: string;
+    }
+  | {
+      status: 'error';
+      reason: string;
+      httpStatus?: number;
+    };
+
 export async function upsertAndLoadTelegramUserInRtdb(input: {
   telegramId: string;
   firstName: string;
   displayName: string;
   handle: string;
   username?: string;
-}): Promise<{
-  user: UserProfile | null;
-  deposits: DepositRecord[];
-  withdrawals: WithdrawalRequest[];
-  ledger: LedgerEntry[];
-} | null> {
-  if (!isRtdbBridgeReady()) return null;
+}): Promise<TelegramRtdbLoadResult> {
+  if (!isRtdbBridgeReady()) {
+    return {
+      status: 'unavailable',
+      reason: hasRtdbUrlConfigured()
+        ? 'Firebase Realtime Database credentials (FIREBASE_DATABASE_SECRET) are not configured on the server.'
+        : 'Firebase Realtime Database bridge is not configured.',
+    };
+  }
 
   const uid = input.telegramId.trim();
   const nowMs = Date.now();
 
-  const [userRes, depositsRes, withdrawalsRes, ledgerRes] = await Promise.all([
+  const [initialUserRes, depositsRes, withdrawalsRes, ledgerRes] = await Promise.all([
     rtdbGetWithEtag<Record<string, unknown>>(`users/${uid}`),
     rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('deposits', 'userId', uid),
     rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('withdrawals', 'userId', uid),
     rtdbQueryEqualTo<Record<string, Record<string, unknown>>>('ledger', 'userId', uid),
   ]);
 
-  if (!userRes.ok) return null;
-
-  let userProfile: UserProfile;
-  const patchUpdates: Record<string, unknown> = {};
-
-  if (userRes.data) {
-    const mapped = mapRtdbRecordToUserProfile(uid, userRes.data);
-    userProfile = {
-      ...mapped,
-      id: uid,
-      authProvider: 'telegram',
-      telegramId: uid,
-      ...(input.username ? { telegramUsername: input.username } : {}),
-      isAdmin: false,
-      online: true,
+  if (!initialUserRes.ok) {
+    return {
+      status: 'error',
+      reason: `Failed to read Telegram user profile from Firebase Realtime Database (HTTP ${initialUserRes.status}).`,
+      httpStatus: initialUserRes.status,
     };
-    patchUpdates[`users/${uid}/authProvider`] = 'telegram';
-    patchUpdates[`users/${uid}/telegramId`] = uid;
-    patchUpdates[`users/${uid}/firstName`] = input.firstName;
-    if (input.username) {
-      patchUpdates[`users/${uid}/telegramUsername`] = input.username;
-    }
-    patchUpdates[`users/${uid}/online`] = true;
-    patchUpdates[`users/${uid}/updatedAt`] = nowMs;
-  } else {
+  }
+
+  let userResData = initialUserRes.data;
+  let userProfile: UserProfile | null = null;
+  let createdNewUser = false;
+
+  if (!userResData) {
     const ledId = makeServerId('led');
-    userProfile = {
-      id: uid,
-      authProvider: 'telegram',
-      telegramId: uid,
-      ...(input.username ? { telegramUsername: input.username } : {}),
-      displayName: input.displayName,
-      handle: input.handle,
-      isAdmin: false,
-      balanceETB: 600,
-      lockedStakeETB: 0,
-      lockedWithdrawalETB: 0,
-      lastDepositAt: null,
-      online: true,
-      currentTier: 100,
-      status: 'active',
-      wins: 0,
-      losses: 0,
-      matchesPlayed: 0,
-      matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
-      matchHistory: [],
-      payoutSettings: {
-        preferredMethod: 'Telebirr',
-        telebirr: {
-          phoneNumber: '',
-          accountHolderName: input.displayName,
-        },
+    const starterPayoutSettings = {
+      preferredMethod: 'Telebirr' as const,
+      telebirr: {
+        phoneNumber: '',
+        accountHolderName: input.displayName,
       },
     };
-
-    patchUpdates[`users/${uid}`] = {
+    const newUserRecord: Record<string, unknown> = {
       id: uid,
       authProvider: 'telegram',
       telegramId: uid,
@@ -2215,56 +2259,172 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
       matchHistory: [],
       rev: 1,
-      payoutSettings: userProfile.payoutSettings,
+      payoutSettings: starterPayoutSettings,
       createdAt: nowMs,
       updatedAt: nowMs,
     };
 
-    patchUpdates[`ledger/${ledId}`] = {
-      id: ledId,
-      userId: uid,
-      type: 'deposit',
-      amountETB: 600,
-      description: 'Welcome lounge starter balance',
-      status: 'Credited',
-      createdAtMs: nowMs,
-      createdAt: nowMs,
-      updatedAt: nowMs,
-    };
+    let etagForCreate = initialUserRes.etag ?? 'null_etag';
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        const recheck = await rtdbGetWithEtag<Record<string, unknown>>(`users/${uid}`);
+        if (!recheck.ok) {
+          return {
+            status: 'error',
+            reason: `Failed to verify Telegram profile in Firebase Realtime Database (HTTP ${recheck.status}).`,
+            httpStatus: recheck.status,
+          };
+        }
+        if (recheck.data) {
+          userResData = recheck.data;
+          break;
+        }
+        etagForCreate = recheck.etag ?? 'null_etag';
+      }
+
+      const putRes = await rtdbPutIfMatch(`users/${uid}`, newUserRecord, etagForCreate);
+      if (putRes.status === 412) {
+        continue;
+      }
+      if (!putRes.ok) {
+        return {
+          status: 'error',
+          reason: `Failed to create Telegram profile in Firebase Realtime Database (HTTP ${putRes.status}).`,
+          httpStatus: putRes.status,
+        };
+      }
+
+      createdNewUser = true;
+      userProfile = {
+        id: uid,
+        authProvider: 'telegram',
+        telegramId: uid,
+        ...(input.username ? { telegramUsername: input.username } : {}),
+        displayName: input.displayName,
+        handle: input.handle,
+        isAdmin: false,
+        balanceETB: 600,
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: true,
+        currentTier: 100,
+        status: 'active',
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
+        matchHistory: [],
+        rev: 1,
+        payoutSettings: starterPayoutSettings,
+      };
+
+      const secondaryUpdates: Record<string, unknown> = {
+        [`ledger/${ledId}`]: {
+          id: ledId,
+          userId: uid,
+          type: 'deposit',
+          amountETB: 600,
+          description: 'Welcome lounge starter balance',
+          status: 'Credited',
+          createdAtMs: nowMs,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+        [`lobbyPresence/${uid}`]: {
+          userId: uid,
+          id: uid,
+          authProvider: 'telegram',
+          telegramId: uid,
+          ...(input.username ? { telegramUsername: input.username } : {}),
+          displayName: input.displayName,
+          handle: input.handle,
+          currentTier: 100,
+          balanceETB: 600,
+          wins: 0,
+          isOnline: true,
+          online: true,
+          isAdmin: false,
+          status: 'active',
+          lastActiveAtMs: nowMs,
+          updatedAt: nowMs,
+        },
+      };
+      await rtdbPatch('', secondaryUpdates);
+      break;
+    }
+
+    if (!userProfile && !userResData) {
+      return {
+        status: 'error',
+        reason: 'Concurrent initialization conflict while loading Telegram profile from Firebase.',
+      };
+    }
   }
 
-  patchUpdates[`lobbyPresence/${uid}`] = {
-    userId: uid,
-    id: uid,
-    authProvider: 'telegram',
-    telegramId: uid,
-    ...(userProfile.telegramUsername ? { telegramUsername: userProfile.telegramUsername } : {}),
-    displayName: userProfile.displayName,
-    handle: userProfile.handle,
-    currentTier: userProfile.currentTier,
-    balanceETB: userProfile.balanceETB,
-    wins: userProfile.wins,
-    isOnline: true,
-    online: true,
-    isAdmin: false,
-    status: userProfile.status,
-    lastActiveAtMs: nowMs,
-    updatedAt: nowMs,
-  };
+  if (userResData && !userProfile) {
+    const mapped = mapRtdbRecordToUserProfile(uid, userResData);
+    userProfile = {
+      ...mapped,
+      id: uid,
+      authProvider: 'telegram',
+      telegramId: uid,
+      ...(input.username ? { telegramUsername: input.username } : {}),
+      isAdmin: false,
+      online: true,
+    };
 
-  await rtdbPatch('', patchUpdates).catch(() => {});
+    const patchUpdates: Record<string, unknown> = {
+      [`users/${uid}/authProvider`]: 'telegram',
+      [`users/${uid}/telegramId`]: uid,
+      [`users/${uid}/firstName`]: input.firstName,
+      ...(input.username ? { [`users/${uid}/telegramUsername`]: input.username } : {}),
+      [`users/${uid}/online`]: true,
+      [`users/${uid}/updatedAt`]: nowMs,
+      [`lobbyPresence/${uid}`]: {
+        userId: uid,
+        id: uid,
+        authProvider: 'telegram',
+        telegramId: uid,
+        ...(userProfile.telegramUsername ? { telegramUsername: userProfile.telegramUsername } : {}),
+        displayName: userProfile.displayName,
+        handle: userProfile.handle,
+        currentTier: userProfile.currentTier,
+        balanceETB: userProfile.balanceETB,
+        wins: userProfile.wins,
+        isOnline: true,
+        online: true,
+        isAdmin: false,
+        status: userProfile.status,
+        lastActiveAtMs: nowMs,
+        updatedAt: nowMs,
+      },
+    };
 
-  const deposits = depositsRes.ok && depositsRes.data
-    ? Object.entries(depositsRes.data).map(([id, d]) => mapRtdbRecordToDeposit(id, d))
-    : [];
-  const withdrawals = withdrawalsRes.ok && withdrawalsRes.data
-    ? Object.entries(withdrawalsRes.data).map(([id, w]) => mapRtdbRecordToWithdrawal(id, w))
-    : [];
-  const ledger = ledgerRes.ok && ledgerRes.data
-    ? Object.entries(ledgerRes.data).map(([id, l]) => mapRtdbRecordToLedger(id, l))
-    : [];
+    const patchRes = await rtdbPatch('', patchUpdates);
+    if (!patchRes.ok) {
+      return {
+        status: 'error',
+        reason: `Failed to sync Telegram presence in Firebase Realtime Database (HTTP ${patchRes.status}).`,
+        httpStatus: patchRes.status,
+      };
+    }
+  }
 
-  if (!userRes.data && ledger.length === 0) {
+  const deposits =
+    depositsRes.ok && depositsRes.data
+      ? Object.entries(depositsRes.data).map(([id, d]) => mapRtdbRecordToDeposit(id, d))
+      : [];
+  const withdrawals =
+    withdrawalsRes.ok && withdrawalsRes.data
+      ? Object.entries(withdrawalsRes.data).map(([id, w]) => mapRtdbRecordToWithdrawal(id, w))
+      : [];
+  const ledger =
+    ledgerRes.ok && ledgerRes.data
+      ? Object.entries(ledgerRes.data).map(([id, l]) => mapRtdbRecordToLedger(id, l))
+      : [];
+
+  if (createdNewUser && ledger.length === 0) {
     ledger.push({
       id: 'led_starter',
       userId: uid,
@@ -2277,17 +2437,19 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
   }
 
   return {
-    user: userProfile,
+    status: 'ok',
+    isNewUser: createdNewUser,
+    user: userProfile!,
     deposits: deposits.sort((a, b) => b.createdAt - a.createdAt),
     withdrawals: withdrawals.sort((a, b) => b.createdAt - a.createdAt),
     ledger: ledger.sort((a, b) => b.createdAt - a.createdAt),
   };
 }
 
-export async function syncServerUserStateToRtdb(user: UserProfile): Promise<void> {
-  if (!isRtdbBridgeReady() || !user?.id || user.isBot) return;
+export async function syncServerUserStateToRtdb(user: UserProfile): Promise<boolean> {
+  if (!isRtdbBridgeReady() || !user?.id || user.isBot) return false;
   const nowMs = Date.now();
-  await rtdbPatch('', {
+  const res = await rtdbPatch('', {
     [`users/${user.id}/displayName`]: user.displayName,
     [`users/${user.id}/handle`]: user.handle,
     [`users/${user.id}/balanceETB`]: user.balanceETB,
@@ -2323,7 +2485,8 @@ export async function syncServerUserStateToRtdb(user: UserProfile): Promise<void
       lastActiveAtMs: nowMs,
       updatedAt: nowMs,
     },
-  }).catch(() => {});
+  });
+  return res.ok;
 }
 
 export async function persistDepositAndAuditInRtdb(params: {
@@ -2331,8 +2494,8 @@ export async function persistDepositAndAuditInRtdb(params: {
   auditLog?: DepositAuditLogEntry | null;
   user?: UserProfile | null;
   ledgerEntry?: LedgerEntry | null;
-}): Promise<void> {
-  if (!isRtdbBridgeReady()) return;
+}): Promise<boolean> {
+  if (!isRtdbBridgeReady()) return false;
   const nowMs = Date.now();
   const compactCode = compactTransactionRef(params.deposit.transactionCode);
   const updates: Record<string, unknown> = {
@@ -2405,15 +2568,16 @@ export async function persistDepositAndAuditInRtdb(params: {
     };
   }
 
-  await rtdbPatch('', updates).catch(() => {});
+  const res = await rtdbPatch('', updates);
+  return res.ok;
 }
 
 export async function persistWithdrawalAndLedgerInRtdb(params: {
   withdrawal: WithdrawalRequest;
   user?: UserProfile | null;
   ledgerEntry?: LedgerEntry | null;
-}): Promise<void> {
-  if (!isRtdbBridgeReady()) return;
+}): Promise<boolean> {
+  if (!isRtdbBridgeReady()) return false;
   const nowMs = Date.now();
   const updates: Record<string, unknown> = {
     [`withdrawals/${params.withdrawal.id}`]: {
@@ -2459,15 +2623,16 @@ export async function persistWithdrawalAndLedgerInRtdb(params: {
     };
   }
 
-  await rtdbPatch('', updates).catch(() => {});
+  const res = await rtdbPatch('', updates);
+  return res.ok;
 }
 
 export async function patchUserFieldsInRtdb(
   uid: string,
   userFields: Record<string, unknown>,
   lobbyFields?: Record<string, unknown>
-): Promise<void> {
-  if (!isRtdbBridgeReady() || !uid) return;
+): Promise<boolean> {
+  if (!isRtdbBridgeReady() || !uid) return false;
   const nowMs = Date.now();
   const updates: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(userFields)) {
@@ -2481,7 +2646,8 @@ export async function patchUserFieldsInRtdb(
     updates[`lobbyPresence/${uid}/lastActiveAtMs`] = nowMs;
     updates[`lobbyPresence/${uid}/updatedAt`] = nowMs;
   }
-  await rtdbPatch('', updates).catch(() => {});
+  const res = await rtdbPatch('', updates);
+  return res.ok;
 }
 
 export async function fetchRtdbUserAndLedger(uid: string): Promise<{
@@ -2536,11 +2702,19 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
   ok: boolean;
   locked: boolean;
   duplicate: boolean;
+  errorReason?: 'not_configured' | 'not_found' | 'insufficient_balance' | 'rtdb_error' | 'conflict';
   user: UserProfile | null;
   ledgerEntry: LedgerEntry | null;
 }> {
   if (!isRtdbBridgeReady() || !input.uid || !input.matchId) {
-    return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+    return {
+      ok: false,
+      locked: false,
+      duplicate: false,
+      errorReason: 'not_configured',
+      user: null,
+      ledgerEntry: null,
+    };
   }
 
   const nowMs = Date.now();
@@ -2548,8 +2722,25 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const userRes = await rtdbGetWithEtag<Record<string, unknown>>(`users/${input.uid}`);
-    if (!userRes.ok || !userRes.data) {
-      return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+    if (!userRes.ok) {
+      return {
+        ok: false,
+        locked: false,
+        duplicate: false,
+        errorReason: 'rtdb_error',
+        user: null,
+        ledgerEntry: null,
+      };
+    }
+    if (!userRes.data) {
+      return {
+        ok: false,
+        locked: false,
+        duplicate: false,
+        errorReason: 'not_found',
+        user: null,
+        ledgerEntry: null,
+      };
     }
 
     const d = userRes.data;
@@ -2586,6 +2777,7 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
         ok: false,
         locked: false,
         duplicate: false,
+        errorReason: 'insufficient_balance',
         user: mapRtdbRecordToUserProfile(input.uid, d),
         ledgerEntry: null,
       };
@@ -2607,7 +2799,14 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
     const putRes = await rtdbPutIfMatch(`users/${input.uid}`, nextUserPayload, userRes.etag);
     if (putRes.status === 412) continue;
     if (!putRes.ok) {
-      return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+      return {
+        ok: false,
+        locked: false,
+        duplicate: false,
+        errorReason: 'rtdb_error',
+        user: null,
+        ledgerEntry: null,
+      };
     }
 
     const ledgerEntry: LedgerEntry = {
@@ -2632,7 +2831,7 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
       [`lobbyPresence/${input.uid}/balanceETB`]: nextBal,
       [`lobbyPresence/${input.uid}/lastActiveAtMs`]: nowMs,
       [`lobbyPresence/${input.uid}/updatedAt`]: nowMs,
-    }).catch(() => {});
+    });
 
     return {
       ok: true,
@@ -2643,7 +2842,14 @@ export async function lockMatchStakeAtomicallyInRtdb(input: {
     };
   }
 
-  return { ok: false, locked: false, duplicate: false, user: null, ledgerEntry: null };
+  return {
+    ok: false,
+    locked: false,
+    duplicate: false,
+    errorReason: 'conflict',
+    user: null,
+    ledgerEntry: null,
+  };
 }
 
 export async function settleMatchAtomicallyInRtdb(input: {
@@ -2662,11 +2868,19 @@ export async function settleMatchAtomicallyInRtdb(input: {
   ok: boolean;
   settled: boolean;
   duplicate: boolean;
+  errorReason?: 'not_configured' | 'not_found' | 'insufficient_balance' | 'rtdb_error' | 'conflict';
   user: UserProfile | null;
   ledgerEntry: LedgerEntry | null;
 }> {
   if (!isRtdbBridgeReady() || !input.uid || !input.matchId) {
-    return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+    return {
+      ok: false,
+      settled: false,
+      duplicate: false,
+      errorReason: 'not_configured',
+      user: null,
+      ledgerEntry: null,
+    };
   }
 
   const nowMs = Date.now();
@@ -2680,8 +2894,25 @@ export async function settleMatchAtomicallyInRtdb(input: {
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const userRes = await rtdbGetWithEtag<Record<string, unknown>>(`users/${input.uid}`);
-    if (!userRes.ok || !userRes.data) {
-      return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+    if (!userRes.ok) {
+      return {
+        ok: false,
+        settled: false,
+        duplicate: false,
+        errorReason: 'rtdb_error',
+        user: null,
+        ledgerEntry: null,
+      };
+    }
+    if (!userRes.data) {
+      return {
+        ok: false,
+        settled: false,
+        duplicate: false,
+        errorReason: 'not_found',
+        user: null,
+        ledgerEntry: null,
+      };
     }
 
     const d = userRes.data;
@@ -2719,6 +2950,7 @@ export async function settleMatchAtomicallyInRtdb(input: {
         ok: false,
         settled: false,
         duplicate: false,
+        errorReason: 'insufficient_balance',
         user: mapRtdbRecordToUserProfile(input.uid, d),
         ledgerEntry: null,
       };
@@ -2786,7 +3018,14 @@ export async function settleMatchAtomicallyInRtdb(input: {
     const putRes = await rtdbPutIfMatch(`users/${input.uid}`, nextUserPayload, userRes.etag);
     if (putRes.status === 412) continue;
     if (!putRes.ok) {
-      return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+      return {
+        ok: false,
+        settled: false,
+        duplicate: false,
+        errorReason: 'rtdb_error',
+        user: null,
+        ledgerEntry: null,
+      };
     }
 
     let ledgerEntry: LedgerEntry | null = null;
@@ -2835,7 +3074,7 @@ export async function settleMatchAtomicallyInRtdb(input: {
       };
     }
 
-    await rtdbPatch('', updates).catch(() => {});
+    await rtdbPatch('', updates);
 
     if (input.won) {
       for (let sAttempt = 0; sAttempt < 4; sAttempt++) {
@@ -2865,6 +3104,13 @@ export async function settleMatchAtomicallyInRtdb(input: {
     };
   }
 
-  return { ok: false, settled: false, duplicate: false, user: null, ledgerEntry: null };
+  return {
+    ok: false,
+    settled: false,
+    duplicate: false,
+    errorReason: 'conflict',
+    user: null,
+    ledgerEntry: null,
+  };
 }
 

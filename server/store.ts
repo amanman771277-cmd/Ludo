@@ -27,6 +27,7 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from '../src/shared/types.ts';
+import type { TelegramRtdbLoadResult } from './rtdbBridge.ts';
 
 /**
  * Server-authoritative store for Addis Ludo Club.
@@ -98,6 +99,30 @@ export class ClubStore {
       : crypto.randomBytes(32);
     this.seedInitialState();
     this.loadSnapshotFromDisk();
+    if (this.hasDiskPersistence() && typeof process !== 'undefined') {
+      const flushOnExit = () => {
+        this.flushSnapshotSync();
+      };
+      process.once('beforeExit', flushOnExit);
+      process.once('SIGTERM', flushOnExit);
+      process.once('SIGINT', flushOnExit);
+    }
+  }
+
+  hasDiskPersistence(): boolean {
+    return Boolean(this.getSnapshotFilePath());
+  }
+
+  markMatchStakeLocked(matchId: string, userId: string): void {
+    if (!matchId || !userId) return;
+    this.lockedMatchUserKeys.add(`${matchId}:${userId}`);
+  }
+
+  markMatchSettled(matchId: string, userId: string): void {
+    if (!matchId || !userId) return;
+    const key = `${matchId}:${userId}`;
+    this.settledMatchUserKeys.add(key);
+    this.lockedMatchUserKeys.delete(key);
   }
 
   private getSnapshotFilePath(): string | null {
@@ -943,15 +968,26 @@ export class ClubStore {
     displayName: string;
     handle: string;
     username?: string;
-    rtdbHydration?: {
-      user: UserProfile | null;
-      deposits: DepositRecord[];
-      withdrawals: WithdrawalRequest[];
-      ledger: LedgerEntry[];
-    } | null;
+    rtdbHydration?: TelegramRtdbLoadResult | null;
+    requireRtdb?: boolean;
   }): { user: UserProfile; authToken: string; isNewUser: boolean } {
     const telegramId = input.telegramId.trim();
-    const rtdbUser = input.rtdbHydration?.user ?? null;
+
+    if (input.rtdbHydration?.status === 'error') {
+      throw Object.assign(new Error(input.rtdbHydration.reason), { statusCode: 503 });
+    }
+    if (input.rtdbHydration?.status === 'unavailable' && input.requireRtdb) {
+      throw Object.assign(new Error(input.rtdbHydration.reason), { statusCode: 503 });
+    }
+    if (!input.rtdbHydration && input.requireRtdb) {
+      throw Object.assign(
+        new Error('Firebase Realtime Database persistence is required for Telegram sessions.'),
+        { statusCode: 503 }
+      );
+    }
+
+    const rtdbOk = input.rtdbHydration?.status === 'ok' ? input.rtdbHydration : null;
+    const rtdbUser = rtdbOk?.user ?? null;
     const existing = this.users.get(telegramId);
 
     if (rtdbUser?.status === 'suspended' || existing?.status === 'suspended') {
@@ -959,7 +995,7 @@ export class ClubStore {
     }
 
     const baseUser = rtdbUser ?? existing ?? null;
-    const isNewUser = !baseUser;
+    const isNewUser = rtdbOk ? rtdbOk.isNewUser : !baseUser;
 
     let profile: UserProfile;
     if (baseUser) {
@@ -1046,8 +1082,8 @@ export class ClubStore {
       if (mId) this.settledMatchUserKeys.add(`${mId}:${telegramId}`);
     }
 
-    if (input.rtdbHydration) {
-      for (const dep of input.rtdbHydration.deposits) {
+    if (rtdbOk) {
+      for (const dep of rtdbOk.deposits) {
         if (!this.deposits.some((d) => d.id === dep.id)) {
           this.deposits.push(dep);
         }
@@ -1056,12 +1092,12 @@ export class ClubStore {
           this.usedTransactionCodes.add(compactTransactionRef(dep.transactionCode));
         }
       }
-      for (const wd of input.rtdbHydration.withdrawals) {
+      for (const wd of rtdbOk.withdrawals) {
         if (!this.withdrawals.some((w) => w.id === wd.id)) {
           this.withdrawals.push(wd);
         }
       }
-      for (const led of input.rtdbHydration.ledger) {
+      for (const led of rtdbOk.ledger) {
         if (!this.ledger.some((l) => l.id === led.id)) {
           this.ledger.push(led);
         }
@@ -1071,7 +1107,7 @@ export class ClubStore {
       this.ledger.sort((a, b) => b.createdAt - a.createdAt);
     }
 
-    this.scheduleSnapshotSave();
+    this.flushSnapshotSync();
     const authToken = this.issueSessionToken(telegramId);
     return { user: profile, authToken, isNewUser };
   }
@@ -1511,7 +1547,7 @@ export class ClubStore {
       status: 'Locked',
       createdAt: Date.now(),
     });
-    this.scheduleSnapshotSave();
+    this.flushSnapshotSync();
     return { locked: true, duplicate: false };
   }
 
@@ -1643,7 +1679,7 @@ export class ClubStore {
         endedAt: now,
       });
     }
-    this.scheduleSnapshotSave();
+    this.flushSnapshotSync();
 
     return {
       settled: true,
@@ -1785,7 +1821,7 @@ export class ClubStore {
       });
     }
     if (winnerSettled || loserSettled) {
-      this.scheduleSnapshotSave();
+      this.flushSnapshotSync();
     }
 
     return { winnerSettled, loserSettled };
