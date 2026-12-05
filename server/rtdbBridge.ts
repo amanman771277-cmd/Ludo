@@ -614,7 +614,7 @@ async function approveDepositAtomicallyInRtdb(params: {
       userDisplayName = String(userGet.data.displayName ?? userDisplayName);
       if (typeof userGet.data.telegramId === 'string' && userGet.data.telegramId.trim()) {
         userTelegramId = userGet.data.telegramId.trim();
-      } else if (userGet.data.authProvider === 'telegram' && /^\d{5,20}$/.test(userId)) {
+      } else if (userGet.data.authProvider === 'telegram' && /^\d{4,20}$/.test(userId)) {
         userTelegramId = userId;
       }
       const curBal = Number(userGet.data.balanceETB ?? 0);
@@ -2050,12 +2050,12 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
     authProvider:
       data.authProvider === 'google' || data.authProvider === 'telegram' || data.authProvider === 'local'
         ? data.authProvider
-        : /^\d{5,20}$/.test(uid)
+        : /^\d{4,20}$/.test(uid)
           ? 'telegram'
           : 'local',
     ...(typeof data.telegramId === 'string' && data.telegramId
       ? { telegramId: data.telegramId }
-      : /^\d{5,20}$/.test(uid)
+      : /^\d{4,20}$/.test(uid)
         ? { telegramId: uid }
         : {}),
     ...(typeof data.telegramUsername === 'string' && data.telegramUsername

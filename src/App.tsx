@@ -277,97 +277,111 @@ export default function App() {
 
       let task: Promise<boolean> | null = null;
       task = (async () => {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 7000);
-        try {
-          const res = await fetch('/api/auth/telegram', {
-            method: 'POST',
-            headers: getClubAuthHeaders(
-              null,
-              { 'Content-Type': 'application/json' },
-              tgCtx.user?.id ? String(tgCtx.user.id) : null
-            ),
-            body: JSON.stringify({
-              initData: tgCtx.initData,
-              user: tgCtx.user,
-            }),
-            signal: controller.signal,
-          });
-          clearTimeout(timeoutId);
-          if (!res.ok) {
-            if (showFeedbackOnError && mountedRef.current) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (!mountedRef.current) return false;
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 7000);
+          try {
+            const res = await fetch('/api/auth/telegram', {
+              method: 'POST',
+              headers: getClubAuthHeaders(
+                null,
+                { 'Content-Type': 'application/json' },
+                tgCtx.user?.id ? String(tgCtx.user.id) : null
+              ),
+              body: JSON.stringify({
+                initData: tgCtx.initData,
+                user: tgCtx.user,
+              }),
+              signal: controller.signal,
+            });
+            clearTimeout(timeoutId);
+            if (!res.ok) {
               const errData = await safeJson<{ error?: string }>(res);
-              showToast(errData?.error ?? copyRef.current.app.telegramAuthFailed, 'error');
+              if (res.status === 403) {
+                if (showFeedbackOnError && mountedRef.current && errData?.error) {
+                  showToast(errData.error, 'error');
+                }
+                return false;
+              }
+              if ((res.status >= 500 || res.status === 408 || res.status === 429) && attempt < 2) {
+                await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+                continue;
+              }
+              return false;
+            }
+
+            const data = await safeJson<AuthResponse>(res);
+            if (!mountedRef.current || !data?.authToken || !data?.user) {
+              return false;
+            }
+
+            if (data.walletCheckpoint) {
+              setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+            }
+            setAuthToken(data.authToken);
+            authTokenRef.current = data.authToken;
+            setAdminToken(null);
+            adminTokenRef.current = null;
+            setAdminDashboard(null);
+            setIsFirebaseAdmin(false);
+            setPendingGoogleUser(null);
+            setAuthFlowError(null);
+            setAuthModalOpen(false);
+            commitServerUserProfile(data.user);
+            setPublicTier(data.user.currentTier);
+            const isIncomingStaleForSameUser = Boolean(
+              userRef.current &&
+                userRef.current.id === data.user.id &&
+                ((data.user.matchesPlayed ?? 0) < (userRef.current.matchesPlayed ?? 0) ||
+                  ((userRef.current.rev ?? 0) > 0 &&
+                    (data.user.rev ?? 0) > 0 &&
+                    (data.user.rev ?? 0) < (userRef.current.rev ?? 0)))
+            );
+            if (!isIncomingStaleForSameUser) {
+              setLedger(toSafeArray<LedgerEntry>(data.ledger));
+              setDeposits(toSafeArray<DepositRecord>(data.deposits));
+              setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
+            }
+            if (data.activeMatch) {
+              applyIncomingMatchState(data.activeMatch);
+            }
+
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              wsRef.current.send(
+                JSON.stringify({
+                  type: 'session:hello',
+                  payload: { token: data.authToken },
+                })
+              );
+            }
+
+            const safeNotices = toSafeArray<string>(data.notifications);
+            if (safeNotices.length > 0) {
+              showToast(safeNotices[safeNotices.length - 1]);
+            } else if (!telegramWelcomeShownRef.current) {
+              telegramWelcomeShownRef.current = true;
+              showToast(`${copyRef.current.app.welcomePrefix} ${data.user.displayName}!`);
+            }
+
+            return true;
+          } catch {
+            clearTimeout(timeoutId);
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+              continue;
             }
             return false;
-          }
-
-          const data = await safeJson<AuthResponse>(res);
-          if (!mountedRef.current || !data?.authToken || !data?.user) {
-            return false;
-          }
-
-          if (data.walletCheckpoint) {
-            setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
-          }
-          setAuthToken(data.authToken);
-          authTokenRef.current = data.authToken;
-          setAdminToken(null);
-          adminTokenRef.current = null;
-          setAdminDashboard(null);
-          setIsFirebaseAdmin(false);
-          setPendingGoogleUser(null);
-          setAuthFlowError(null);
-          setAuthModalOpen(false);
-          commitServerUserProfile(data.user);
-          setPublicTier(data.user.currentTier);
-          const isIncomingStaleForSameUser = Boolean(
-            userRef.current &&
-              userRef.current.id === data.user.id &&
-              ((data.user.matchesPlayed ?? 0) < (userRef.current.matchesPlayed ?? 0) ||
-                ((userRef.current.rev ?? 0) > 0 &&
-                  (data.user.rev ?? 0) > 0 &&
-                  (data.user.rev ?? 0) < (userRef.current.rev ?? 0)))
-          );
-          if (!isIncomingStaleForSameUser) {
-            setLedger(toSafeArray<LedgerEntry>(data.ledger));
-            setDeposits(toSafeArray<DepositRecord>(data.deposits));
-            setWithdrawals(toSafeArray<WithdrawalRequest>(data.withdrawals));
-          }
-          if (data.activeMatch) {
-            applyIncomingMatchState(data.activeMatch);
-          }
-
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'session:hello',
-                payload: { token: data.authToken },
-              })
-            );
-          }
-
-          const safeNotices = toSafeArray<string>(data.notifications);
-          if (safeNotices.length > 0) {
-            showToast(safeNotices[safeNotices.length - 1]);
-          } else if (!telegramWelcomeShownRef.current) {
-            telegramWelcomeShownRef.current = true;
-            showToast(`${copyRef.current.app.welcomePrefix} ${data.user.displayName}!`);
-          }
-
-          return true;
-        } catch {
-          if (showFeedbackOnError && mountedRef.current) {
-            showToast(copyRef.current.app.telegramAuthFailed, 'error');
-          }
-          return false;
-        } finally {
-          clearTimeout(timeoutId);
-          if (telegramSignInInFlightRef.current === task) {
-            telegramSignInInFlightRef.current = null;
+          } finally {
+            clearTimeout(timeoutId);
           }
         }
-      })();
+        return false;
+      })().finally(() => {
+        if (telegramSignInInFlightRef.current === task) {
+          telegramSignInInFlightRef.current = null;
+        }
+      });
 
       telegramSignInInFlightRef.current = task;
       return task;
@@ -380,19 +394,13 @@ export default function App() {
   const openAuthModal = useCallback(
     (mode: AuthModalMode = 'login') => {
       const tgCtx = getTelegramLaunchContext();
-      if (tgCtx && userRef.current?.authProvider !== 'telegram') {
-        void performTelegramSignIn(true).then((ok) => {
-          if (!ok && mountedRef.current) {
-            setAuthFlowError(null);
-            setAuthModalMode(mode);
-            setAuthModalOpen(true);
-          }
-        });
+      if (tgCtx || isTelegramWebView()) {
+        if (userRef.current?.authProvider !== 'telegram') {
+          void performTelegramSignIn(true);
+        }
         return;
       }
-      if (!tgCtx) {
-        explicitGoogleFlowRef.current = true;
-      }
+      explicitGoogleFlowRef.current = true;
       setAuthFlowError(null);
       setAuthModalMode(mode);
       setAuthModalOpen(true);
@@ -462,8 +470,11 @@ export default function App() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 7000);
       try {
+        const expectedUid =
+          userRef.current?.id ??
+          (getTelegramLaunchContext()?.user?.id ? String(getTelegramLaunchContext()!.user.id) : null);
         const res = await fetch(`/api/bootstrap${qs ? `?${qs}` : ''}`, {
-          headers: token ? getClubAuthHeaders(token, undefined, userRef.current?.id) : undefined,
+          headers: token ? getClubAuthHeaders(token, undefined, expectedUid) : undefined,
           signal: controller.signal,
         });
         clearTimeout(timeoutId);
@@ -567,9 +578,8 @@ export default function App() {
     window.addEventListener('load', tryDelayedTelegramAuth);
 
     const lateCheckTimers: Array<ReturnType<typeof setTimeout>> = [];
-    if (isTelegramWebView()) {
-      lateCheckTimers.push(setTimeout(tryDelayedTelegramAuth, 300));
-      lateCheckTimers.push(setTimeout(tryDelayedTelegramAuth, 1100));
+    for (const delay of [200, 600, 1400, 2800]) {
+      lateCheckTimers.push(setTimeout(tryDelayedTelegramAuth, delay));
     }
 
     const initStartup = async () => {

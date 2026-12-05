@@ -341,8 +341,8 @@ export class ClubStore {
 
     const checkpointProfile: UserProfile = {
       id: expectedUid,
-      authProvider: parsed.prv ?? (/^\d{5,20}$/.test(expectedUid) ? 'telegram' : 'local'),
-      ...((parsed.prv === 'telegram' || /^\d{5,20}$/.test(expectedUid))
+      authProvider: parsed.prv ?? (/^\d{4,20}$/.test(expectedUid) ? 'telegram' : 'local'),
+      ...((parsed.prv === 'telegram' || /^\d{4,20}$/.test(expectedUid))
         ? { telegramId: expectedUid }
         : {}),
       ...(parsed.tgu ? { telegramUsername: parsed.tgu } : {}),

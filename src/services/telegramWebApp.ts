@@ -41,7 +41,7 @@ declare global {
   }
 }
 
-const VALID_TELEGRAM_ID_RE = /^\d{5,20}$/;
+const VALID_TELEGRAM_ID_RE = /^\d{4,20}$/;
 
 let cachedLaunchContext: TelegramLaunchContext | null = null;
 let cachedRawInitData = '';
@@ -64,15 +64,26 @@ function sanitizeTelegramUser(raw: Partial<TelegramMiniAppUser> | null | undefin
 
 function parseUserFromInitData(initData: string): TelegramMiniAppUser | null {
   if (!initData) return null;
+  const candidates = [initData];
   try {
-    const params = new URLSearchParams(initData);
-    const rawUser = params.get('user');
-    if (!rawUser) return null;
-    const parsed = JSON.parse(rawUser) as Partial<TelegramMiniAppUser> | null;
-    return sanitizeTelegramUser(parsed);
+    const decoded = decodeURIComponent(initData);
+    if (decoded && decoded !== initData) candidates.push(decoded);
   } catch {
-    return null;
+    // Keep original candidate
   }
+  for (const candidate of candidates) {
+    try {
+      const params = new URLSearchParams(candidate);
+      const rawUser = params.get('user');
+      if (!rawUser) continue;
+      const parsed = JSON.parse(rawUser) as Partial<TelegramMiniAppUser> | null;
+      const sanitized = sanitizeTelegramUser(parsed);
+      if (sanitized) return sanitized;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
 }
 
 function readTelegramLocationHints(): {

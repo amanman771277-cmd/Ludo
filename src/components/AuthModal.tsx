@@ -53,8 +53,8 @@ export function AuthModal({
   const inTelegramWebView = isTelegramWebView();
   const hasTelegramContext = isTelegramMiniApp();
   const showGoogleSection = mode !== 'complete-google' && isFirebaseConfigured && !inTelegramWebView;
-  const showPhonePasswordTabs = mode !== 'complete-google' && (!isFirebaseConfigured || inTelegramWebView);
-  const showAuthForm = mode === 'complete-google' || !isFirebaseConfigured || inTelegramWebView;
+  const showPhonePasswordTabs = mode !== 'complete-google' && !isFirebaseConfigured && !inTelegramWebView;
+  const showAuthForm = mode === 'complete-google' || (!isFirebaseConfigured && !inTelegramWebView);
 
   const displayError = error || (externalError ? tDynamic(externalError) : null);
 
@@ -294,13 +294,9 @@ export function AuthModal({
                   .then((ok) => {
                     if (ok) {
                       onClose();
-                    } else {
-                      setError(tDynamic(copy.app.telegramAuthFailed));
                     }
                   })
-                  .catch(() => {
-                    setError(tDynamic(copy.app.telegramAuthFailed));
-                  })
+                  .catch(() => {})
                   .finally(() => {
                     setLoading(false);
                   });

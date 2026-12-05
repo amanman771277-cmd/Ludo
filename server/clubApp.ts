@@ -218,8 +218,7 @@ export function createClubServer(): ClubServerInstance {
     }
   };
 
-  const shouldRequireRtdbForTelegram = (): boolean =>
-    isRtdbConfiguredInEnv() || !store.hasDiskPersistence();
+  const shouldRequireRtdbForTelegram = (): boolean => isRtdbBridgeReady();
 
   const reconcileExpiredWithdrawals = async (now = Date.now()): Promise<boolean> => {
     const events = store.processExpiredWithdrawals(now);
@@ -310,8 +309,7 @@ export function createClubServer(): ClubServerInstance {
     store.users.set(rtdbUser.id, reconciled);
     if (
       existing &&
-      ((existing.rev ?? 0) > (rtdbUser.rev ?? 0) ||
-        (existing.matchesPlayed ?? 0) > (rtdbUser.matchesPlayed ?? 0)) &&
+      (existing.matchesPlayed ?? 0) > (rtdbUser.matchesPlayed ?? 0) &&
       reconciled.authProvider === 'telegram' &&
       isRtdbBridgeReady()
     ) {
@@ -786,7 +784,7 @@ export function createClubServer(): ClubServerInstance {
     await awaitPendingUserRtdbOps(claims.uid);
 
     let user = store.users.get(claims.uid) ?? null;
-    const isTelegram = claims.prv === 'telegram' || /^\d{5,20}$/.test(claims.uid);
+    const isTelegram = claims.prv === 'telegram' || /^\d{4,20}$/.test(claims.uid);
 
     if (isTelegram) {
       if (!user) {
@@ -830,6 +828,8 @@ export function createClubServer(): ClubServerInstance {
             requireRtdb: false,
           }).user;
         }
+      } else if (!isRtdbBridgeReady() && checkpointToken) {
+        user = store.hydrateFromWalletCheckpoint(checkpointToken, claims.uid) ?? user;
       }
       return user;
     }
@@ -1083,10 +1083,7 @@ export function createClubServer(): ClubServerInstance {
           };
           const reconciled = reconcileUserProfileProgress(currentInStore, refreshed);
           store.users.set(reconciled.id, reconciled);
-          if (
-            (currentInStore.rev ?? 0) > (refreshed.rev ?? 0) ||
-            (currentInStore.matchesPlayed ?? 0) > (refreshed.matchesPlayed ?? 0)
-          ) {
+          if ((currentInStore.matchesPlayed ?? 0) > (refreshed.matchesPlayed ?? 0)) {
             await syncServerUserStateToRtdb(reconciled);
           }
           for (const led of fresh.ledger) {
@@ -1448,10 +1445,7 @@ export function createClubServer(): ClubServerInstance {
             isAdmin: false,
           });
           store.users.set(user.id, merged);
-          if (
-            (current.rev ?? 0) > (fresh.user.rev ?? 0) ||
-            (current.matchesPlayed ?? 0) > (fresh.user.matchesPlayed ?? 0)
-          ) {
+          if ((current.matchesPlayed ?? 0) > (fresh.user.matchesPlayed ?? 0)) {
             await syncServerUserStateToRtdb(merged);
           }
           store.flushSnapshotSync();
