@@ -434,7 +434,7 @@ service cloud.firestore {
     }
 
     match /lobbyPresence/{userId} {
-      allow get: if isValidId(userId) && (existing().isOnline == true || isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin() || (resource != null && existing().isOnline == true));
       allow list: if resource.data.isOnline == true;
 
       allow create: if isSignedIn()
@@ -633,7 +633,7 @@ service cloud.firestore {
     }
 
     match /recentMatches/{matchId} {
-      allow get: if isSignedIn() && isValidId(matchId) && isAdmin();
+      allow get: if isSignedIn() && isValidId(matchId);
       allow list: if isSignedIn() && isBootstrapAdmin();
       allow create: if isSignedIn()
         && isEmailVerified()

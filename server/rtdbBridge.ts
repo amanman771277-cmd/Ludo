@@ -2943,7 +2943,7 @@ export async function settleMatchAtomicallyInRtdb(input: {
 
     const curBal = Number(d.balanceETB ?? 0) || 0;
     const curStake = Number(d.lockedStakeETB ?? 0) || 0;
-    const wasMatchLocked = Boolean(lockedMap[input.matchId]) || curStake >= input.stakeETB;
+    const wasMatchLocked = curStake >= input.stakeETB;
 
     if (!wasMatchLocked && curBal < input.stakeETB && input.won) {
       return {

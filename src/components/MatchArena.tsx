@@ -238,8 +238,22 @@ export function MatchArena({
     return () => clearTimeout(t);
   }, [match?.diceValue, match?.updatedAt]);
 
+  const myColor: PlayerSeatColor | null =
+    match?.players?.red?.userId === currentUserId
+      ? 'red'
+      : match?.players?.yellow?.userId === currentUserId
+        ? 'yellow'
+        : null;
+
+  const isWinnerMe = Boolean(match?.phase === 'FINISHED' && match.winner && match.winner === myColor);
+  const isDefeatMe = Boolean(
+    match?.phase === 'FINISHED' && match.winner && myColor !== null && match.winner !== myColor
+  );
+
   const celebrationKey =
-    match?.phase === 'FINISHED' && match.winner ? `${match.id}:${match.winner}` : null;
+    match?.phase === 'FINISHED' && match.winner && !isDefeatMe
+      ? `${match.id}:${match.winner}`
+      : null;
 
   useEffect(() => {
     if (celebrationKey) {
@@ -269,13 +283,6 @@ export function MatchArena({
       </section>
     );
   }
-
-  const myColor: PlayerSeatColor | null =
-    match.players?.red?.userId === currentUserId
-      ? 'red'
-      : match.players?.yellow?.userId === currentUserId
-        ? 'yellow'
-        : null;
 
   const serverSyncedNow = getRealtimeServerNow();
   const effectiveNow = Math.max(now, serverSyncedNow);
@@ -320,18 +327,19 @@ export function MatchArena({
   const noMovesAvailable =
     match.phase === 'MOVE' && safeLegalTokenIndices.length === 0;
 
-  const isWinnerMe = match.phase === 'FINISHED' && match.winner !== null && match.winner === myColor;
   const finishReasonText =
     match.finishReason === 'disconnect_timeout'
       ? isWinnerMe
         ? copy.arena.wonByDisconnectSelf
         : copy.arena.wonByDisconnectOther
       : match.finishReason === 'forfeit'
-        ? isWinnerMe || myColor === null
-          ? copy.arena.wonByForfeit
-          : null
+        ? isDefeatMe
+          ? copy.arena.lostByForfeitSelf
+          : copy.arena.wonByForfeit
         : match.finishReason === 'home'
-          ? copy.arena.wonByHome
+          ? isDefeatMe
+            ? copy.arena.lostByHome
+            : copy.arena.wonByHome
           : null;
 
   const matchFeePct = getMatchCommissionPercent(match, commissionRate);
@@ -495,37 +503,65 @@ export function MatchArena({
 
                   <div className="flex-1 min-w-0">
                     {match.phase === 'FINISHED' && match.winner ? (
-                      <div
-                        data-testid="victory-celebration-card"
-                        className="animate-victory-pop relative overflow-hidden rounded-lg border border-[#D4AF37]/60 bg-gradient-to-br from-[#D4AF37]/20 via-[#182922] to-[#13201A] p-3.5"
-                      >
+                      isDefeatMe ? (
                         <div
-                          aria-hidden="true"
-                          className="animate-victory-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#F3D778]/25 to-transparent"
-                        />
-                        <div className="relative flex items-start gap-2.5">
-                          <div className="animate-trophy-celebrate flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/20 text-[#D4AF37]">
-                            <Trophy className="h-4 w-4" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="font-display font-bold text-sm sm:text-base text-[#F3D778] truncate">
-                              {isWinnerMe
-                                ? copy.arena.youWonBanner
-                                : `${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
+                          data-testid="defeat-settlement-card"
+                          className="relative overflow-hidden rounded-lg border border-[#DC2626]/45 bg-gradient-to-br from-[#DC2626]/15 via-[#1C191A] to-[#13201A] p-3.5"
+                        >
+                          <div className="relative flex items-start gap-2.5">
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/15 text-[#FCA5A5]">
+                              <Flag className="h-4 w-4" />
                             </div>
-                            {finishReasonText && (
-                              <p className="mt-0.5 text-[11px] text-[#FDE68A]">
-                                {finishReasonText}
+                            <div className="min-w-0 flex-1">
+                              <div className="font-display font-bold text-sm sm:text-base text-[#FCA5A5] truncate">
+                                {match.finishReason === 'forfeit'
+                                  ? copy.arena.youForfeitedBanner
+                                  : copy.arena.youLostBanner}
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-[#E5ECE8] truncate">
+                                {`${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
+                                {finishReasonText ? ` · ${finishReasonText}` : ''}
                               </p>
-                            )}
-                            <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
-                              {copy.arena.creditedPrefix}
-                              {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}: {match.commissionETB}{' '}
-                              ETB)
-                            </p>
+                              <p className="mt-1 font-mono text-xs text-[#FCA5A5] tabular-nums">
+                                {copy.arena.stakeSettledPrefix}
+                                {match.stakeETB} ETB
+                              </p>
+                            </div>
                           </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div
+                          data-testid="victory-celebration-card"
+                          className="animate-victory-pop relative overflow-hidden rounded-lg border border-[#D4AF37]/60 bg-gradient-to-br from-[#D4AF37]/20 via-[#182922] to-[#13201A] p-3.5"
+                        >
+                          <div
+                            aria-hidden="true"
+                            className="animate-victory-shimmer pointer-events-none absolute inset-y-0 left-0 w-1/2 bg-gradient-to-r from-transparent via-[#F3D778]/25 to-transparent"
+                          />
+                          <div className="relative flex items-start gap-2.5">
+                            <div className="animate-trophy-celebrate flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/20 text-[#D4AF37]">
+                              <Trophy className="h-4 w-4" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="font-display font-bold text-sm sm:text-base text-[#F3D778] truncate">
+                                {isWinnerMe
+                                  ? copy.arena.youWonBanner
+                                  : `${match.players?.[match.winner]?.displayName ?? copy.arena.winnerFallback} ${copy.arena.wonSuffix}`}
+                              </div>
+                              {finishReasonText && (
+                                <p className="mt-0.5 text-[11px] text-[#FDE68A]">
+                                  {finishReasonText}
+                                </p>
+                              )}
+                              <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
+                                {copy.arena.creditedPrefix}
+                                {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}:{' '}
+                                {match.commissionETB} ETB)
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      )
                     ) : (
                       <button
                         type="button"

@@ -1585,7 +1585,7 @@ export class ClubStore {
       };
     }
 
-    const wasLocked = this.lockedMatchUserKeys.has(key) || user.lockedStakeETB >= economics.stakeETB;
+    const wasLocked = user.lockedStakeETB >= economics.stakeETB;
     if (!wasLocked && user.balanceETB < economics.stakeETB) {
       return {
         settled: false,
@@ -1714,10 +1714,19 @@ export class ClubStore {
         this.settledMatchUserKeys.add(wKey);
         this.lockedMatchUserKeys.delete(wKey);
         winnerSettled = true;
-        winnerUser.lockedStakeETB = Math.max(
-          0,
-          Math.round((winnerUser.lockedStakeETB - match.stakeETB) * 100) / 100
-        );
+        if (winnerUser.lockedStakeETB >= match.stakeETB) {
+          winnerUser.lockedStakeETB = Math.max(
+            0,
+            Math.round((winnerUser.lockedStakeETB - match.stakeETB) * 100) / 100
+          );
+        } else {
+          const shortfall = Math.max(0, Math.round((match.stakeETB - winnerUser.lockedStakeETB) * 100) / 100);
+          winnerUser.lockedStakeETB = 0;
+          winnerUser.balanceETB = Math.max(
+            0,
+            Math.round((winnerUser.balanceETB - Math.min(winnerUser.balanceETB, shortfall)) * 100) / 100
+          );
+        }
         winnerUser.balanceETB =
           Math.round((winnerUser.balanceETB + match.winnerPayoutETB) * 100) / 100;
         winnerUser.wins += 1;
@@ -1770,10 +1779,19 @@ export class ClubStore {
         this.settledMatchUserKeys.add(lKey);
         this.lockedMatchUserKeys.delete(lKey);
         loserSettled = true;
-        loserUser.lockedStakeETB = Math.max(
-          0,
-          Math.round((loserUser.lockedStakeETB - match.stakeETB) * 100) / 100
-        );
+        if (loserUser.lockedStakeETB >= match.stakeETB) {
+          loserUser.lockedStakeETB = Math.max(
+            0,
+            Math.round((loserUser.lockedStakeETB - match.stakeETB) * 100) / 100
+          );
+        } else {
+          const shortfall = Math.max(0, Math.round((match.stakeETB - loserUser.lockedStakeETB) * 100) / 100);
+          loserUser.lockedStakeETB = 0;
+          loserUser.balanceETB = Math.max(
+            0,
+            Math.round((loserUser.balanceETB - Math.min(loserUser.balanceETB, shortfall)) * 100) / 100
+          );
+        }
         loserUser.losses += 1;
         loserUser.matchesPlayed += 1;
         loserUser.matchStats = this.computeMatchStats(

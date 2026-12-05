@@ -1560,6 +1560,7 @@ export function createClubServer(): ClubServerInstance {
   app.post('/api/matches/stake-lock', async (req, res) => {
     const user = await resolveSessionUser(req, res);
     if (!user) return;
+    await syncServerConfigFromFirebase();
 
     const body = (req.body ?? {}) as {
       matchId?: string;
@@ -2007,7 +2008,15 @@ export function createClubServer(): ClubServerInstance {
       const oppColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
       finishMatchByForfeit(match, oppColor, 'forfeit');
     }
-    res.json({ match });
+    await awaitPendingUserRtdbOps(user.id);
+    const finalUser = store.users.get(user.id) ?? user;
+    const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
+    res.json({
+      match,
+      user: finalUser,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
+      ledger: store.getUserLedger(user.id),
+    });
   });
 
   const isTransactionRefUsed = (rawCode: string, excludeDepositId?: string): boolean => {

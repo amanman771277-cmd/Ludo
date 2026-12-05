@@ -2513,8 +2513,13 @@ export default function App() {
 
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+      const isLocalClientMatch = activeMatch?.id.startsWith('match_local_') ?? false;
 
-      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
+      if (token && wsOpen && activeMatch?.players?.yellow?.isBot && !isLocalClientMatch) {
+        if (sendWs('match:forfeit', { matchId })) return;
+      }
+
+      if (token && !isLocalClientMatch) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/forfeit`, {
             method: 'POST',
@@ -2526,7 +2531,21 @@ export default function App() {
             body: JSON.stringify({}),
           });
           if (res.ok) {
-            const data = await safeJson<{ match?: MatchState }>(res);
+            const data = await safeJson<{
+              match?: MatchState;
+              user?: UserProfile;
+              ledger?: LedgerEntry[];
+              walletCheckpoint?: string;
+            }>(res);
+            if (data?.walletCheckpoint && data.user) {
+              setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+            }
+            if (data?.user && userRef.current?.id === data.user.id) {
+              commitServerUserProfile(data.user);
+            }
+            if (Array.isArray(data?.ledger)) {
+              setLedger(toSafeArray<LedgerEntry>(data.ledger));
+            }
             if (data?.match) {
               applyIncomingMatchState(data.match);
               void fetchBootstrap(token);
@@ -2534,21 +2553,19 @@ export default function App() {
             return;
           }
           if (res.status === 404) {
-            if (databaseBackend === 'rtdb') {
+            if (databaseBackend === 'rtdb' && !isLocalClientMatch) {
               const rtdbMatch = await fetchRealtimeMatchState(matchId);
               if (rtdbMatch) {
                 rtdbMatchIdsRef.current.add(matchId);
                 setRtdbActiveMatchId(matchId);
                 await executeRtdbForfeit();
+                return;
               }
             }
-            return;
           }
         } catch {
           if (sendWs('match:forfeit', { matchId })) return;
         }
-      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
-        if (sendWs('match:forfeit', { matchId })) return;
       }
 
       if (activeMatch && activeMatch.id === matchId) {
@@ -2567,7 +2584,7 @@ export default function App() {
         }
       }
     },
-    [activeMatch, applyIncomingMatchState, fetchBootstrap, isRtdbMatchId, sendWs, showToast]
+    [activeMatch, applyIncomingMatchState, commitServerUserProfile, fetchBootstrap, isRtdbMatchId, sendWs, showToast]
   );
 
   const handleUpdateProfileName = async (name: string) => {

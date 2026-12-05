@@ -1772,7 +1772,7 @@ export async function syncMatchSettlementRtdb(input: {
         return;
       }
 
-      const wasMatchLocked = Boolean(lockedMap[input.matchId]) || curStake >= input.stakeETB;
+      const wasMatchLocked = curStake >= input.stakeETB;
       if (!wasMatchLocked && curBal < input.stakeETB && input.won) {
         return;
       }

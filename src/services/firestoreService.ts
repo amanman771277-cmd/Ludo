@@ -611,6 +611,33 @@ export async function markLobbyPresenceOffline(uid: string): Promise<void> {
   await upsertLobbyPresenceByUid(uid, false);
 }
 
+function buildLobbyPresenceUpdate(
+  userData: Record<string, unknown>,
+  overrides: {
+    displayName?: string;
+    handle?: string;
+    currentTier?: number;
+    balanceETB?: number;
+    wins?: number;
+    isOnline?: boolean;
+    status?: 'active' | 'suspended';
+    lastActiveAtMs?: number;
+  } = {}
+): Record<string, unknown> {
+  return {
+    displayName: overrides.displayName ?? String(userData.displayName ?? 'Player'),
+    handle: overrides.handle ?? String(userData.handle ?? '@player'),
+    currentTier: overrides.currentTier ?? Number(userData.currentTier ?? 100),
+    balanceETB: overrides.balanceETB ?? Number(userData.balanceETB ?? 0),
+    wins: overrides.wins ?? Number(userData.wins ?? 0),
+    isAdmin: Boolean(userData.isAdmin),
+    status: overrides.status ?? (userData.status === 'suspended' ? 'suspended' : 'active'),
+    ...(overrides.isOnline !== undefined ? { isOnline: overrides.isOnline } : {}),
+    lastActiveAtMs: overrides.lastActiveAtMs ?? Date.now(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
 export async function updateUserProfileNameInFirestore(
   uid: string,
   cleanName: string
@@ -625,6 +652,7 @@ export async function updateUserProfileNameInFirestore(
       const presenceRef = doc(db!, 'lobbyPresence', uid);
       const [userSnap, presenceSnap] = await Promise.all([tx.get(userRef), tx.get(presenceRef)]);
       if (!userSnap.exists()) return;
+      const u = userSnap.data() as Record<string, unknown>;
 
       tx.update(userRef, {
         displayName: cleanName,
@@ -633,12 +661,13 @@ export async function updateUserProfileNameInFirestore(
       });
 
       if (presenceSnap.exists()) {
-        tx.update(presenceRef, {
-          displayName: cleanName,
-          handle,
-          lastActiveAtMs: Date.now(),
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(u, {
+            displayName: cleanName,
+            handle,
+          })
+        );
       }
     });
   } catch (err) {
@@ -694,12 +723,13 @@ export async function updateUserTierInFirestore(uid: string, currentTier: number
       });
 
       if (presenceSnap.exists()) {
-        tx.update(presenceRef, {
-          currentTier,
-          ...(!effectiveAdmin && userStatus === 'active' ? { isOnline: true } : {}),
-          lastActiveAtMs: Date.now(),
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(u, {
+            currentTier,
+            ...(!effectiveAdmin && userStatus === 'active' ? { isOnline: true } : {}),
+          })
+        );
       } else if (!effectiveAdmin && userStatus === 'active') {
         tx.set(presenceRef, {
           userId: uid,
@@ -926,11 +956,13 @@ export async function createWithdrawalInFirestore(input: {
       });
 
       if (presenceSnap.exists()) {
-        tx.update(presenceRef, {
-          balanceETB: nextBalanceETB,
-          lastActiveAtMs: nowMs,
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(userData, {
+            balanceETB: nextBalanceETB,
+            lastActiveAtMs: nowMs,
+          })
+        );
       }
 
       tx.set(wdRef, {
@@ -1047,11 +1079,12 @@ export async function reconcileExpiredWithdrawalsInFirestore(
         });
 
         if (presenceSnap.exists()) {
-          tx.update(presenceRef, {
-            balanceETB: nextBal,
-            lastActiveAtMs: Date.now(),
-            updatedAt: serverTimestamp(),
-          });
+          tx.update(
+            presenceRef,
+            buildLobbyPresenceUpdate(userData, {
+              balanceETB: nextBal,
+            })
+          );
         }
 
         tx.set(doc(db!, 'ledger', ledId), {
@@ -1140,11 +1173,13 @@ export async function syncMatchStakeLockInFirestore(
       });
 
       if (presenceSnap.exists()) {
-        tx.update(presenceRef, {
-          balanceETB: nextBal,
-          lastActiveAtMs: nowMs,
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(d, {
+            balanceETB: nextBal,
+            lastActiveAtMs: nowMs,
+          })
+        );
       }
 
       tx.set(doc(db!, 'ledger', ledId), {
@@ -1224,7 +1259,7 @@ export async function syncMatchSettlementInFirestore(input: {
         return;
       }
 
-      const wasMatchLocked = Boolean(lockedMap[input.matchId]) || curStake >= input.stakeETB;
+      const wasMatchLocked = curStake >= input.stakeETB;
       if (!wasMatchLocked && curBal < input.stakeETB && input.won) return;
 
       let baseBal = curBal;
@@ -1282,12 +1317,14 @@ export async function syncMatchSettlementInFirestore(input: {
       });
 
       if (presenceSnap.exists()) {
-        tx.update(presenceRef, {
-          balanceETB: nextBal,
-          wins: nextWins,
-          lastActiveAtMs: nowMs,
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(d, {
+            balanceETB: nextBal,
+            wins: nextWins,
+            lastActiveAtMs: nowMs,
+          })
+        );
       }
 
       if (input.won) {
@@ -1310,7 +1347,6 @@ export async function syncMatchSettlementInFirestore(input: {
       if (!recentSnap.exists()) {
         tx.set(recentRef, {
           id: rmId,
-          matchId: input.matchId,
           stakeETB: input.stakeETB,
           poolETB: input.stakeETB * 2,
           commissionETB: input.commissionETB,
@@ -1499,10 +1535,13 @@ export async function adminReviewDepositInFirestore(
         });
 
         if (presenceSnap.exists()) {
-          tx.update(presenceRef, {
-            balanceETB: nextBal,
-            updatedAt: serverTimestamp(),
-          });
+          tx.update(
+            presenceRef,
+            buildLobbyPresenceUpdate(uData, {
+              balanceETB: nextBal,
+              lastActiveAtMs: nowMs,
+            })
+          );
         }
 
         tx.set(doc(db!, 'ledger', ledId), {
@@ -1614,10 +1653,13 @@ export async function adminReviewWithdrawalInFirestore(
             updatedAt: serverTimestamp(),
           });
           if (presenceSnap.exists()) {
-            tx.update(presenceRef, {
-              balanceETB: nextBal,
-              updatedAt: serverTimestamp(),
-            });
+            tx.update(
+              presenceRef,
+              buildLobbyPresenceUpdate(uData, {
+                balanceETB: nextBal,
+                lastActiveAtMs: nowMs,
+              })
+            );
           }
           tx.set(doc(db!, 'ledger', ledId), {
             id: ledId,
@@ -1742,10 +1784,21 @@ export async function adminUpdateUserInFirestore(
       tx.update(userRef, updates);
 
       if (presenceSnap.exists() && Object.keys(presenceUpdates).length > 0) {
-        tx.update(presenceRef, {
-          ...presenceUpdates,
-          updatedAt: serverTimestamp(),
-        });
+        tx.update(
+          presenceRef,
+          buildLobbyPresenceUpdate(d, {
+            ...(typeof presenceUpdates.balanceETB === 'number'
+              ? { balanceETB: presenceUpdates.balanceETB }
+              : {}),
+            ...(presenceUpdates.status === 'active' || presenceUpdates.status === 'suspended'
+              ? { status: presenceUpdates.status }
+              : {}),
+            ...(typeof presenceUpdates.isOnline === 'boolean'
+              ? { isOnline: presenceUpdates.isOnline }
+              : {}),
+            lastActiveAtMs: nowMs,
+          })
+        );
       }
     });
   } catch (err) {
