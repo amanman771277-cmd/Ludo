@@ -33,6 +33,15 @@ const ADMIN_EMAILS = new Set([
   'amanuelyohannes929@gmail.com',
 ]);
 
+function isAdminTelegramUsernameRtdb(username?: string | null): boolean {
+  const rawList = (process.env.ADMIN_TELEGRAM_USERNAMES || 'amanman777')
+    .split(',')
+    .map((s) => s.trim().replace(/^@+/, '').toLowerCase())
+    .filter((s) => /^[a-z0-9_]{2,32}$/.test(s));
+  const normalized = (username ?? '').trim().replace(/^@+/, '').toLowerCase();
+  return Boolean(normalized && rawList.includes(normalized));
+}
+
 interface CachedAdminToken {
   idToken: string;
   expiresAtMs: number;
@@ -2378,6 +2387,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
         accountHolderName: input.displayName,
       },
     };
+    const isTelegramAdmin = isAdminTelegramUsernameRtdb(input.username);
     const newUserRecord: Record<string, unknown> = {
       id: uid,
       authProvider: 'telegram',
@@ -2386,7 +2396,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       firstName: input.firstName,
       displayName: input.displayName,
       handle: input.handle,
-      isAdmin: false,
+      isAdmin: isTelegramAdmin,
       balanceETB: 600,
       lockedStakeETB: 0,
       lockedWithdrawalETB: 0,
@@ -2443,7 +2453,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
         ...(input.username ? { telegramUsername: input.username } : {}),
         displayName: input.displayName,
         handle: input.handle,
-        isAdmin: false,
+        isAdmin: isTelegramAdmin,
         balanceETB: 600,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
@@ -2483,9 +2493,9 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
           currentTier: 100,
           balanceETB: 600,
           wins: 0,
-          isOnline: true,
-          online: true,
-          isAdmin: false,
+          isOnline: !isTelegramAdmin,
+          online: !isTelegramAdmin,
+          isAdmin: isTelegramAdmin,
           status: 'active',
           lastActiveAtMs: nowMs,
           updatedAt: nowMs,
@@ -2505,13 +2515,15 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
 
   if (userResData && !userProfile) {
     const mapped = mapRtdbRecordToUserProfile(uid, userResData);
+    const effectiveTgUsername = input.username ?? mapped.telegramUsername;
+    const isTelegramAdmin = isAdminTelegramUsernameRtdb(effectiveTgUsername);
     userProfile = {
       ...mapped,
       id: uid,
       authProvider: 'telegram',
       telegramId: uid,
-      ...(input.username ? { telegramUsername: input.username } : {}),
-      isAdmin: false,
+      ...(effectiveTgUsername ? { telegramUsername: effectiveTgUsername } : {}),
+      isAdmin: isTelegramAdmin,
       online: true,
     };
 
@@ -2520,6 +2532,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       [`users/${uid}/telegramId`]: uid,
       [`users/${uid}/firstName`]: input.firstName,
       ...(input.username ? { [`users/${uid}/telegramUsername`]: input.username } : {}),
+      [`users/${uid}/isAdmin`]: isTelegramAdmin,
       [`users/${uid}/online`]: true,
       [`users/${uid}/updatedAt`]: nowMs,
       [`lobbyPresence/${uid}`]: {
@@ -2533,9 +2546,9 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
         currentTier: userProfile.currentTier,
         balanceETB: userProfile.balanceETB,
         wins: userProfile.wins,
-        isOnline: true,
-        online: true,
-        isAdmin: false,
+        isOnline: !isTelegramAdmin,
+        online: !isTelegramAdmin,
+        isAdmin: isTelegramAdmin,
         status: userProfile.status,
         lastActiveAtMs: nowMs,
         updatedAt: nowMs,
@@ -2598,6 +2611,7 @@ export async function syncServerUserStateToRtdb(user: UserProfile): Promise<bool
     [`users/${user.id}/lockedWithdrawalETB`]: user.lockedWithdrawalETB ?? 0,
     [`users/${user.id}/lastDepositAtMs`]: user.lastDepositAt,
     [`users/${user.id}/online`]: user.online,
+    [`users/${user.id}/isAdmin`]: Boolean(user.isAdmin),
     [`users/${user.id}/currentTier`]: user.currentTier,
     [`users/${user.id}/status`]: user.status,
     [`users/${user.id}/wins`]: user.wins,
@@ -2824,6 +2838,62 @@ export async function fetchRtdbUserAndLedger(uid: string): Promise<{
     withdrawals: withdrawals.sort((a, b) => b.createdAt - a.createdAt),
     ledger: ledger.sort((a, b) => b.createdAt - a.createdAt),
   };
+}
+
+export async function fetchAdminCollectionsFromRtdb(): Promise<{
+  users: UserProfile[];
+  deposits: DepositRecord[];
+  withdrawals: WithdrawalRequest[];
+  smsLogs: SmsLogRecord[];
+} | null> {
+  if (!isRtdbBridgeReady()) return null;
+  const [usersRes, depositsRes, withdrawalsRes, smsLogsRes] = await Promise.all([
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('users'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('withdrawals'),
+    rtdbQueryLimitToLast<Record<string, Record<string, unknown>>>('smsLogs', 80),
+  ]);
+  if (!usersRes.ok && !depositsRes.ok && !withdrawalsRes.ok && !smsLogsRes.ok) {
+    return null;
+  }
+
+  const users: UserProfile[] =
+    usersRes.ok && usersRes.data
+      ? Object.entries(usersRes.data)
+          .filter(([, raw]) => raw && typeof raw === 'object')
+          .map(([uid, raw]) => mapRtdbRecordToUserProfile(uid, raw))
+      : [];
+  const deposits: DepositRecord[] =
+    depositsRes.ok && depositsRes.data
+      ? Object.entries(depositsRes.data)
+          .filter(([, raw]) => raw && typeof raw === 'object')
+          .map(([id, raw]) => mapRtdbRecordToDeposit(id, raw))
+          .sort((a, b) => b.createdAt - a.createdAt)
+      : [];
+  const withdrawals: WithdrawalRequest[] =
+    withdrawalsRes.ok && withdrawalsRes.data
+      ? Object.entries(withdrawalsRes.data)
+          .filter(([, raw]) => raw && typeof raw === 'object')
+          .map(([id, raw]) => mapRtdbRecordToWithdrawal(id, raw))
+          .sort((a, b) => b.createdAt - a.createdAt)
+      : [];
+  const smsLogs: SmsLogRecord[] =
+    smsLogsRes.ok && smsLogsRes.data
+      ? collectNormalizedCandidates(smsLogsRes.data, 'smsLogs')
+          .map((item) => ({
+            id: item.id,
+            channel: item.channel,
+            referenceId: item.referenceId,
+            amount: item.amount,
+            rawText: item.rawText,
+            matched: item.matched,
+            matchedDepositId: item.matchedDepositId ?? null,
+            receivedAt: item.receivedAtMs,
+          }))
+          .sort((a, b) => b.receivedAt - a.receivedAt)
+      : [];
+
+  return { users, deposits, withdrawals, smsLogs };
 }
 
 export async function fetchRtdbMatchRawServer(

@@ -7,7 +7,13 @@ import {
   type Auth,
 } from 'firebase/auth';
 import { getDatabase, type Database } from 'firebase/database';
-import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import appletConfig from '../firebase-applet-config.json';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'amanuelyohannes929@gmail.com';
@@ -175,11 +181,15 @@ if (isFirebaseConfigured) {
   if (databaseBackend === 'rtdb') {
     rtdbInstance = getDatabase(app, resolvedConfig.databaseURL);
   } else {
-    const databaseId = resolvedConfig.firestoreDatabaseId?.trim();
-    dbInstance =
-      databaseId && databaseId !== '(default)'
-        ? getFirestore(app, databaseId)
-        : getFirestore(app);
+    const databaseId = resolvedConfig.firestoreDatabaseId?.trim() ?? '';
+    const hasCustomDatabaseId = Boolean(databaseId && databaseId !== '(default)');
+    try {
+      dbInstance = hasCustomDatabaseId
+        ? initializeFirestore(app, { experimentalForceLongPolling: true }, databaseId)
+        : initializeFirestore(app, { experimentalForceLongPolling: true });
+    } catch {
+      dbInstance = hasCustomDatabaseId ? getFirestore(app, databaseId) : getFirestore(app);
+    }
   }
 }
 
@@ -255,15 +265,30 @@ export async function testConnection(): Promise<boolean> {
   if (!db) {
     return false;
   }
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return true;
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
+      const isTransientOffline =
+        msg.includes('the client is offline') || msg.includes('unavailable');
+      if (isTransientOffline && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        continue;
+      }
+      if (
+        error instanceof Error &&
+        error.message.includes('the client is offline') &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        console.error('Please check your Firebase configuration.');
+      }
+      return false;
     }
-    return false;
   }
+  return false;
 }
 
 void testConnection();

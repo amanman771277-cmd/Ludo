@@ -316,14 +316,17 @@ export default function App() {
               return false;
             }
 
+            const isTelegramAdmin = Boolean(
+              data.isAdmin && data.adminToken && data.user.isAdmin
+            );
             if (data.walletCheckpoint) {
               setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
             }
             setAuthToken(data.authToken);
             authTokenRef.current = data.authToken;
-            setAdminToken(null);
-            adminTokenRef.current = null;
-            setAdminDashboard(null);
+            setAdminToken(isTelegramAdmin ? data.adminToken! : null);
+            adminTokenRef.current = isTelegramAdmin ? data.adminToken! : null;
+            setAdminDashboard(isTelegramAdmin ? (data.adminDashboard ?? null) : null);
             setIsFirebaseAdmin(false);
             setPendingGoogleUser(null);
             setAuthFlowError(null);
@@ -354,6 +357,25 @@ export default function App() {
                   payload: { token: data.authToken },
                 })
               );
+              if (isTelegramAdmin && data.adminToken) {
+                wsRef.current.send(
+                  JSON.stringify({
+                    type: 'admin:subscribe',
+                    payload: { token: data.adminToken },
+                  })
+                );
+              }
+            }
+
+            const hasLiveUnfinishedMatch = Boolean(
+              data.activeMatch && data.activeMatch.phase !== 'FINISHED'
+            );
+            if (isTelegramAdmin && adminAutoRedirectedUidRef.current !== data.user.id) {
+              adminAutoRedirectedUidRef.current = data.user.id;
+              if (!hasLiveUnfinishedMatch) {
+                setActiveView('admin');
+                safePushPath('/admin');
+              }
             }
 
             const safeNotices = toSafeArray<string>(data.notifications);
@@ -361,7 +383,11 @@ export default function App() {
               showToast(safeNotices[safeNotices.length - 1]);
             } else if (!telegramWelcomeShownRef.current) {
               telegramWelcomeShownRef.current = true;
-              showToast(`${copyRef.current.app.welcomePrefix} ${data.user.displayName}!`);
+              showToast(
+                isTelegramAdmin
+                  ? copyRef.current.app.signedInAdmin
+                  : `${copyRef.current.app.welcomePrefix} ${data.user.displayName}!`
+              );
             }
 
             return true;
@@ -487,6 +513,9 @@ export default function App() {
         }
         const data = await safeJson<{
           user: UserProfile | null;
+          isAdmin?: boolean;
+          adminToken?: string;
+          adminDashboard?: AdminDashboardPayload;
           config: SystemConfig;
           onlineInTier: UserProfile[];
           tierCounts: Record<number, number>;
@@ -525,6 +554,37 @@ export default function App() {
               setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
             }
             commitServerUserProfile(data.user ?? null);
+            if (data.user?.authProvider === 'telegram') {
+              const isTelegramAdmin = Boolean(
+                data.isAdmin && data.adminToken && data.user.isAdmin
+              );
+              if (isTelegramAdmin && data.adminToken) {
+                setAdminToken(data.adminToken);
+                adminTokenRef.current = data.adminToken;
+                if (data.adminDashboard) {
+                  setAdminDashboard(data.adminDashboard);
+                }
+                if (wsRef.current?.readyState === WebSocket.OPEN) {
+                  wsRef.current.send(
+                    JSON.stringify({
+                      type: 'admin:subscribe',
+                      payload: { token: data.adminToken },
+                    })
+                  );
+                }
+                if (adminAutoRedirectedUidRef.current !== data.user.id) {
+                  adminAutoRedirectedUidRef.current = data.user.id;
+                  if (!data.activeMatch || data.activeMatch.phase === 'FINISHED') {
+                    setActiveView('admin');
+                    safePushPath('/admin');
+                  }
+                }
+              } else if (!data.user.isAdmin && !isFirebaseAdminRef.current) {
+                setAdminToken(null);
+                adminTokenRef.current = null;
+                setAdminDashboard(null);
+              }
+            }
             if (!hasFirestoreConfigRef.current && data.config) {
               setConfig({
                 ...data.config,

@@ -7,6 +7,7 @@ import { analyzePaymentScreenshot } from './geminiOcr.ts';
 import { isSafeReceiptReference, uploadReceiptToCloudinary } from './cloudinary.ts';
 import {
   checkTxRefUsedInRtdb,
+  fetchAdminCollectionsFromRtdb,
   fetchAuthoritativeFirebaseProfileWithIdToken,
   fetchRtdbMatchRawServer,
   fetchRtdbUserAndLedger,
@@ -318,10 +319,17 @@ export function createClubServer(): ClubServerInstance {
     }
     if (!rtdbUser) return null;
     const existing = store.users.get(rtdbUser.id);
+    const isTelegram =
+      existing?.authProvider === 'telegram' || rtdbUser.authProvider === 'telegram';
+    const tgUsername = existing?.telegramUsername ?? rtdbUser.telegramUsername;
     const reconciled = reconcileUserProfileProgress(existing, {
       ...rtdbUser,
-      ...(existing?.authProvider === 'telegram'
-        ? { authProvider: 'telegram' as const, isAdmin: false }
+      ...(isTelegram
+        ? {
+            authProvider: 'telegram' as const,
+            ...(tgUsername ? { telegramUsername: tgUsername } : {}),
+            isAdmin: store.isAdminTelegramUsername(tgUsername),
+          }
         : {}),
     });
     store.users.set(rtdbUser.id, reconciled);
@@ -335,6 +343,71 @@ export function createClubServer(): ClubServerInstance {
     }
     store.scheduleSnapshotSave();
     return reconciled;
+  };
+
+  let lastAdminRtdbHydrateAt = 0;
+  const hydrateAdminCollectionsFromRtdb = async (force = false): Promise<void> => {
+    if (!isRtdbBridgeReady()) return;
+    const now = Date.now();
+    if (!force && now - lastAdminRtdbHydrateAt < 4000) return;
+    lastAdminRtdbHydrateAt = now;
+
+    const remote = await fetchAdminCollectionsFromRtdb().catch(() => null);
+    if (!remote) return;
+
+    for (const remoteUser of remote.users) {
+      if (!remoteUser?.id || remoteUser.isBot || remoteUser.id === 'usr_admin') continue;
+      const existing = store.users.get(remoteUser.id);
+      const isTg = remoteUser.authProvider === 'telegram' || existing?.authProvider === 'telegram';
+      const tgUsername = existing?.telegramUsername ?? remoteUser.telegramUsername;
+      const merged = reconcileUserProfileProgress(existing, {
+        ...remoteUser,
+        ...(isTg
+          ? {
+              authProvider: 'telegram' as const,
+              ...(tgUsername ? { telegramUsername: tgUsername } : {}),
+              isAdmin: store.isAdminTelegramUsername(tgUsername),
+            }
+          : {}),
+      });
+      if (existing?.online) {
+        merged.online = true;
+      }
+      store.users.set(merged.id, merged);
+    }
+
+    for (const dep of remote.deposits) {
+      const idx = store.deposits.findIndex((d) => d.id === dep.id);
+      if (idx === -1) {
+        store.deposits.push(dep);
+      } else if (store.deposits[idx].status === 'Pending Review' && dep.status !== 'Pending Review') {
+        store.deposits[idx] = dep;
+      }
+      if (dep.status === 'Verified' && dep.transactionCode) {
+        store.usedTransactionCodes.add(dep.transactionCode);
+        store.usedTransactionCodes.add(compactTransactionRef(dep.transactionCode));
+      }
+    }
+
+    for (const wd of remote.withdrawals) {
+      const idx = store.withdrawals.findIndex((w) => w.id === wd.id);
+      if (idx === -1) {
+        store.withdrawals.push(wd);
+      } else if (store.withdrawals[idx].status === 'Pending' && wd.status !== 'Pending') {
+        store.withdrawals[idx] = wd;
+      }
+    }
+
+    for (const sms of remote.smsLogs) {
+      if (!store.smsLogs.some((s) => s.id === sms.id)) {
+        store.smsLogs.push(sms);
+      }
+    }
+
+    store.deposits.sort((a, b) => b.createdAt - a.createdAt);
+    store.withdrawals.sort((a, b) => b.createdAt - a.createdAt);
+    store.smsLogs.sort((a, b) => b.receivedAt - a.receivedAt);
+    store.smsLogs = store.smsLogs.slice(0, 100);
   };
 
   const persistServerMatchLockToRtdb = (
@@ -1092,11 +1165,14 @@ export function createClubServer(): ClubServerInstance {
           }
         } else if (fresh.user) {
           const currentInStore = store.users.get(responseUser.id) ?? responseUser;
+          const effectiveTgUsername = currentInStore.telegramUsername ?? fresh.user.telegramUsername;
+          const isTelegramAdmin = store.isAdminTelegramUsername(effectiveTgUsername);
           const refreshed: UserProfile = {
             ...fresh.user,
             authProvider: 'telegram',
             telegramId: currentInStore.telegramId ?? fresh.user.id,
-            isAdmin: false,
+            ...(effectiveTgUsername ? { telegramUsername: effectiveTgUsername } : {}),
+            isAdmin: isTelegramAdmin,
             online: true,
           };
           const reconciled = reconcileUserProfileProgress(currentInStore, refreshed);
@@ -1153,9 +1229,20 @@ export function createClubServer(): ClubServerInstance {
 
     const notifications = store.consumeUserNotices(responseUser.id);
     const walletCheckpoint = attachCheckpointHeader(res, responseUser.id);
+    const tgAdminToken = store.issueAdminTokenForVerifiedTelegramAdmin(responseUser);
+    if (tgAdminToken) {
+      await hydrateAdminCollectionsFromRtdb();
+    }
     res.json({
       user: responseUser,
       ...(walletCheckpoint ? { walletCheckpoint } : {}),
+      ...(tgAdminToken
+        ? {
+            isAdmin: true,
+            adminToken: tgAdminToken,
+            adminDashboard: store.getAdminDashboard(),
+          }
+        : {}),
       config: store.config,
       onlineInTier: store.getOnlinePlayersForTier(tier, responseUser.id),
       tierCounts: getTierOnlineCounts(),
@@ -1276,20 +1363,24 @@ export function createClubServer(): ClubServerInstance {
         username: verified.username,
       });
 
-      const { user: authUser, authToken, isNewUser } = store.authenticateTelegramUser({
-        telegramId: verified.telegramId,
-        displayName: verified.displayName,
-        handle: verified.handle,
-        username: verified.username,
-        rtdbHydration,
-        requireRtdb,
-      });
+      const { user: authUser, authToken, adminToken, isNewUser } =
+        store.authenticateTelegramUser({
+          telegramId: verified.telegramId,
+          displayName: verified.displayName,
+          handle: verified.handle,
+          username: verified.username,
+          authoritativeUsername: true,
+          rtdbHydration,
+          requireRtdb,
+        });
 
       await reconcileExpiredWithdrawals();
       let user = store.users.get(authUser.id) ?? authUser;
       if (checkpointToken && !requireRtdb && !isRtdbBridgeReady()) {
         const hydrated = store.hydrateFromWalletCheckpoint(checkpointToken, verified.telegramId);
         if (hydrated) {
+          hydrated.isAdmin = Boolean(adminToken);
+          store.users.set(hydrated.id, hydrated);
           user = hydrated;
         }
       }
@@ -1308,6 +1399,10 @@ export function createClubServer(): ClubServerInstance {
         broadcastMatchState(activeMatch);
       }
 
+      if (adminToken) {
+        await hydrateAdminCollectionsFromRtdb();
+      }
+
       broadcastLobbyState();
       broadcastAdminDashboard();
 
@@ -1317,7 +1412,10 @@ export function createClubServer(): ClubServerInstance {
         authToken,
         user,
         ...(walletCheckpoint ? { walletCheckpoint } : {}),
-        isAdmin: false,
+        isAdmin: Boolean(adminToken),
+        ...(adminToken
+          ? { adminToken, adminDashboard: store.getAdminDashboard() }
+          : {}),
         ledger: store.getUserLedger(user.id),
         deposits: store.getUserDeposits(user.id),
         withdrawals: store.getUserWithdrawals(user.id),
@@ -1491,11 +1589,13 @@ export function createClubServer(): ClubServerInstance {
           }
         } else if (fresh.user) {
           const current = store.users.get(user.id) ?? user;
+          const effectiveTgUsername = current.telegramUsername ?? fresh.user.telegramUsername;
           const merged = reconcileUserProfileProgress(current, {
             ...fresh.user,
             authProvider: 'telegram',
             telegramId: current.telegramId ?? fresh.user.id,
-            isAdmin: false,
+            ...(effectiveTgUsername ? { telegramUsername: effectiveTgUsername } : {}),
+            isAdmin: store.isAdminTelegramUsername(effectiveTgUsername),
           });
           store.users.set(user.id, merged);
           if ((current.matchesPlayed ?? 0) > (fresh.user.matchesPlayed ?? 0)) {
@@ -2890,6 +2990,7 @@ export function createClubServer(): ClubServerInstance {
 
   app.get('/api/admin/dashboard', requireAdminAuth, async (_req, res) => {
     await syncServerConfigFromFirebase();
+    await hydrateAdminCollectionsFromRtdb();
     await reconcileExpiredWithdrawals();
     res.json(store.getAdminDashboard());
   });

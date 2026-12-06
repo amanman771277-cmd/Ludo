@@ -81,6 +81,12 @@ export class ClubStore {
     'amanman771277@gmail.com',
     'amanuelyohannes929@gmail.com',
   ]);
+  readonly adminTelegramUsernames = new Set(
+    (process.env.ADMIN_TELEGRAM_USERNAMES || 'amanman777')
+      .split(',')
+      .map((s) => s.trim().replace(/^@+/, '').toLowerCase())
+      .filter((s) => /^[a-z0-9_]{2,32}$/.test(s))
+  );
   private adminTokens = new Set<string>();
   private revokedAdminTokens = new Set<string>();
   private readonly sessionSigningKey: Buffer;
@@ -172,6 +178,9 @@ export class ClubStore {
           const merged = reconcileUserProfileProgress(this.users.get(u.id), {
             ...u,
             online: false,
+            ...(u.authProvider === 'telegram'
+              ? { isAdmin: this.isAdminTelegramUsername(u.telegramUsername) }
+              : {}),
             matchHistory: cleanHistory,
           });
           this.users.set(u.id, merged);
@@ -287,7 +296,7 @@ export class ClubStore {
 
   issueWalletCheckpoint(userId: string): string | undefined {
     const u = this.users.get(userId);
-    if (!u || u.isBot || u.isAdmin) return undefined;
+    if (!u || u.isBot || (u.isAdmin && u.authProvider !== 'telegram')) return undefined;
     const now = Date.now();
     const compactHist = mergeMatchHistories(u.matchHistory).slice(0, 30);
     return this.signPayload('alcw1', {
@@ -339,16 +348,17 @@ export class ClubStore {
     const matchesPlayed = Math.max(Number(parsed.mp ?? 0) || 0, wins + losses, history.length);
     const rev = Math.max(Number(parsed.rev ?? 0) || 0, 1);
 
+    const isTelegramUser = parsed.prv === 'telegram' || /^\d{4,20}$/.test(expectedUid);
+    const isTelegramAdmin = isTelegramUser && this.isAdminTelegramUsername(parsed.tgu);
+
     const checkpointProfile: UserProfile = {
       id: expectedUid,
       authProvider: parsed.prv ?? (/^\d{4,20}$/.test(expectedUid) ? 'telegram' : 'local'),
-      ...((parsed.prv === 'telegram' || /^\d{4,20}$/.test(expectedUid))
-        ? { telegramId: expectedUid }
-        : {}),
+      ...(isTelegramUser ? { telegramId: expectedUid } : {}),
       ...(parsed.tgu ? { telegramUsername: parsed.tgu } : {}),
       displayName: String(parsed.name ?? `Player ${expectedUid.slice(-4)}`),
       handle: String(parsed.hdl ?? `@tg_${expectedUid.slice(-6)}`),
-      isAdmin: false,
+      isAdmin: isTelegramAdmin,
       balanceETB: Number(parsed.bal ?? 0) || 0,
       lockedStakeETB: Number(parsed.lck ?? 0) || 0,
       lockedWithdrawalETB: Number(parsed.wdl ?? 0) || 0,
@@ -377,10 +387,28 @@ export class ClubStore {
     return merged;
   }
 
-  isDesignatedAdminAccount(account?: { email?: string; phoneNumber?: string } | null): boolean {
+  isAdminTelegramUsername(username?: string | null): boolean {
+    const normalized = (username ?? '').trim().replace(/^@+/, '').toLowerCase();
+    return Boolean(normalized && this.adminTelegramUsernames.has(normalized));
+  }
+
+  issueAdminTokenForVerifiedTelegramAdmin(user: UserProfile | null | undefined): string | undefined {
+    if (!user || user.authProvider !== 'telegram' || !user.isAdmin) return undefined;
+    if (!this.isAdminTelegramUsername(user.telegramUsername)) return undefined;
+    return this.issueAdminToken();
+  }
+
+  isDesignatedAdminAccount(account?: {
+    email?: string;
+    phoneNumber?: string;
+    telegramUsername?: string;
+  } | null): boolean {
     if (!account) return false;
     const email = account.email?.trim().toLowerCase();
     if (email && this.adminEmails.has(email)) return true;
+    if (account.telegramUsername && this.isAdminTelegramUsername(account.telegramUsername)) {
+      return true;
+    }
     const phone = account.phoneNumber ? this.normalizePhone(account.phoneNumber) : null;
     return Boolean(phone && phone === this.adminPhone);
   }
@@ -968,9 +996,10 @@ export class ClubStore {
     displayName: string;
     handle: string;
     username?: string;
+    authoritativeUsername?: boolean;
     rtdbHydration?: TelegramRtdbLoadResult | null;
     requireRtdb?: boolean;
-  }): { user: UserProfile; authToken: string; isNewUser: boolean } {
+  }): { user: UserProfile; authToken: string; adminToken?: string; isNewUser: boolean } {
     const telegramId = input.telegramId.trim();
 
     if (input.rtdbHydration?.status === 'error') {
@@ -997,6 +1026,8 @@ export class ClubStore {
     const baseUser = rtdbUser ?? existing ?? null;
     const isNewUser = rtdbOk ? rtdbOk.isNewUser : !baseUser;
 
+    let resolvedUsername: string | undefined;
+    let isTelegramAdmin = false;
     let profile: UserProfile;
     if (baseUser) {
       const mergedHistory = mergeMatchHistories(
@@ -1017,32 +1048,39 @@ export class ClubStore {
               ...baseUser,
               matchHistory: mergedHistory,
             };
-      profile = {
+      resolvedUsername = input.authoritativeUsername
+        ? input.username
+        : (input.username ?? reconciledBase.telegramUsername);
+      isTelegramAdmin = this.isAdminTelegramUsername(resolvedUsername);
+      const nextProfile: UserProfile = {
         ...reconciledBase,
         id: telegramId,
         authProvider: 'telegram',
         telegramId,
-        ...(input.username
-          ? { telegramUsername: input.username }
-          : reconciledBase.telegramUsername
-            ? { telegramUsername: reconciledBase.telegramUsername }
-            : {}),
         displayName: reconciledBase.displayName || input.displayName,
         handle: reconciledBase.handle || input.handle,
-        isAdmin: false, // Telegram Mini App sessions never elevate to admin
+        isAdmin: isTelegramAdmin,
         online: true,
         matchHistory: mergedHistory,
         rev: Math.max(reconciledBase.rev ?? 0, 1),
       };
+      if (resolvedUsername) {
+        nextProfile.telegramUsername = resolvedUsername;
+      } else {
+        delete nextProfile.telegramUsername;
+      }
+      profile = nextProfile;
     } else {
+      resolvedUsername = input.username;
+      isTelegramAdmin = this.isAdminTelegramUsername(resolvedUsername);
       profile = {
         id: telegramId,
         authProvider: 'telegram',
         telegramId,
-        ...(input.username ? { telegramUsername: input.username } : {}),
+        ...(resolvedUsername ? { telegramUsername: resolvedUsername } : {}),
         displayName: input.displayName,
         handle: input.handle,
-        isAdmin: false,
+        isAdmin: isTelegramAdmin,
         balanceETB: 600,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
@@ -1109,7 +1147,13 @@ export class ClubStore {
 
     this.flushSnapshotSync();
     const authToken = this.issueSessionToken(telegramId);
-    return { user: profile, authToken, isNewUser };
+    const adminToken = isTelegramAdmin ? this.issueAdminToken() : undefined;
+    return {
+      user: profile,
+      authToken,
+      ...(adminToken ? { adminToken } : {}),
+      isNewUser,
+    };
   }
 
   syncFirebaseUserSession(input: {
