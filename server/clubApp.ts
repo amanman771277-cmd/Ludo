@@ -7,10 +7,12 @@ import { analyzePaymentScreenshot } from './geminiOcr.ts';
 import { isSafeReceiptReference, uploadReceiptToCloudinary } from './cloudinary.ts';
 import {
   checkTxRefUsedInRtdb,
+  fetchAuthoritativeFirebaseProfileWithIdToken,
   fetchRtdbMatchRawServer,
   fetchRtdbUserAndLedger,
   fetchSystemConfigFromFirebase,
   findAndClaimSmsInRtdbForServerDeposit,
+  getFirebaseWebApiKey,
   ingestAndMatchSmsInRtdb,
   isRtdbBridgeReady,
   isRtdbConfiguredInEnv,
@@ -26,6 +28,7 @@ import {
   syncServerUserStateToRtdb,
   syncSystemConfigToRtdb,
   upsertAndLoadTelegramUserInRtdb,
+  verifyFirebaseIdTokenWithLookup,
 } from './rtdbBridge.ts';
 import { verifyTelegramWebAppAuth, type TelegramWebAppRawUser } from './telegramAuth.ts';
 import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './store.ts';
@@ -42,6 +45,7 @@ import {
   compactTransactionRef,
   doesSmsRecordMatchRef,
   normalizeTransactionRef,
+  parseBankSmsPayload,
 } from '../src/shared/smsParser.ts';
 import { reconcileUserProfileProgress } from '../src/shared/matchHistory.ts';
 import type {
@@ -288,6 +292,20 @@ export function createClubServer(): ClubServerInstance {
       }
     });
     userRtdbChains.set(chainKey, wrapped);
+    return next;
+  };
+
+  const txRefChains = new Map<string, Promise<unknown>>();
+  const serializeTxRefOp = <T>(refKey: string, fn: () => Promise<T>): Promise<T> => {
+    const cleanKey = (refKey || '').trim().toUpperCase() || '__tx_global__';
+    const prev = txRefChains.get(cleanKey) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const wrapped = next.finally(() => {
+      if (txRefChains.get(cleanKey) === wrapped) {
+        txRefChains.delete(cleanKey);
+      }
+    });
+    txRefChains.set(cleanKey, wrapped);
     return next;
   };
 
@@ -1334,7 +1352,7 @@ export function createClubServer(): ClubServerInstance {
   });
 
   app.post('/api/auth/firebase-sync', async (req, res) => {
-    const { user, isAdminSession, firebaseIdToken } = req.body as {
+    const { user, firebaseIdToken } = req.body as {
       user?: UserProfile;
       isAdminSession?: boolean;
       firebaseIdToken?: string;
@@ -1344,13 +1362,48 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
+    const cleanIdToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
+    const firebaseApiKey = getFirebaseWebApiKey();
+
+    let verifiedAdmin = false;
+    let authoritativeFields: Partial<UserProfile> | null = null;
+
+    if (firebaseApiKey) {
+      if (!cleanIdToken) {
+        res.status(401).json({ error: 'Valid Firebase authentication token is required.' });
+        return;
+      }
+      const verified = await verifyFirebaseIdTokenWithLookup(cleanIdToken);
+      if (!verified || verified.localId !== user.id) {
+        res.status(401).json({ error: 'Invalid or expired Firebase authentication token.' });
+        return;
+      }
+      const authProfile = await fetchAuthoritativeFirebaseProfileWithIdToken({
+        uid: verified.localId,
+        idToken: cleanIdToken,
+        email: verified.email,
+        emailVerified: verified.emailVerified,
+      });
+      authoritativeFields = authProfile.profileFields;
+      verifiedAdmin = authProfile.isVerifiedAdmin;
+    } else {
+      res.status(503).json({ error: 'Firebase verification is not configured on the server.' });
+      return;
+    }
+
     const synced = store.syncFirebaseUserSession({
       user,
-      isAdminSession: Boolean(isAdminSession || user.isAdmin),
+      verifiedAdmin,
+      authoritativeFields,
     });
 
-    if (synced.adminToken && firebaseIdToken) {
-      const registered = await registerAdminFirebaseIdToken(firebaseIdToken, user.id);
+    if (synced.user.status === 'suspended') {
+      res.status(403).json({ error: 'This account has been suspended.' });
+      return;
+    }
+
+    if (synced.adminToken && cleanIdToken) {
+      const registered = await registerAdminFirebaseIdToken(cleanIdToken, user.id);
       if (registered && pendingFirebaseSmsLogs.size > 0) {
         const queued = Array.from(pendingFirebaseSmsLogs.values());
         void (async () => {
@@ -2151,7 +2204,7 @@ export function createClubServer(): ClubServerInstance {
       screenshotDataUrl?: string;
     };
 
-    const amount = Number(requestedAmountETB);
+    const amount = Math.round(Number(requestedAmountETB) * 100) / 100;
     if (!Number.isFinite(amount) || amount < store.config.minDepositETB) {
       res.status(400).json({
         error: `Minimum deposit is ${store.config.minDepositETB} ETB.`,
@@ -2173,339 +2226,348 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
-    if (isTransactionRefUsed(normalizedCode)) {
-      res.status(409).json({
-        error: DUPLICATE_TX_ERROR,
-      });
-      return;
-    }
-    if (await checkTxRefUsedInRtdb(normalizedCode).catch(() => false)) {
-      res.status(409).json({
-        error: DUPLICATE_TX_ERROR,
-      });
-      return;
-    }
-
-    const trimmedScreenshot = typeof screenshotDataUrl === 'string' ? screenshotDataUrl.trim() : '';
-    let finalScreenshotUrl = '';
-    let screenshotProvider: 'cloudinary' | 'inline' | undefined = undefined;
-
-    if (trimmedScreenshot.length > 0) {
-      if (!isSafeReceiptReference(trimmedScreenshot)) {
-        res.status(400).json({
-          error: 'Invalid payment receipt screenshot format (use PNG, JPEG, or WebP).',
-        });
-        return;
-      }
-
-      try {
-        const upload = await uploadReceiptToCloudinary(trimmedScreenshot);
-        finalScreenshotUrl = upload.url;
-        screenshotProvider = upload.provider;
-      } catch (error) {
-        const err = error as Error & { statusCode?: number };
-        res.status(err.statusCode ?? 502).json({
-          error: err.message || 'Failed to upload receipt screenshot.',
-        });
-        return;
-      }
-    }
-
-    const mismatchFlag =
-      typeof extractedAmountETB === 'number' &&
-      extractedAmountETB > 0 &&
-      Math.abs(extractedAmountETB - amount) > 1;
-
-    if (user.authProvider === 'telegram') {
-      if (shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
-        res.status(503).json({
-          error: 'Firebase Realtime Database credentials are not configured on the server.',
-        });
-        return;
-      }
-      if (isRtdbBridgeReady()) {
-        await awaitPendingUserRtdbOps(user.id);
-        const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
-        if (!fresh) {
-          if (shouldRequireRtdbForTelegram()) {
-            res.status(503).json({
-              error: 'Unable to verify balance with Firebase Realtime Database.',
+    const compactTxKey = compactTransactionRef(normalizedCode) || normalizedCode;
+    await serializeTxRefOp(compactTxKey, () =>
+      serializeMatchRtdbOp(
+        `dep:${user.id}`,
+        async () => {
+          if (isTransactionRefUsed(normalizedCode)) {
+            res.status(409).json({
+              error: DUPLICATE_TX_ERROR,
             });
             return;
           }
-        } else if (fresh.user) {
-          reconcileUserInStore(fresh.user, null);
-        }
-      }
-    }
-    const activeUser = store.users.get(user.id) ?? user;
-    const prevBalance = activeUser.balanceETB;
-    const prevLastDepositAt = activeUser.lastDepositAt;
-    const prevRev = activeUser.rev;
-
-    const deposit: DepositRecord = {
-      id: `dep_${crypto.randomBytes(5).toString('hex')}`,
-      userId: activeUser.id,
-      userName: activeUser.displayName,
-      userPhone:
-        activeUser.phoneNumber ??
-        (activeUser.telegramUsername
-          ? `@${activeUser.telegramUsername}`
-          : activeUser.telegramId
-            ? `tg:${activeUser.telegramId}`
-            : activeUser.handle),
-      requestedAmountETB: amount,
-      extractedAmountETB: extractedAmountETB ?? null,
-      transactionCode: normalizedCode,
-      paymentMethod: (paymentMethod ?? 'Telebirr').trim(),
-      paymentDetails:
-        (paymentDetails ?? '').trim() ||
-        (finalScreenshotUrl
-          ? 'Uploaded payment receipt screenshot'
-          : 'Manual CBE / Telebirr Transaction ID submission'),
-      confidence: confidence ?? (finalScreenshotUrl ? 'Medium' : 'High'),
-      duplicateDetected: false,
-      mismatchFlag,
-      screenshotDataUrl: finalScreenshotUrl,
-      screenshotProvider,
-      status: 'Pending Review',
-      createdAt: Date.now(),
-      reviewedAt: null,
-    };
-
-    const queuedLedgerEntry: LedgerEntry = {
-      id: `led_${crypto.randomBytes(4).toString('hex')}`,
-      userId: activeUser.id,
-      type: 'deposit',
-      amountETB: amount,
-      description: `Deposit queued for review (${normalizedCode})`,
-      status: 'Pending Review',
-      createdAt: Date.now(),
-    };
-
-    store.deposits.unshift(deposit);
-    store.ledger.unshift(queuedLedgerEntry);
-
-    let reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit, {
-      rejectIfNotFound: false,
-    });
-
-    if (!reverseMatch.matchedSms && !reverseMatch.rejected && isRtdbBridgeReady()) {
-      const rtdbMatch = await findAndClaimSmsInRtdbForServerDeposit({
-        depositId: deposit.id,
-        userId: activeUser.id,
-        transactionCode: deposit.transactionCode,
-        requestedAmountETB: deposit.requestedAmountETB,
-        paymentMethod: deposit.paymentMethod,
-      }).catch(() => null);
-
-      if (rtdbMatch?.duplicate) {
-        const reason = rtdbMatch.mismatchReason ?? DUPLICATE_TX_ERROR;
-        deposit.status = 'Rejected';
-        deposit.duplicateDetected = true;
-        deposit.mismatchFlag = true;
-        deposit.reviewedAt = Date.now();
-        deposit.adminNote = reason.slice(0, 240);
-        store.ledger.unshift({
-          id: `led_${crypto.randomBytes(4).toString('hex')}`,
-          userId: activeUser.id,
-          type: 'deposit',
-          amountETB: 0,
-          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
-          status: 'Rejected',
-          createdAt: Date.now(),
-        });
-        reverseMatch = {
-          matchedSms: null,
-          creditedUser: null,
-          rejected: true,
-          duplicate: true,
-          mismatchReason: reason,
-        };
-      } else if (rtdbMatch?.rejected) {
-        const reason = rtdbMatch.mismatchReason ?? 'SMS details mismatch.';
-        deposit.status = 'Rejected';
-        deposit.mismatchFlag = true;
-        deposit.reviewedAt = Date.now();
-        deposit.adminNote = reason.slice(0, 240);
-        store.usedTransactionCodes.delete(normalizedCode);
-        store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
-        store.ledger.unshift({
-          id: `led_${crypto.randomBytes(4).toString('hex')}`,
-          userId: activeUser.id,
-          type: 'deposit',
-          amountETB: 0,
-          description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
-          status: 'Rejected',
-          createdAt: Date.now(),
-        });
-        reverseMatch = {
-          matchedSms: null,
-          creditedUser: null,
-          rejected: true,
-          mismatchReason: reason,
-        };
-      } else if (rtdbMatch?.matched && rtdbMatch.matchedSms) {
-        const matchedSms = rtdbMatch.matchedSms;
-        const displayChannel = matchedSms.channel === 'Unknown' ? 'Bank' : matchedSms.channel;
-        deposit.status = 'Verified';
-        deposit.mismatchFlag = false;
-        deposit.reviewedAt = Date.now();
-        deposit.adminNote = `Auto-approved via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode})`;
-        store.usedTransactionCodes.add(normalizedCode);
-        store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
-
-        activeUser.balanceETB =
-          Math.round((activeUser.balanceETB + deposit.requestedAmountETB) * 100) / 100;
-        activeUser.lastDepositAt = Date.now();
-        store.bumpUserRev(activeUser);
-        store.ledger.unshift({
-          id: `led_${crypto.randomBytes(4).toString('hex')}`,
-          userId: activeUser.id,
-          type: 'deposit',
-          amountETB: deposit.requestedAmountETB,
-          description: `Auto-verified deposit via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode}) · 2h cooldown started`,
-          status: 'Verified',
-          createdAt: Date.now(),
-        });
-        for (const s of store.smsLogs) {
-          if (doesSmsRecordMatchRef(s, deposit.transactionCode)) {
-            s.matched = true;
-            s.matchedDepositId = deposit.id;
+          if (await checkTxRefUsedInRtdb(normalizedCode).catch(() => false)) {
+            res.status(409).json({
+              error: DUPLICATE_TX_ERROR,
+            });
+            return;
           }
-        }
-        reverseMatch = {
-          matchedSms,
-          creditedUser: activeUser,
-        };
-      }
-    }
 
-    if (!reverseMatch.matchedSms && !reverseMatch.rejected) {
-      deposit.status = 'Rejected';
-      deposit.mismatchFlag = true;
-      deposit.reviewedAt = Date.now();
-      deposit.adminNote = NOT_FOUND_SMS_REASON;
-      store.usedTransactionCodes.delete(normalizedCode);
-      store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
-      store.ledger.unshift({
-        id: `led_${crypto.randomBytes(4).toString('hex')}`,
-        userId: activeUser.id,
-        type: 'deposit',
-        amountETB: 0,
-        description: `Deposit rejected (${deposit.transactionCode}): ${NOT_FOUND_SMS_REASON}`.slice(
-          0,
-          240
-        ),
-        status: 'Rejected',
-        createdAt: Date.now(),
-      });
-      reverseMatch = {
-        matchedSms: null,
-        creditedUser: null,
-        rejected: true,
-        notFound: true,
-        mismatchReason: NOT_FOUND_SMS_REASON,
-      };
-    }
+          const trimmedScreenshot =
+            typeof screenshotDataUrl === 'string' ? screenshotDataUrl.trim() : '';
+          let finalScreenshotUrl = '';
+          let screenshotProvider: 'cloudinary' | 'inline' | undefined = undefined;
 
-    let auditLogEntry = null;
-    if (deposit.status === 'Verified') {
-      store.usedTransactionCodes.add(normalizedCode);
-      store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
-      auditLogEntry = store.recordDepositAuditLog({
-        telegramId:
-          activeUser.telegramId ?? (activeUser.authProvider === 'telegram' ? activeUser.id : null),
-        userId: activeUser.id,
-        depositId: deposit.id,
-        name: activeUser.displayName,
-        amount: deposit.requestedAmountETB,
-        transactionId: deposit.transactionCode,
-        channel:
-          reverseMatch.matchedSms?.channel && reverseMatch.matchedSms.channel !== 'Unknown'
-            ? reverseMatch.matchedSms.channel
-            : deposit.paymentMethod,
-        status: 'Verified',
-        createdAt: Date.now(),
-      });
-    } else if (deposit.status === 'Rejected') {
-      auditLogEntry = store.recordDepositAuditLog({
-        telegramId:
-          activeUser.telegramId ?? (activeUser.authProvider === 'telegram' ? activeUser.id : null),
-        userId: activeUser.id,
-        depositId: deposit.id,
-        name: activeUser.displayName,
-        amount: deposit.requestedAmountETB,
-        transactionId: deposit.transactionCode,
-        channel: deposit.paymentMethod,
-        status: 'Rejected',
-        createdAt: Date.now(),
-      });
-    }
+          if (trimmedScreenshot.length > 0) {
+            if (!isSafeReceiptReference(trimmedScreenshot)) {
+              res.status(400).json({
+                error: 'Invalid payment receipt screenshot format (use PNG, JPEG, or WebP).',
+              });
+              return;
+            }
 
-    if (
-      isRtdbBridgeReady() &&
-      (activeUser.authProvider === 'telegram' ||
-        deposit.status === 'Verified' ||
-        deposit.status === 'Rejected')
-    ) {
-      const latestLedgerEntry = store.ledger.find((l) => l.userId === activeUser.id) ?? null;
-      const persisted = await persistDepositAndAuditInRtdb({
-        deposit,
-        auditLog: auditLogEntry,
-        user: activeUser,
-        ledgerEntry: latestLedgerEntry,
-      });
-      if (!persisted && activeUser.authProvider === 'telegram' && shouldRequireRtdbForTelegram()) {
-        activeUser.balanceETB = prevBalance;
-        activeUser.lastDepositAt = prevLastDepositAt;
-        activeUser.rev = prevRev;
-        store.deposits = store.deposits.filter((d) => d.id !== deposit.id);
-        store.usedTransactionCodes.delete(normalizedCode);
-        store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
-        res.status(503).json({
-          error: 'Unable to save deposit to Firebase Realtime Database. Please retry.',
-        });
-        return;
-      }
-    }
+            try {
+              const upload = await uploadReceiptToCloudinary(trimmedScreenshot);
+              finalScreenshotUrl = upload.url;
+              screenshotProvider = upload.provider;
+            } catch (error) {
+              const err = error as Error & { statusCode?: number };
+              res.status(err.statusCode ?? 502).json({
+                error: err.message || 'Failed to upload receipt screenshot.',
+              });
+              return;
+            }
+          }
 
-    if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
-      notifyOrQueueWalletUpdate(
-        reverseMatch.creditedUser,
-        `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${reverseMatch.matchedSms.channel} SMS (${deposit.transactionCode}).`,
-        {
-          deposits: store.getUserDeposits(reverseMatch.creditedUser.id),
-          ledger: store.getUserLedger(reverseMatch.creditedUser.id),
-        }
-      );
-      broadcastLobbyState();
-    } else if (reverseMatch.rejected) {
-      notifyOrQueueWalletUpdate(
-        activeUser,
-        `Deposit ${deposit.transactionCode} was rejected${reverseMatch.mismatchReason ? `: ${reverseMatch.mismatchReason}` : '.'}`,
-        {
-          deposits: store.getUserDeposits(activeUser.id),
-          ledger: store.getUserLedger(activeUser.id),
-        }
-      );
-    }
+          const mismatchFlag =
+            typeof extractedAmountETB === 'number' &&
+            extractedAmountETB > 0 &&
+            Math.abs(extractedAmountETB - amount) > 1;
 
-    store.flushSnapshotSync();
-    broadcastAdminDashboard();
-    const walletCheckpoint = attachCheckpointHeader(res, activeUser.id);
-    res.status(201).json({
-      deposit,
-      user: activeUser,
-      ...(walletCheckpoint ? { walletCheckpoint } : {}),
-      deposits: store.getUserDeposits(activeUser.id),
-      ledger: store.getUserLedger(activeUser.id),
-      autoMatched: Boolean(reverseMatch.matchedSms),
-      rejected: Boolean(reverseMatch.rejected),
-      duplicate: Boolean(reverseMatch.duplicate),
-      notFound: Boolean(reverseMatch.notFound),
-      mismatchReason: reverseMatch.mismatchReason,
-    });
+          if (user.authProvider === 'telegram') {
+            if (shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
+              res.status(503).json({
+                error: 'Firebase Realtime Database credentials are not configured on the server.',
+              });
+              return;
+            }
+            if (isRtdbBridgeReady()) {
+              const fresh = await fetchRtdbUserAndLedger(user.id).catch(() => null);
+              if (!fresh) {
+                if (shouldRequireRtdbForTelegram()) {
+                  res.status(503).json({
+                    error: 'Unable to verify balance with Firebase Realtime Database.',
+                  });
+                  return;
+                }
+              } else if (fresh.user) {
+                reconcileUserInStore(fresh.user, null);
+              }
+            }
+          }
+          const activeUser = store.users.get(user.id) ?? user;
+          const prevBalance = activeUser.balanceETB;
+          const prevLastDepositAt = activeUser.lastDepositAt;
+          const prevRev = activeUser.rev;
+
+          const deposit: DepositRecord = {
+            id: `dep_${crypto.randomBytes(5).toString('hex')}`,
+            userId: activeUser.id,
+            userName: activeUser.displayName,
+            userPhone:
+              activeUser.phoneNumber ??
+              (activeUser.telegramUsername
+                ? `@${activeUser.telegramUsername}`
+                : activeUser.telegramId
+                  ? `tg:${activeUser.telegramId}`
+                  : activeUser.handle),
+            requestedAmountETB: amount,
+            extractedAmountETB: extractedAmountETB ?? null,
+            transactionCode: normalizedCode,
+            paymentMethod: (paymentMethod ?? 'Telebirr').trim(),
+            paymentDetails:
+              (paymentDetails ?? '').trim() ||
+              (finalScreenshotUrl
+                ? 'Uploaded payment receipt screenshot'
+                : 'Manual CBE / Telebirr Transaction ID submission'),
+            confidence: confidence ?? (finalScreenshotUrl ? 'Medium' : 'High'),
+            duplicateDetected: false,
+            mismatchFlag,
+            screenshotDataUrl: finalScreenshotUrl,
+            screenshotProvider,
+            status: 'Pending Review',
+            createdAt: Date.now(),
+            reviewedAt: null,
+          };
+
+          const queuedLedgerEntry: LedgerEntry = {
+            id: `led_${crypto.randomBytes(4).toString('hex')}`,
+            userId: activeUser.id,
+            type: 'deposit',
+            amountETB: amount,
+            description: `Deposit queued for review (${normalizedCode})`,
+            status: 'Pending Review',
+            createdAt: Date.now(),
+          };
+
+          store.deposits.unshift(deposit);
+          store.ledger.unshift(queuedLedgerEntry);
+
+          let reverseMatch = store.tryMatchNewDepositWithUnmatchedSms(deposit, {
+            rejectIfNotFound: false,
+          });
+
+          if (!reverseMatch.matchedSms && !reverseMatch.rejected && isRtdbBridgeReady()) {
+            const rtdbMatch = await findAndClaimSmsInRtdbForServerDeposit({
+              depositId: deposit.id,
+              userId: activeUser.id,
+              transactionCode: deposit.transactionCode,
+              requestedAmountETB: deposit.requestedAmountETB,
+              paymentMethod: deposit.paymentMethod,
+            }).catch(() => null);
+
+            if (rtdbMatch?.duplicate) {
+              const reason = rtdbMatch.mismatchReason ?? DUPLICATE_TX_ERROR;
+              deposit.status = 'Rejected';
+              deposit.duplicateDetected = true;
+              deposit.mismatchFlag = true;
+              deposit.reviewedAt = Date.now();
+              deposit.adminNote = reason.slice(0, 240);
+              store.ledger.unshift({
+                id: `led_${crypto.randomBytes(4).toString('hex')}`,
+                userId: activeUser.id,
+                type: 'deposit',
+                amountETB: 0,
+                description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+                status: 'Rejected',
+                createdAt: Date.now(),
+              });
+              reverseMatch = {
+                matchedSms: null,
+                creditedUser: null,
+                rejected: true,
+                duplicate: true,
+                mismatchReason: reason,
+              };
+            } else if (rtdbMatch?.rejected) {
+              const reason = rtdbMatch.mismatchReason ?? 'SMS details mismatch.';
+              deposit.status = 'Rejected';
+              deposit.mismatchFlag = true;
+              deposit.reviewedAt = Date.now();
+              deposit.adminNote = reason.slice(0, 240);
+              store.usedTransactionCodes.delete(normalizedCode);
+              store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+              store.ledger.unshift({
+                id: `led_${crypto.randomBytes(4).toString('hex')}`,
+                userId: activeUser.id,
+                type: 'deposit',
+                amountETB: 0,
+                description: `Deposit rejected (${deposit.transactionCode}): ${reason}`.slice(0, 240),
+                status: 'Rejected',
+                createdAt: Date.now(),
+              });
+              reverseMatch = {
+                matchedSms: null,
+                creditedUser: null,
+                rejected: true,
+                mismatchReason: reason,
+              };
+            } else if (rtdbMatch?.matched && rtdbMatch.matchedSms) {
+              const matchedSms = rtdbMatch.matchedSms;
+              const displayChannel = matchedSms.channel === 'Unknown' ? 'Bank' : matchedSms.channel;
+              deposit.status = 'Verified';
+              deposit.mismatchFlag = false;
+              deposit.reviewedAt = Date.now();
+              deposit.adminNote = `Auto-approved via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode})`;
+              store.usedTransactionCodes.add(normalizedCode);
+              store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+
+              activeUser.balanceETB =
+                Math.round((activeUser.balanceETB + deposit.requestedAmountETB) * 100) / 100;
+              activeUser.lastDepositAt = Date.now();
+              store.bumpUserRev(activeUser);
+              store.ledger.unshift({
+                id: `led_${crypto.randomBytes(4).toString('hex')}`,
+                userId: activeUser.id,
+                type: 'deposit',
+                amountETB: deposit.requestedAmountETB,
+                description: `Auto-verified deposit via ${displayChannel} SMS (${matchedSms.referenceId || deposit.transactionCode}) · 2h cooldown started`,
+                status: 'Verified',
+                createdAt: Date.now(),
+              });
+              for (const s of store.smsLogs) {
+                if (doesSmsRecordMatchRef(s, deposit.transactionCode)) {
+                  s.matched = true;
+                  s.matchedDepositId = deposit.id;
+                }
+              }
+              reverseMatch = {
+                matchedSms,
+                creditedUser: activeUser,
+              };
+            }
+          }
+
+          if (!reverseMatch.matchedSms && !reverseMatch.rejected) {
+            deposit.status = 'Rejected';
+            deposit.mismatchFlag = true;
+            deposit.reviewedAt = Date.now();
+            deposit.adminNote = NOT_FOUND_SMS_REASON;
+            store.usedTransactionCodes.delete(normalizedCode);
+            store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+            store.ledger.unshift({
+              id: `led_${crypto.randomBytes(4).toString('hex')}`,
+              userId: activeUser.id,
+              type: 'deposit',
+              amountETB: 0,
+              description: `Deposit rejected (${deposit.transactionCode}): ${NOT_FOUND_SMS_REASON}`.slice(
+                0,
+                240
+              ),
+              status: 'Rejected',
+              createdAt: Date.now(),
+            });
+            reverseMatch = {
+              matchedSms: null,
+              creditedUser: null,
+              rejected: true,
+              notFound: true,
+              mismatchReason: NOT_FOUND_SMS_REASON,
+            };
+          }
+
+          let auditLogEntry = null;
+          if (deposit.status === 'Verified') {
+            store.usedTransactionCodes.add(normalizedCode);
+            store.usedTransactionCodes.add(compactTransactionRef(normalizedCode));
+            auditLogEntry = store.recordDepositAuditLog({
+              telegramId:
+                activeUser.telegramId ?? (activeUser.authProvider === 'telegram' ? activeUser.id : null),
+              userId: activeUser.id,
+              depositId: deposit.id,
+              name: activeUser.displayName,
+              amount: deposit.requestedAmountETB,
+              transactionId: deposit.transactionCode,
+              channel:
+                reverseMatch.matchedSms?.channel && reverseMatch.matchedSms.channel !== 'Unknown'
+                  ? reverseMatch.matchedSms.channel
+                  : deposit.paymentMethod,
+              status: 'Verified',
+              createdAt: Date.now(),
+            });
+          } else if (deposit.status === 'Rejected') {
+            auditLogEntry = store.recordDepositAuditLog({
+              telegramId:
+                activeUser.telegramId ?? (activeUser.authProvider === 'telegram' ? activeUser.id : null),
+              userId: activeUser.id,
+              depositId: deposit.id,
+              name: activeUser.displayName,
+              amount: deposit.requestedAmountETB,
+              transactionId: deposit.transactionCode,
+              channel: deposit.paymentMethod,
+              status: 'Rejected',
+              createdAt: Date.now(),
+            });
+          }
+
+          if (
+            isRtdbBridgeReady() &&
+            (activeUser.authProvider === 'telegram' ||
+              deposit.status === 'Verified' ||
+              deposit.status === 'Rejected')
+          ) {
+            const latestLedgerEntry = store.ledger.find((l) => l.userId === activeUser.id) ?? null;
+            const persisted = await persistDepositAndAuditInRtdb({
+              deposit,
+              auditLog: auditLogEntry,
+              user: activeUser,
+              ledgerEntry: latestLedgerEntry,
+            });
+            if (!persisted && activeUser.authProvider === 'telegram' && shouldRequireRtdbForTelegram()) {
+              activeUser.balanceETB = prevBalance;
+              activeUser.lastDepositAt = prevLastDepositAt;
+              activeUser.rev = prevRev;
+              store.deposits = store.deposits.filter((d) => d.id !== deposit.id);
+              store.usedTransactionCodes.delete(normalizedCode);
+              store.usedTransactionCodes.delete(compactTransactionRef(normalizedCode));
+              res.status(503).json({
+                error: 'Unable to save deposit to Firebase Realtime Database. Please retry.',
+              });
+              return;
+            }
+          }
+
+          if (reverseMatch.matchedSms && reverseMatch.creditedUser) {
+            notifyOrQueueWalletUpdate(
+              reverseMatch.creditedUser,
+              `Deposit of ${deposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${reverseMatch.matchedSms.channel} SMS (${deposit.transactionCode}).`,
+              {
+                deposits: store.getUserDeposits(reverseMatch.creditedUser.id),
+                ledger: store.getUserLedger(reverseMatch.creditedUser.id),
+              }
+            );
+            broadcastLobbyState();
+          } else if (reverseMatch.rejected) {
+            notifyOrQueueWalletUpdate(
+              activeUser,
+              `Deposit ${deposit.transactionCode} was rejected${reverseMatch.mismatchReason ? `: ${reverseMatch.mismatchReason}` : '.'}`,
+              {
+                deposits: store.getUserDeposits(activeUser.id),
+                ledger: store.getUserLedger(activeUser.id),
+              }
+            );
+          }
+
+          store.flushSnapshotSync();
+          broadcastAdminDashboard();
+          const walletCheckpoint = attachCheckpointHeader(res, activeUser.id);
+          res.status(201).json({
+            deposit,
+            user: activeUser,
+            ...(walletCheckpoint ? { walletCheckpoint } : {}),
+            deposits: store.getUserDeposits(activeUser.id),
+            ledger: store.getUserLedger(activeUser.id),
+            autoMatched: Boolean(reverseMatch.matchedSms),
+            rejected: Boolean(reverseMatch.rejected),
+            duplicate: Boolean(reverseMatch.duplicate),
+            notFound: Boolean(reverseMatch.notFound),
+            mismatchReason: reverseMatch.mismatchReason,
+          });
+        },
+        user.id
+      )
+    );
   });
 
   app.post('/api/deposits/firebase-notify', async (req, res) => {
@@ -2525,6 +2587,15 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
+    const localDep = store.deposits.find((d) => d.id === cleanDepId);
+    const callerAdminToken =
+      (req.headers['x-admin-token'] as string | undefined) ?? extractBearerToken(req);
+    const isAdminCaller = Boolean(callerAdminToken && store.isValidAdminToken(callerAdminToken));
+    if (localDep && localDep.userId !== user.id && !isAdminCaller) {
+      res.status(403).json({ error: 'Forbidden: deposit belongs to another account.' });
+      return;
+    }
+
     const rawTxCode = String(transactionCode ?? '').trim();
     const depCompact = rawTxCode ? compactTransactionRef(rawTxCode) : '';
     const extraSmsCandidates: SmsLogRecord[] = [];
@@ -2537,31 +2608,45 @@ export function createClubServer(): ClubServerInstance {
       }
     }
 
-    let outcome: {
+    type NotifyOutcome = {
       matched: boolean;
       rejected?: boolean;
       duplicate?: boolean;
       notFound?: boolean;
+      forbidden?: boolean;
       creditedUserId?: string;
       amountETB?: number;
       mismatchReason?: string;
       matchedSms?: SmsLogRecord;
-    } | null = null;
+    };
 
-    if (isRtdbBridgeReady()) {
-      outcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId, extraSmsCandidates, {
-        rejectIfNotFound,
-      }).catch(() => null);
-    }
+    const outcome: NotifyOutcome | null = await serializeTxRefOp(
+      depCompact || cleanDepId,
+      async (): Promise<NotifyOutcome | null> => {
+        let resOutcome: NotifyOutcome | null = null;
+        if (isRtdbBridgeReady()) {
+          resOutcome = await reconcileDepositWithUnmatchedSmsInRtdb(cleanDepId, extraSmsCandidates, {
+            rejectIfNotFound,
+            ...(isAdminCaller ? {} : { expectedUserId: user.id }),
+          }).catch(() => null);
+        }
 
-    if (!outcome && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
-      outcome = await reconcileDepositWithUserTokenInRtdb({
-        depositId: cleanDepId,
-        transactionCode: rawTxCode,
-        firebaseIdToken: firebaseIdToken.trim(),
-        extraSmsCandidates,
-        rejectIfNotFound,
-      }).catch(() => null);
+        if (!resOutcome && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+          resOutcome = await reconcileDepositWithUserTokenInRtdb({
+            depositId: cleanDepId,
+            transactionCode: rawTxCode,
+            firebaseIdToken: firebaseIdToken.trim(),
+            extraSmsCandidates,
+            rejectIfNotFound,
+          }).catch(() => null);
+        }
+        return resOutcome;
+      }
+    );
+
+    if (outcome?.forbidden) {
+      res.status(403).json({ error: 'Forbidden: deposit belongs to another account.' });
+      return;
     }
 
     const matched = Boolean(outcome?.matched);
@@ -2619,152 +2704,158 @@ export function createClubServer(): ClubServerInstance {
 
   // --- Withdrawal Request with Server-Enforced 2-Hour Cooldown & Immediate Escrow Hold ---
   app.post('/api/withdrawals', async (req, res) => {
-    await reconcileExpiredWithdrawals();
     const sessionUser = await resolveSessionUser(req, res);
     if (!sessionUser) return;
 
-    if (sessionUser.authProvider === 'telegram') {
-      if (shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
-        res.status(503).json({
-          error: 'Firebase Realtime Database credentials are not configured on the server.',
-        });
-        return;
-      }
-      if (isRtdbBridgeReady()) {
-        await awaitPendingUserRtdbOps(sessionUser.id);
-        const fresh = await fetchRtdbUserAndLedger(sessionUser.id).catch(() => null);
-        if (!fresh) {
-          if (shouldRequireRtdbForTelegram()) {
+    await serializeMatchRtdbOp(
+      `wd:${sessionUser.id}`,
+      async () => {
+        await reconcileExpiredWithdrawals();
+
+        if (sessionUser.authProvider === 'telegram') {
+          if (shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
             res.status(503).json({
-              error: 'Unable to load wallet balance from Firebase Realtime Database.',
+              error: 'Firebase Realtime Database credentials are not configured on the server.',
             });
             return;
           }
-        } else if (fresh.user) {
-          reconcileUserInStore(fresh.user, null);
-          for (const wd of fresh.withdrawals) {
-            if (!store.withdrawals.some((w) => w.id === wd.id)) {
-              store.withdrawals.push(wd);
+          if (isRtdbBridgeReady()) {
+            const fresh = await fetchRtdbUserAndLedger(sessionUser.id).catch(() => null);
+            if (!fresh) {
+              if (shouldRequireRtdbForTelegram()) {
+                res.status(503).json({
+                  error: 'Unable to load wallet balance from Firebase Realtime Database.',
+                });
+                return;
+              }
+            } else if (fresh.user) {
+              reconcileUserInStore(fresh.user, null);
+              for (const wd of fresh.withdrawals) {
+                if (!store.withdrawals.some((w) => w.id === wd.id)) {
+                  store.withdrawals.push(wd);
+                }
+              }
+              await reconcileExpiredWithdrawals();
             }
           }
-          await reconcileExpiredWithdrawals();
         }
-      }
-    }
 
-    const user = store.users.get(sessionUser.id) ?? sessionUser;
-    const { amountETB, payoutMethod, payoutAccount, accountHolder } = req.body as {
-      amountETB?: number;
-      payoutMethod?: string;
-      payoutAccount?: string;
-      accountHolder?: string;
-    };
+        const user = store.users.get(sessionUser.id) ?? sessionUser;
+        const { amountETB, payoutMethod, payoutAccount, accountHolder } = req.body as {
+          amountETB?: number;
+          payoutMethod?: string;
+          payoutAccount?: string;
+          accountHolder?: string;
+        };
 
-    if (user.lastDepositAt !== null) {
-      const unlockAt = user.lastDepositAt + store.config.withdrawalCooldownMs;
-      const remainingMs = unlockAt - Date.now();
-      if (remainingMs > 0) {
-        res.status(403).json({
-          error: '2-hour withdrawal cooldown is still active after your latest deposit.',
-          remainingMs,
-          unlockAt,
+        if (user.lastDepositAt !== null) {
+          const unlockAt = user.lastDepositAt + store.config.withdrawalCooldownMs;
+          const remainingMs = unlockAt - Date.now();
+          if (remainingMs > 0) {
+            res.status(403).json({
+              error: '2-hour withdrawal cooldown is still active after your latest deposit.',
+              remainingMs,
+              unlockAt,
+            });
+            return;
+          }
+        }
+
+        const amount = Math.round(Number(amountETB) * 100) / 100;
+        if (!Number.isFinite(amount) || amount < store.config.minDepositETB) {
+          res.status(400).json({
+            error: `Minimum withdrawal is ${store.config.minDepositETB} ETB.`,
+          });
+          return;
+        }
+        if (amount > user.balanceETB) {
+          res.status(400).json({ error: 'Insufficient available balance.' });
+          return;
+        }
+
+        const cleanAccount = (payoutAccount ?? '').trim().slice(0, 40);
+        const cleanHolder = ((accountHolder ?? '').trim() || user.displayName).slice(0, 60);
+        if (!cleanAccount || cleanAccount.length < 5) {
+          res.status(400).json({ error: 'Please enter a valid payout phone number or bank account.' });
+          return;
+        }
+        if (cleanHolder.length < 2) {
+          res.status(400).json({ error: 'Please enter a valid account holder full name.' });
+          return;
+        }
+
+        const now = Date.now();
+        const refundWindowMs = store.config.withdrawalRefundWindowMs ?? WITHDRAWAL_REFUND_WINDOW_MS;
+
+        const prevBalance = user.balanceETB;
+        const prevLockedWithdrawal = user.lockedWithdrawalETB ?? 0;
+        const prevRev = user.rev;
+
+        user.balanceETB = Math.round((user.balanceETB - amount) * 100) / 100;
+        user.lockedWithdrawalETB = Math.round(((user.lockedWithdrawalETB ?? 0) + amount) * 100) / 100;
+        store.bumpUserRev(user);
+
+        const withdrawal: WithdrawalRequest = {
+          id: `wd_${crypto.randomBytes(5).toString('hex')}`,
+          userId: user.id,
+          userName: user.displayName,
+          amountETB: amount,
+          payoutMethod: (payoutMethod ?? 'Telebirr').trim().slice(0, 40),
+          payoutAccount: cleanAccount,
+          accountHolder: cleanHolder,
+          status: 'Pending',
+          createdAt: now,
+          refundDeadline: now + refundWindowMs,
+          processedAt: null,
+        };
+
+        const withdrawalLedger: LedgerEntry = {
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: user.id,
+          type: 'withdrawal',
+          amountETB: -amount,
+          description: `Withdrawal held in escrow for ${withdrawal.payoutMethod} (${withdrawal.payoutAccount}) · 24h auto-refund protection`,
+          status: 'Pending',
+          createdAt: now,
+        };
+
+        store.withdrawals.unshift(withdrawal);
+        store.ledger.unshift(withdrawalLedger);
+
+        if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
+          const persisted = await persistWithdrawalAndLedgerInRtdb({
+            withdrawal,
+            user,
+            ledgerEntry: withdrawalLedger,
+          });
+          if (!persisted && shouldRequireRtdbForTelegram()) {
+            user.balanceETB = prevBalance;
+            user.lockedWithdrawalETB = prevLockedWithdrawal;
+            user.rev = prevRev;
+            store.withdrawals = store.withdrawals.filter((w) => w.id !== withdrawal.id);
+            store.ledger = store.ledger.filter((l) => l.id !== withdrawalLedger.id);
+            res.status(503).json({
+              error: 'Unable to save withdrawal request to Firebase Realtime Database. Please retry.',
+            });
+            return;
+          }
+        }
+
+        store.flushSnapshotSync();
+        broadcastLobbyState();
+        broadcastAdminDashboard();
+
+        const walletCheckpoint = attachCheckpointHeader(res, user.id);
+        res.status(201).json({
+          withdrawal,
+          user,
+          ...(walletCheckpoint ? { walletCheckpoint } : {}),
+          withdrawals: store.getUserWithdrawals(user.id),
+          ledger: store.getUserLedger(user.id),
         });
-        return;
-      }
-    }
-
-    const amount = Math.round(Number(amountETB) * 100) / 100;
-    if (!Number.isFinite(amount) || amount < store.config.minDepositETB) {
-      res.status(400).json({
-        error: `Minimum withdrawal is ${store.config.minDepositETB} ETB.`,
-      });
-      return;
-    }
-    if (amount > user.balanceETB) {
-      res.status(400).json({ error: 'Insufficient available balance.' });
-      return;
-    }
-
-    const cleanAccount = (payoutAccount ?? '').trim().slice(0, 40);
-    const cleanHolder = ((accountHolder ?? '').trim() || user.displayName).slice(0, 60);
-    if (!cleanAccount || cleanAccount.length < 5) {
-      res.status(400).json({ error: 'Please enter a valid payout phone number or bank account.' });
-      return;
-    }
-    if (cleanHolder.length < 2) {
-      res.status(400).json({ error: 'Please enter a valid account holder full name.' });
-      return;
-    }
-
-    const now = Date.now();
-    const refundWindowMs = store.config.withdrawalRefundWindowMs ?? WITHDRAWAL_REFUND_WINDOW_MS;
-
-    const prevBalance = user.balanceETB;
-    const prevLockedWithdrawal = user.lockedWithdrawalETB ?? 0;
-    const prevRev = user.rev;
-
-    user.balanceETB = Math.round((user.balanceETB - amount) * 100) / 100;
-    user.lockedWithdrawalETB = Math.round(((user.lockedWithdrawalETB ?? 0) + amount) * 100) / 100;
-    store.bumpUserRev(user);
-
-    const withdrawal: WithdrawalRequest = {
-      id: `wd_${crypto.randomBytes(5).toString('hex')}`,
-      userId: user.id,
-      userName: user.displayName,
-      amountETB: amount,
-      payoutMethod: (payoutMethod ?? 'Telebirr').trim().slice(0, 40),
-      payoutAccount: cleanAccount,
-      accountHolder: cleanHolder,
-      status: 'Pending',
-      createdAt: now,
-      refundDeadline: now + refundWindowMs,
-      processedAt: null,
-    };
-
-    const withdrawalLedger: LedgerEntry = {
-      id: `led_${crypto.randomBytes(4).toString('hex')}`,
-      userId: user.id,
-      type: 'withdrawal',
-      amountETB: -amount,
-      description: `Withdrawal held in escrow for ${withdrawal.payoutMethod} (${withdrawal.payoutAccount}) · 24h auto-refund protection`,
-      status: 'Pending',
-      createdAt: now,
-    };
-
-    store.withdrawals.unshift(withdrawal);
-    store.ledger.unshift(withdrawalLedger);
-
-    if (user.authProvider === 'telegram' && isRtdbBridgeReady()) {
-      const persisted = await persistWithdrawalAndLedgerInRtdb({
-        withdrawal,
-        user,
-        ledgerEntry: withdrawalLedger,
-      });
-      if (!persisted && shouldRequireRtdbForTelegram()) {
-        user.balanceETB = prevBalance;
-        user.lockedWithdrawalETB = prevLockedWithdrawal;
-        user.rev = prevRev;
-        store.withdrawals = store.withdrawals.filter((w) => w.id !== withdrawal.id);
-        store.ledger = store.ledger.filter((l) => l.id !== withdrawalLedger.id);
-        res.status(503).json({
-          error: 'Unable to save withdrawal request to Firebase Realtime Database. Please retry.',
-        });
-        return;
-      }
-    }
-
-    store.flushSnapshotSync();
-    broadcastLobbyState();
-    broadcastAdminDashboard();
-
-    const walletCheckpoint = attachCheckpointHeader(res, user.id);
-    res.status(201).json({
-      withdrawal,
-      user,
-      ...(walletCheckpoint ? { walletCheckpoint } : {}),
-      withdrawals: store.getUserWithdrawals(user.id),
-      ledger: store.getUserLedger(user.id),
-    });
+      },
+      sessionUser.id
+    );
   });
 
   // --- Admin Auth & Operations Routes ---
@@ -3284,86 +3375,96 @@ export function createClubServer(): ClubServerInstance {
         rawText ||
         `${channel || 'Telebirr'} deposit ${numericAmount || ''} Ref ${referenceId}`.trim();
 
-      const result = store.parseAndIngestSms({
+      const preParsedSms = parseBankSmsPayload({
         channel: channel || undefined,
         referenceId: referenceId || undefined,
         amount: numericAmount,
         rawText: combinedRawText,
-        receivedAt: receivedAtMs,
       });
+      const smsRefLockKey = preParsedSms.compactRef || preParsedSms.referenceId || 'UNREADABLE';
 
-      if (result.creditedUser && result.matchedDeposit) {
-        notifyOrQueueWalletUpdate(
-          result.creditedUser,
-          `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
-          {
-            deposits: store.getUserDeposits(result.creditedUser.id),
-            ledger: store.getUserLedger(result.creditedUser.id),
-          }
-        );
-      } else if (result.rejectedUser && result.rejectedDeposit) {
-        notifyOrQueueWalletUpdate(
-          result.rejectedUser,
-          `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
-          {
-            deposits: store.getUserDeposits(result.rejectedUser.id),
-            ledger: store.getUserLedger(result.rejectedUser.id),
-          }
-        );
-      }
+      await serializeTxRefOp(smsRefLockKey, async () => {
+        const result = store.parseAndIngestSms({
+          channel: channel || undefined,
+          referenceId: referenceId || undefined,
+          amount: numericAmount,
+          rawText: combinedRawText,
+          receivedAt: receivedAtMs,
+        });
 
-      const rtdbOutcome = await ingestAndMatchSmsInRtdb({
-        id: result.smsLog.id,
-        channel: result.smsLog.channel,
-        referenceId: result.smsLog.referenceId,
-        amount: result.smsLog.amount,
-        rawText: result.smsLog.rawText,
-        receivedAt: receivedAtMs,
-      }).catch(() => null);
-
-      if (rtdbOutcome?.synced) {
-        pendingFirebaseSmsLogs.delete(result.smsLog.id);
-        if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
-          sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
-            notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
-          });
-        } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
-          sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
-            notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
-          });
+        if (result.creditedUser && result.matchedDeposit) {
+          notifyOrQueueWalletUpdate(
+            result.creditedUser,
+            `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
+            {
+              deposits: store.getUserDeposits(result.creditedUser.id),
+              ledger: store.getUserLedger(result.creditedUser.id),
+            }
+          );
+        } else if (result.rejectedUser && result.rejectedDeposit) {
+          notifyOrQueueWalletUpdate(
+            result.rejectedUser,
+            `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+            {
+              deposits: store.getUserDeposits(result.rejectedUser.id),
+              ledger: store.getUserLedger(result.rejectedUser.id),
+            }
+          );
         }
-      } else {
-        enqueuePendingFirebaseSms(result.smsLog);
+
+        const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+          id: result.smsLog.id,
+          channel: result.smsLog.channel,
+          referenceId: result.smsLog.referenceId,
+          amount: result.smsLog.amount,
+          rawText: result.smsLog.rawText,
+          receivedAt: receivedAtMs,
+        }).catch(() => null);
+
+        if (rtdbOutcome?.synced) {
+          pendingFirebaseSmsLogs.delete(result.smsLog.id);
+          if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+            sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+              notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+            });
+          } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+            sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+              notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+            });
+          }
+        } else {
+          enqueuePendingFirebaseSms(result.smsLog);
+          for (const client of clients) {
+            if (client.userId && !client.isAdmin) {
+              sendWs(client.ws, 'sms:check_pending', { receivedAt: receivedAtMs });
+            }
+          }
+        }
+
         for (const client of clients) {
-          if (client.userId && !client.isAdmin) {
-            sendWs(client.ws, 'sms:check_pending', { receivedAt: receivedAtMs });
+          if (client.isAdmin) {
+            sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
           }
         }
-      }
+        broadcastLobbyState();
+        broadcastAdminDashboard();
 
-      for (const client of clients) {
-        if (client.isAdmin) {
-          sendWs(client.ws, 'sms:received', rtdbOutcome?.smsLog ?? result.smsLog);
-        }
-      }
-      broadcastLobbyState();
-      broadcastAdminDashboard();
+        const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
+        const finalMatchedDepositId =
+          rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
+        const finalRejectedDepositId =
+          rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null;
+        const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
 
-      const finalSmsLog = rtdbOutcome?.smsLog ?? result.smsLog;
-      const finalMatchedDepositId =
-        rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null;
-      const finalRejectedDepositId =
-        rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null;
-      const isDuplicate = Boolean(rtdbOutcome?.duplicate || result.duplicate);
-
-      res.status(200).json({
-        ok: true,
-        smsLog: finalSmsLog,
-        matchedDepositId: finalMatchedDepositId,
-        rejectedDepositId: finalRejectedDepositId,
-        duplicate: isDuplicate,
-        mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
-        rtdbSynced: Boolean(rtdbOutcome?.synced),
+        res.status(200).json({
+          ok: true,
+          smsLog: finalSmsLog,
+          matchedDepositId: finalMatchedDepositId,
+          rejectedDepositId: finalRejectedDepositId,
+          duplicate: isDuplicate,
+          mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+          rtdbSynced: Boolean(rtdbOutcome?.synced),
+        });
       });
     } catch (error) {
       console.error('SMS webhook processing error:', error);
@@ -3430,72 +3531,84 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
-    const result = store.parseAndIngestSms({
+    const combinedRawText =
+      rawText || `${body.channel || 'Telebirr'} credit ${body.amount || ''} ETB Ref ${body.referenceId}`;
+    const preParsedSim = parseBankSmsPayload({
       channel: body.channel,
       referenceId: body.referenceId,
       amount: body.amount,
-      rawText: rawText || `${body.channel || 'Telebirr'} credit ${body.amount || ''} ETB Ref ${body.referenceId}`,
+      rawText: combinedRawText,
     });
+    const simLockKey = preParsedSim.compactRef || preParsedSim.referenceId || 'UNREADABLE';
 
-    if (result.creditedUser && result.matchedDeposit) {
-      notifyOrQueueWalletUpdate(
-        result.creditedUser,
-        `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
-        {
-          deposits: store.getUserDeposits(result.creditedUser.id),
-          ledger: store.getUserLedger(result.creditedUser.id),
-        }
-      );
-    } else if (result.rejectedUser && result.rejectedDeposit) {
-      notifyOrQueueWalletUpdate(
-        result.rejectedUser,
-        `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
-        {
-          deposits: store.getUserDeposits(result.rejectedUser.id),
-          ledger: store.getUserLedger(result.rejectedUser.id),
-        }
-      );
-    }
+    await serializeTxRefOp(simLockKey, async () => {
+      const result = store.parseAndIngestSms({
+        channel: body.channel,
+        referenceId: body.referenceId,
+        amount: body.amount,
+        rawText: combinedRawText,
+      });
 
-    const rtdbOutcome = await ingestAndMatchSmsInRtdb({
-      id: result.smsLog.id,
-      channel: result.smsLog.channel,
-      referenceId: result.smsLog.referenceId,
-      amount: result.smsLog.amount,
-      rawText: result.smsLog.rawText,
-      receivedAt: result.smsLog.receivedAt,
-    }).catch(() => null);
-
-    if (rtdbOutcome?.synced) {
-      pendingFirebaseSmsLogs.delete(result.smsLog.id);
-      if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
-        sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
-          notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
-        });
-      } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
-        sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
-          notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
-        });
+      if (result.creditedUser && result.matchedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.creditedUser,
+          `Deposit of ${result.matchedDeposit.requestedAmountETB.toLocaleString()} ETB auto-approved via ${result.smsLog.channel} SMS (${result.matchedDeposit.transactionCode}).`,
+          {
+            deposits: store.getUserDeposits(result.creditedUser.id),
+            ledger: store.getUserLedger(result.creditedUser.id),
+          }
+        );
+      } else if (result.rejectedUser && result.rejectedDeposit) {
+        notifyOrQueueWalletUpdate(
+          result.rejectedUser,
+          `Deposit ${result.rejectedDeposit.transactionCode} was rejected${result.mismatchReason ? `: ${result.mismatchReason}` : '.'}`,
+          {
+            deposits: store.getUserDeposits(result.rejectedUser.id),
+            ledger: store.getUserLedger(result.rejectedUser.id),
+          }
+        );
       }
-    } else {
-      enqueuePendingFirebaseSms(result.smsLog);
-      for (const client of clients) {
-        if (client.userId && !client.isAdmin) {
-          sendWs(client.ws, 'sms:check_pending', { receivedAt: result.smsLog.receivedAt });
+
+      const rtdbOutcome = await ingestAndMatchSmsInRtdb({
+        id: result.smsLog.id,
+        channel: result.smsLog.channel,
+        referenceId: result.smsLog.referenceId,
+        amount: result.smsLog.amount,
+        rawText: result.smsLog.rawText,
+        receivedAt: result.smsLog.receivedAt,
+      }).catch(() => null);
+
+      if (rtdbOutcome?.synced) {
+        pendingFirebaseSmsLogs.delete(result.smsLog.id);
+        if (rtdbOutcome.matchedDepositId && rtdbOutcome.creditedUserId) {
+          sendToUser(rtdbOutcome.creditedUserId, 'wallet:updated', {
+            notice: `Deposit of ${rtdbOutcome.creditedAmountETB.toLocaleString()} ETB auto-approved via ${rtdbOutcome.smsLog.channel} SMS (${rtdbOutcome.smsLog.referenceId}).`,
+          });
+        } else if (rtdbOutcome.rejectedDepositId && rtdbOutcome.rejectedUserId) {
+          sendToUser(rtdbOutcome.rejectedUserId, 'wallet:updated', {
+            notice: `Deposit verification failed${rtdbOutcome.mismatchReason ? `: ${rtdbOutcome.mismatchReason}` : '.'}`,
+          });
+        }
+      } else {
+        enqueuePendingFirebaseSms(result.smsLog);
+        for (const client of clients) {
+          if (client.userId && !client.isAdmin) {
+            sendWs(client.ws, 'sms:check_pending', { receivedAt: result.smsLog.receivedAt });
+          }
         }
       }
-    }
 
-    broadcastLobbyState();
-    broadcastAdminDashboard();
+      broadcastLobbyState();
+      broadcastAdminDashboard();
 
-    res.status(201).json({
-      smsLog: rtdbOutcome?.smsLog ?? result.smsLog,
-      matchedDepositId: rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null,
-      rejectedDepositId: rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null,
-      duplicate: Boolean(rtdbOutcome?.duplicate || result.duplicate),
-      mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
-      dashboard: store.getAdminDashboard(),
+      res.status(201).json({
+        smsLog: rtdbOutcome?.smsLog ?? result.smsLog,
+        matchedDepositId: rtdbOutcome?.matchedDepositId ?? result.matchedDeposit?.id ?? null,
+        rejectedDepositId: rtdbOutcome?.rejectedDepositId ?? result.rejectedDeposit?.id ?? null,
+        duplicate: Boolean(rtdbOutcome?.duplicate || result.duplicate),
+        mismatchReason: rtdbOutcome?.mismatchReason ?? result.mismatchReason,
+        dashboard: store.getAdminDashboard(),
+      });
     });
   });
 

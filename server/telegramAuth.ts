@@ -72,72 +72,86 @@ export function verifyTelegramWebAppAuth(input: {
   let rawUser: TelegramWebAppRawUser | null = null;
   let verifiedViaHmac = false;
 
-  if (botToken && rawInitData) {
+  if (botToken) {
+    if (!rawInitData) {
+      throw Object.assign(
+        new Error('Telegram WebApp signature (initData) is required. Please reopen the Mini App from Telegram.'),
+        { statusCode: 401 }
+      );
+    }
+
     const params = new URLSearchParams(rawInitData);
     const receivedHash = (params.get('hash') ?? '').trim().toLowerCase();
 
-    if (receivedHash) {
-      if (!/^[a-f0-9]{64}$/.test(receivedHash)) {
-        throw Object.assign(new Error('Invalid Telegram initData signature format.'), {
-          statusCode: 401,
-        });
-      }
-
-      const authDateSec = Number(params.get('auth_date') ?? '0');
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (
-        !Number.isFinite(authDateSec) ||
-        authDateSec <= 0 ||
-        nowSec - authDateSec > MAX_INIT_DATA_AGE_SECONDS ||
-        authDateSec - nowSec > 300
-      ) {
-        if (input.user && normalizeTelegramId(input.user.id)) {
-          rawUser = input.user;
-        } else {
-          throw Object.assign(
-            new Error('Telegram session data expired. Please reopen the Mini App from Telegram.'),
-            { statusCode: 401 }
-          );
-        }
-      } else {
-        const checkPairs: string[] = [];
-        const sortedKeys = Array.from(params.keys())
-          .filter((k) => k !== 'hash')
-          .sort();
-        for (const key of sortedKeys) {
-          const value = params.get(key) ?? '';
-          checkPairs.push(`${key}=${value}`);
-        }
-        const dataCheckString = checkPairs.join('\n');
-
-        const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
-        const expectedHash = crypto
-          .createHmac('sha256', secretKey)
-          .update(dataCheckString)
-          .digest('hex');
-
-        const receivedBuf = Buffer.from(receivedHash, 'hex');
-        const expectedBuf = Buffer.from(expectedHash, 'hex');
-        if (
-          receivedBuf.length !== expectedBuf.length ||
-          !crypto.timingSafeEqual(receivedBuf, expectedBuf)
-        ) {
-          throw Object.assign(new Error('Telegram signature verification failed.'), {
-            statusCode: 401,
-          });
-        }
-
-        rawUser = extractUserFromInitData(rawInitData) ?? input.user ?? null;
-        if (!rawUser) {
-          throw Object.assign(new Error('Verified Telegram initData is missing user payload.'), {
-            statusCode: 400,
-          });
-        }
-        verifiedViaHmac = true;
-      }
-    } else {
-      rawUser = extractUserFromInitData(rawInitData) ?? input.user ?? null;
+    if (!receivedHash) {
+      throw Object.assign(
+        new Error('Telegram WebApp signature hash is missing. Please reopen the Mini App from Telegram.'),
+        { statusCode: 401 }
+      );
     }
+
+    if (!/^[a-f0-9]{64}$/.test(receivedHash)) {
+      throw Object.assign(new Error('Invalid Telegram initData signature format.'), {
+        statusCode: 401,
+      });
+    }
+
+    const authDateSec = Number(params.get('auth_date') ?? '0');
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      !Number.isFinite(authDateSec) ||
+      authDateSec <= 0 ||
+      nowSec - authDateSec > MAX_INIT_DATA_AGE_SECONDS ||
+      authDateSec - nowSec > 300
+    ) {
+      throw Object.assign(
+        new Error('Telegram session data expired. Please reopen the Mini App from Telegram.'),
+        { statusCode: 401 }
+      );
+    }
+
+    const checkPairs: string[] = [];
+    const sortedKeys = Array.from(params.keys())
+      .filter((k) => k !== 'hash')
+      .sort();
+    for (const key of sortedKeys) {
+      const value = params.get(key) ?? '';
+      checkPairs.push(`${key}=${value}`);
+    }
+    const dataCheckString = checkPairs.join('\n');
+
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+    const expectedHash = crypto
+      .createHmac('sha256', secretKey)
+      .update(dataCheckString)
+      .digest('hex');
+
+    const receivedBuf = Buffer.from(receivedHash, 'hex');
+    const expectedBuf = Buffer.from(expectedHash, 'hex');
+    if (
+      receivedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(receivedBuf, expectedBuf)
+    ) {
+      throw Object.assign(new Error('Telegram signature verification failed.'), {
+        statusCode: 401,
+      });
+    }
+
+    rawUser = extractUserFromInitData(rawInitData);
+    if (!rawUser) {
+      throw Object.assign(new Error('Verified Telegram initData is missing user payload.'), {
+        statusCode: 400,
+      });
+    }
+
+    const signedTelegramId = normalizeTelegramId(rawUser.id);
+    const bodyTelegramId = input.user ? normalizeTelegramId(input.user.id) : null;
+    if (bodyTelegramId && signedTelegramId && bodyTelegramId !== signedTelegramId) {
+      throw Object.assign(new Error('Telegram user ID does not match signed session.'), {
+        statusCode: 401,
+      });
+    }
+    verifiedViaHmac = true;
   } else {
     rawUser = (rawInitData ? extractUserFromInitData(rawInitData) : null) ?? input.user ?? null;
   }

@@ -1115,35 +1115,69 @@ export class ClubStore {
   syncFirebaseUserSession(input: {
     user: UserProfile;
     isAdminSession?: boolean;
+    verifiedAdmin?: boolean;
+    authoritativeFields?: Partial<UserProfile> | null;
   }): { user: UserProfile; authToken: string; adminToken?: string } {
     const incoming = input.user;
     const existing = this.users.get(incoming.id);
-    const isDesignatedAdmin = Boolean(
-      input.isAdminSession || incoming.isAdmin || this.isDesignatedAdminAccount(incoming)
+    const verifiedAdminFlag = Boolean(
+      input.verifiedAdmin ||
+        (existing?.isAdmin && this.isDesignatedAdminAccount(existing))
     );
     const mergedHistory =
       Array.isArray(incoming.matchHistory) && incoming.matchHistory.length > 0
         ? incoming.matchHistory
         : existing?.matchHistory ?? [];
 
+    const authFields = input.authoritativeFields ?? null;
+    const safeBalance =
+      typeof authFields?.balanceETB === 'number' && Number.isFinite(authFields.balanceETB)
+        ? Math.max(0, Math.round(authFields.balanceETB * 100) / 100)
+        : existing
+          ? existing.balanceETB
+          : Math.max(0, Math.min(Number(incoming.balanceETB) || 0, 1000));
+    const safeLockedStake =
+      typeof authFields?.lockedStakeETB === 'number' && Number.isFinite(authFields.lockedStakeETB)
+        ? Math.max(0, Math.round(authFields.lockedStakeETB * 100) / 100)
+        : existing?.lockedStakeETB ?? 0;
+    const safeLockedWithdrawal =
+      typeof authFields?.lockedWithdrawalETB === 'number' &&
+      Number.isFinite(authFields.lockedWithdrawalETB)
+        ? Math.max(0, Math.round(authFields.lockedWithdrawalETB * 100) / 100)
+        : existing?.lockedWithdrawalETB ?? 0;
+    const safeStatus =
+      authFields?.status === 'suspended' || existing?.status === 'suspended'
+        ? 'suspended'
+        : 'active';
+
     const synced: UserProfile = existing
       ? {
           ...existing,
           ...incoming,
-          isAdmin: isDesignatedAdmin || Boolean(existing.isAdmin),
+          ...(authFields ?? {}),
+          balanceETB: safeBalance,
+          lockedStakeETB: safeLockedStake,
+          lockedWithdrawalETB: safeLockedWithdrawal,
+          status: safeStatus,
+          isAdmin: verifiedAdminFlag,
           matchHistory: mergedHistory,
           online: true,
         }
       : {
           ...incoming,
-          isAdmin: isDesignatedAdmin,
+          ...(authFields ?? {}),
+          balanceETB: safeBalance,
+          lockedStakeETB: safeLockedStake,
+          lockedWithdrawalETB: safeLockedWithdrawal,
+          status: safeStatus,
+          isAdmin: verifiedAdminFlag,
           matchHistory: mergedHistory,
           online: true,
         };
 
     this.users.set(synced.id, synced);
     this.bumpUserRev(synced);
-    if (synced.phoneNumber) {
+    if (synced.phoneNumber && verifiedAdminFlag) {
       const normalized = this.normalizePhone(synced.phoneNumber);
       if (normalized && this.phoneToUserId.get(normalized) !== 'usr_admin') {
         this.phoneToUserId.set(normalized, synced.id);
@@ -1152,7 +1186,7 @@ export class ClubStore {
 
     this.scheduleSnapshotSave();
     const authToken = this.issueSessionToken(synced.id);
-    const adminToken = isDesignatedAdmin ? this.issueAdminToken() : undefined;
+    const adminToken = verifiedAdminFlag ? this.issueAdminToken() : undefined;
 
     return { user: synced, authToken, adminToken };
   }

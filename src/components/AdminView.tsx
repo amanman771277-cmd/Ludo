@@ -105,6 +105,8 @@ export function AdminView({
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [showGisButtonFallback, setShowGisButtonFallback] = useState(false);
   const gisButtonContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -322,10 +324,11 @@ export function AdminView({
   };
 
   const reviewDeposit = async (id: string, action: 'approve' | 'reject', note?: string) => {
-    if (!adminToken && !isFirebaseAdmin) return;
+    if ((!adminToken && !isFirebaseAdmin) || busyActionKey === `dep:${id}`) return;
     setActionMessage(null);
-    if (isFirebaseAdmin) {
-      try {
+    setBusyActionKey(`dep:${id}`);
+    try {
+      if (isFirebaseAdmin) {
         await adminReviewDepositInFirestore(id, action, note);
         setInspectScreenshot((prev) =>
           prev && prev.id === id
@@ -338,148 +341,163 @@ export function AdminView({
             ? copy.admin.depositApprovedMsg
             : copy.admin.depositRejectedMsg
         );
-      } catch (err) {
-        setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.depositFailedMsg);
+        return;
       }
-      return;
-    }
 
-    const res = await fetch(`/api/admin/deposits/${id}/review`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify({ action, note }),
-    });
-    const data =
-      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
-    if (res.ok && data.dashboard) {
-      onAdminDashboardUpdate(data.dashboard);
-      setInspectScreenshot((prev) =>
-        prev && prev.id === id
-          ? { ...prev, status: action === 'approve' ? 'Verified' : 'Rejected' }
-          : prev
-      );
-      setRejectNoteDraft('');
-      setActionMessage(
-        action === 'approve'
-          ? copy.admin.depositApprovedMsg
-          : copy.admin.depositRejectedMsg
-      );
-    } else {
-      setActionMessage(data.error ? tDynamic(data.error) : copy.admin.depositFailedMsg);
+      const res = await fetch(`/api/admin/deposits/${id}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ action, note }),
+      });
+      const data =
+        (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
+      if (res.ok && data.dashboard) {
+        onAdminDashboardUpdate(data.dashboard);
+        setInspectScreenshot((prev) =>
+          prev && prev.id === id
+            ? { ...prev, status: action === 'approve' ? 'Verified' : 'Rejected' }
+            : prev
+        );
+        setRejectNoteDraft('');
+        setActionMessage(
+          action === 'approve'
+            ? copy.admin.depositApprovedMsg
+            : copy.admin.depositRejectedMsg
+        );
+      } else {
+        setActionMessage(data.error ? tDynamic(data.error) : copy.admin.depositFailedMsg);
+      }
+    } catch (err) {
+      setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.depositFailedMsg);
+    } finally {
+      setBusyActionKey((prev) => (prev === `dep:${id}` ? null : prev));
     }
   };
 
   const reviewWithdrawal = async (id: string, action: 'approve' | 'reject') => {
-    if (!adminToken && !isFirebaseAdmin) return;
+    if ((!adminToken && !isFirebaseAdmin) || busyActionKey === `wd:${id}`) return;
     setActionMessage(null);
-    if (isFirebaseAdmin) {
-      try {
+    setBusyActionKey(`wd:${id}`);
+    try {
+      if (isFirebaseAdmin) {
         await adminReviewWithdrawalInFirestore(id, action);
         setActionMessage(
           action === 'approve'
             ? copy.admin.withdrawalSentMsg
             : copy.admin.withdrawalRejectedMsg
         );
-      } catch (err) {
-        setActionMessage(
-          err instanceof Error ? tDynamic(err.message) : copy.admin.withdrawalFailedMsg
-        );
+        return;
       }
-      return;
-    }
 
-    const res = await fetch(`/api/admin/withdrawals/${id}/review`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify({ action }),
-    });
-    const data =
-      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
-    if (res.ok && data.dashboard) {
-      onAdminDashboardUpdate(data.dashboard);
+      const res = await fetch(`/api/admin/withdrawals/${id}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ action }),
+      });
+      const data =
+        (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
+      if (res.ok && data.dashboard) {
+        onAdminDashboardUpdate(data.dashboard);
+        setActionMessage(
+          action === 'approve'
+            ? copy.admin.withdrawalSentMsg
+            : copy.admin.withdrawalRejectedMsg
+        );
+      } else {
+        setActionMessage(data.error ? tDynamic(data.error) : copy.admin.withdrawalFailedMsg);
+      }
+    } catch (err) {
       setActionMessage(
-        action === 'approve'
-          ? copy.admin.withdrawalSentMsg
-          : copy.admin.withdrawalRejectedMsg
+        err instanceof Error ? tDynamic(err.message) : copy.admin.withdrawalFailedMsg
       );
-    } else {
-      setActionMessage(data.error ? tDynamic(data.error) : copy.admin.withdrawalFailedMsg);
+    } finally {
+      setBusyActionKey((prev) => (prev === `wd:${id}` ? null : prev));
     }
   };
 
   const saveSystemConfig = async (nextTiers?: number[]) => {
-    if ((!adminToken && !isFirebaseAdmin) || !dashboard) return;
-    const cleanedTiers = Array.from(
-      new Set(
-        toSafeArray<number>(nextTiers ?? safeStakeTiers)
-          .map((n) => Math.round(Number(n)))
-          .filter((n) => Number.isFinite(n) && n >= 100 && n <= 100000)
-      )
-    ).sort((a, b) => a - b);
-    const minDep = Math.max(10, Math.round(Number(minDepositDraft) || 100));
-    const maxDep = Math.max(minDep, Math.round(Number(maxDepositDraft) || 50000));
-    const parsedComm = Number(commissionDraft);
-    const comm =
-      commissionDraft.trim() === '' || !Number.isFinite(parsedComm)
-        ? dashboard.config.commissionRate
-        : sanitizeCommissionRate(parsedComm / 100);
-    const finalTiers = cleanedTiers.length > 0 ? cleanedTiers : safeStakeTiers;
+    if ((!adminToken && !isFirebaseAdmin) || !dashboard || savingConfig) return;
+    setActionMessage(null);
+    setSavingConfig(true);
+    try {
+      const cleanedTiers = Array.from(
+        new Set(
+          toSafeArray<number>(nextTiers ?? safeStakeTiers)
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => Number.isFinite(n) && n >= 100 && n <= 100000)
+        )
+      ).sort((a, b) => a - b);
+      const minDep = Math.max(10, Math.round(Number(minDepositDraft) || 100));
+      const maxDep = Math.max(minDep, Math.round(Number(maxDepositDraft) || 50000));
+      const parsedComm = Number(commissionDraft);
+      const comm =
+        commissionDraft.trim() === '' || !Number.isFinite(parsedComm)
+          ? dashboard.config.commissionRate
+          : sanitizeCommissionRate(parsedComm / 100);
+      const finalTiers = cleanedTiers.length > 0 ? cleanedTiers : safeStakeTiers;
 
-    if (isFirebaseAdmin) {
-      await adminUpdateSystemConfigInFirestore({
-        stakeTiers: finalTiers,
-        minDepositETB: minDep,
-        maxDepositETB: maxDep,
-        commissionRate: comm,
-      });
-      if (adminToken) {
-        void fetch('/api/admin/config', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
-          },
-          body: JSON.stringify({
-            stakeTiers: finalTiers,
-            minDepositETB: minDep,
-            maxDepositETB: maxDep,
-            commissionRate: comm,
-          }),
-        })
-          .then((r) => (r.ok ? safeJson<{ dashboard?: AdminDashboardPayload }>(r) : null))
-          .then((d: { dashboard?: AdminDashboardPayload } | null) => {
-            if (d?.dashboard) onAdminDashboardUpdate(d.dashboard);
+      if (isFirebaseAdmin) {
+        await adminUpdateSystemConfigInFirestore({
+          stakeTiers: finalTiers,
+          minDepositETB: minDep,
+          maxDepositETB: maxDep,
+          commissionRate: comm,
+        });
+        if (adminToken) {
+          void fetch('/api/admin/config', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminToken}`,
+            },
+            body: JSON.stringify({
+              stakeTiers: finalTiers,
+              minDepositETB: minDep,
+              maxDepositETB: maxDep,
+              commissionRate: comm,
+            }),
           })
-          .catch(() => {});
+            .then((r) => (r.ok ? safeJson<{ dashboard?: AdminDashboardPayload }>(r) : null))
+            .then((d: { dashboard?: AdminDashboardPayload } | null) => {
+              if (d?.dashboard) onAdminDashboardUpdate(d.dashboard);
+            })
+            .catch(() => {});
+        }
+        setActionMessage(copy.admin.configSavedMsg);
+        return;
       }
-      setActionMessage(copy.admin.configSavedMsg);
-      return;
-    }
 
-    const res = await fetch('/api/admin/config', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify({
-        stakeTiers: finalTiers,
-        minDepositETB: minDep,
-        maxDepositETB: maxDep,
-        commissionRate: comm,
-      }),
-    });
-    const data =
-      (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
-    if (res.ok && data.dashboard) {
-      onAdminDashboardUpdate(data.dashboard);
-      setActionMessage(copy.admin.configSavedMsg);
+      const res = await fetch('/api/admin/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          stakeTiers: finalTiers,
+          minDepositETB: minDep,
+          maxDepositETB: maxDep,
+          commissionRate: comm,
+        }),
+      });
+      const data =
+        (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
+      if (res.ok && data.dashboard) {
+        onAdminDashboardUpdate(data.dashboard);
+        setActionMessage(copy.admin.configSavedMsg);
+      } else {
+        setActionMessage(data.error ? tDynamic(data.error) : copy.admin.smsFailedMsg);
+      }
+    } catch (err) {
+      setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.smsFailedMsg);
+    } finally {
+      setSavingConfig(false);
     }
   };
 
@@ -487,25 +505,36 @@ export function AdminView({
     userId: string,
     payload: { balanceDelta?: number; status?: 'active' | 'suspended'; clearCooldown?: boolean }
   ) => {
-    if (!adminToken && !isFirebaseAdmin) return;
-    if (isFirebaseAdmin) {
-      await adminUpdateUserInFirestore(userId, payload);
-      setActionMessage(copy.admin.userUpdatedMsg);
-      return;
-    }
+    if ((!adminToken && !isFirebaseAdmin) || busyActionKey === `usr:${userId}`) return;
+    setActionMessage(null);
+    setBusyActionKey(`usr:${userId}`);
+    try {
+      if (isFirebaseAdmin) {
+        await adminUpdateUserInFirestore(userId, payload);
+        setActionMessage(copy.admin.userUpdatedMsg);
+        return;
+      }
 
-    const res = await fetch(`/api/admin/users/${userId}/update`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = (await safeJson<{ dashboard?: AdminDashboardPayload }>(res)) ?? {};
-    if (res.ok && data.dashboard) {
-      onAdminDashboardUpdate(data.dashboard);
-      setActionMessage(copy.admin.userUpdatedMsg);
+      const res = await fetch(`/api/admin/users/${userId}/update`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data =
+        (await safeJson<{ dashboard?: AdminDashboardPayload; error?: string }>(res)) ?? {};
+      if (res.ok && data.dashboard) {
+        onAdminDashboardUpdate(data.dashboard);
+        setActionMessage(copy.admin.userUpdatedMsg);
+      } else {
+        setActionMessage(data.error ? tDynamic(data.error) : copy.admin.smsFailedMsg);
+      }
+    } catch (err) {
+      setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.smsFailedMsg);
+    } finally {
+      setBusyActionKey((prev) => (prev === `usr:${userId}` ? null : prev));
     }
   };
 
@@ -1095,16 +1124,18 @@ export function AdminView({
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
+                              disabled={busyActionKey === `dep:${dep.id}`}
                               onClick={() => reviewDeposit(dep.id, 'approve')}
-                              className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] cursor-pointer whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                             >
                               <Check className="h-3 w-3" />
                               {copy.admin.approveDeposit}
                             </button>
                             <button
                               type="button"
+                              disabled={busyActionKey === `dep:${dep.id}`}
                               onClick={() => reviewDeposit(dep.id, 'reject')}
-                              className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                             >
                               <X className="h-3 w-3" />
                               {copy.admin.reject}
@@ -1262,16 +1293,18 @@ export function AdminView({
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
+                            disabled={busyActionKey === `wd:${wd.id}`}
                             onClick={() => reviewWithdrawal(wd.id, 'approve')}
-                            className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] cursor-pointer whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded bg-[#16A34A] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                           >
                             <Check className="h-3 w-3" />
                             {copy.admin.markSent}
                           </button>
                           <button
                             type="button"
+                            disabled={busyActionKey === `wd:${wd.id}`}
                             onClick={() => reviewWithdrawal(wd.id, 'reject')}
-                            className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded bg-[#DC2626]/20 px-2.5 py-1.5 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                           >
                             <X className="h-3 w-3" />
                             {copy.admin.rejectRefund}
@@ -1448,13 +1481,14 @@ export function AdminView({
                     {safeStakeTiers.length > 1 && (
                       <button
                         type="button"
+                        disabled={savingConfig}
                         aria-label={`${tier} ETB`}
                         onClick={() =>
                           saveSystemConfig(
                             safeStakeTiers.filter((t) => t !== tier)
                           )
                         }
-                        className="text-[#FCA5A5] hover:text-white cursor-pointer"
+                        className="text-[#FCA5A5] hover:text-white disabled:opacity-40 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1474,13 +1508,14 @@ export function AdminView({
                 />
                 <button
                   type="button"
+                  disabled={savingConfig}
                   onClick={() => {
                     const val = Number(newTierInput);
                     if (val >= 100 && !safeStakeTiers.includes(val)) {
                       saveSystemConfig([...safeStakeTiers, val]);
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-3 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   {copy.admin.addTier}
@@ -1528,8 +1563,9 @@ export function AdminView({
 
             <button
               type="button"
+              disabled={savingConfig}
               onClick={() => saveSystemConfig()}
-              className="w-full rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/15 px-4 py-2.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/25 transition-colors cursor-pointer"
+              className="w-full rounded-lg border border-[#D4AF37]/50 bg-[#D4AF37]/15 px-4 py-2.5 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/25 disabled:opacity-50 transition-colors cursor-pointer"
             >
               {copy.admin.saveParamsBtn}
             </button>
@@ -1571,26 +1607,29 @@ export function AdminView({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={busyActionKey === `usr:${u.id}`}
                           onClick={() => updateUser(u.id, { balanceDelta: 500 })}
-                          className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] cursor-pointer"
+                          className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                         >
                           +500
                         </button>
                         <button
                           type="button"
+                          disabled={busyActionKey === `usr:${u.id}`}
                           onClick={() => updateUser(u.id, { clearCooldown: true })}
-                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] cursor-pointer whitespace-nowrap"
+                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                         >
                           {copy.admin.clear2hLock}
                         </button>
                         <button
                           type="button"
+                          disabled={busyActionKey === `usr:${u.id}`}
                           onClick={() =>
                             updateUser(u.id, {
                               status: u.status === 'active' ? 'suspended' : 'active',
                             })
                           }
-                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#DC2626] cursor-pointer whitespace-nowrap"
+                          className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#DC2626] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                         >
                           {u.status === 'active' ? copy.admin.suspend : copy.admin.activate}
                         </button>
@@ -1653,16 +1692,18 @@ export function AdminView({
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
+                    disabled={busyActionKey === `dep:${inspectScreenshot.id}`}
                     onClick={() => reviewDeposit(inspectScreenshot.id, 'reject', rejectNoteDraft)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#DC2626]/20 px-4 py-2 text-xs font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#DC2626]/20 px-4 py-2 text-xs font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
                     {copy.admin.reject}
                   </button>
                   <button
                     type="button"
+                    disabled={busyActionKey === `dep:${inspectScreenshot.id}`}
                     onClick={() => reviewDeposit(inspectScreenshot.id, 'approve')}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#15803D] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#15803D] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
                     {copy.admin.approveDeposit}

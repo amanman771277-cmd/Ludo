@@ -729,10 +729,9 @@ export default function App() {
       lastSyncedFirebaseKeyRef.current = syncKey;
 
       try {
-        const firebaseIdToken =
-          isAdminSessionFlag && auth?.currentUser
-            ? await auth.currentUser.getIdToken().catch(() => undefined)
-            : undefined;
+        const firebaseIdToken = auth?.currentUser
+          ? await auth.currentUser.getIdToken().catch(() => undefined)
+          : undefined;
         const res = await fetch('/api/auth/firebase-sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1762,7 +1761,7 @@ export default function App() {
 
   const syncMatchState = useCallback(
     async (matchId: string, isRetry = false) => {
-      if (!matchId) return;
+      if (!matchId || matchId.startsWith('match_local_')) return;
 
       if (isRtdbMatchId(matchId)) {
         const now = Date.now();
@@ -1964,10 +1963,9 @@ export default function App() {
                   activeFbProfile.isAdmin || isFirebaseAdminRef.current
                 );
                 void (async () => {
-                  const firebaseIdToken =
-                    isAdminSessionFlag && auth?.currentUser
-                      ? await auth.currentUser.getIdToken().catch(() => undefined)
-                      : undefined;
+                  const firebaseIdToken = auth?.currentUser
+                    ? await auth.currentUser.getIdToken().catch(() => undefined)
+                    : undefined;
                   const r = await fetch('/api/auth/firebase-sync', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },

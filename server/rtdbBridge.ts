@@ -98,7 +98,7 @@ export function hasRtdbUrlConfigured(): boolean {
   return Boolean(getResolvedRtdbUrl());
 }
 
-function getFirebaseWebApiKey(): string {
+export function getFirebaseWebApiKey(): string {
   const envKey = cleanEnv(process.env.VITE_FIREBASE_API_KEY) || cleanEnv(process.env.FIREBASE_API_KEY);
   if (envKey) return envKey;
   return cleanEnv(readAppletConfig().apiKey);
@@ -141,9 +141,9 @@ function parseJwtExpiryMs(token: string): number {
   return Date.now() + 30 * 60_000;
 }
 
-async function verifyFirebaseIdTokenWithLookup(
+export async function verifyFirebaseIdTokenWithLookup(
   idToken: string
-): Promise<{ localId: string; email?: string; emailVerified?: boolean } | null> {
+): Promise<{ localId: string; email?: string; emailVerified?: boolean; phoneNumber?: string } | null> {
   const cleanToken = String(idToken ?? '').trim();
   if (!cleanToken) return null;
   const apiKey = getFirebaseWebApiKey();
@@ -160,7 +160,12 @@ async function verifyFirebaseIdTokenWithLookup(
     );
     if (!lookupRes.ok) return null;
     const data = (await lookupRes.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+      users?: Array<{
+        localId?: string;
+        email?: string;
+        emailVerified?: boolean;
+        phoneNumber?: string;
+      }>;
     };
     const fbUser = data.users?.[0];
     if (!fbUser?.localId) return null;
@@ -168,10 +173,137 @@ async function verifyFirebaseIdTokenWithLookup(
       localId: fbUser.localId,
       email: fbUser.email,
       emailVerified: fbUser.emailVerified,
+      phoneNumber: fbUser.phoneNumber,
     };
   } catch {
     return null;
   }
+}
+
+function decodeFirestoreField(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const f = raw as Record<string, unknown>;
+  if ('nullValue' in f) return null;
+  if ('booleanValue' in f) return Boolean(f.booleanValue);
+  if ('integerValue' in f) return Number(f.integerValue);
+  if ('doubleValue' in f) return Number(f.doubleValue);
+  if ('stringValue' in f) return String(f.stringValue);
+  if ('timestampValue' in f) {
+    const ms = Date.parse(String(f.timestampValue));
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if ('arrayValue' in f && f.arrayValue && typeof f.arrayValue === 'object') {
+    const vals = (f.arrayValue as { values?: unknown[] }).values;
+    return Array.isArray(vals) ? vals.map((item) => decodeFirestoreField(item)) : [];
+  }
+  if ('mapValue' in f && f.mapValue && typeof f.mapValue === 'object') {
+    const fields = (f.mapValue as { fields?: Record<string, unknown> }).fields;
+    if (!fields || typeof fields !== 'object') return {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreField(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export async function fetchAuthoritativeFirebaseProfileWithIdToken(params: {
+  uid: string;
+  idToken: string;
+  email?: string;
+  emailVerified?: boolean;
+}): Promise<{
+  profileFields: Partial<UserProfile> | null;
+  isVerifiedAdmin: boolean;
+}> {
+  const email = (params.email ?? '').trim().toLowerCase();
+  const isAdminEmail = Boolean(params.emailVerified && ADMIN_EMAILS.has(email));
+
+  const rtdbUrl = getResolvedRtdbUrl();
+  if (rtdbUrl && params.idToken) {
+    try {
+      const userSnap = await fetch(
+        `${rtdbUrl}/users/${encodeURIComponent(params.uid)}.json?auth=${encodeURIComponent(params.idToken)}`,
+        { signal: AbortSignal.timeout(RTDB_TIMEOUT_MS) }
+      );
+      if (userSnap.ok) {
+        const raw = (await userSnap.json()) as Record<string, unknown> | null;
+        if (raw && typeof raw === 'object') {
+          const phone = typeof raw.phoneNumber === 'string' ? raw.phoneNumber : undefined;
+          return {
+            profileFields: {
+              balanceETB: Number.isFinite(Number(raw.balanceETB)) ? Number(raw.balanceETB) : undefined,
+              lockedStakeETB: Number.isFinite(Number(raw.lockedStakeETB)) ? Number(raw.lockedStakeETB) : undefined,
+              lockedWithdrawalETB: Number.isFinite(Number(raw.lockedWithdrawalETB)) ? Number(raw.lockedWithdrawalETB) : undefined,
+              wins: Number.isFinite(Number(raw.wins)) ? Number(raw.wins) : undefined,
+              losses: Number.isFinite(Number(raw.losses)) ? Number(raw.losses) : undefined,
+              matchesPlayed: Number.isFinite(Number(raw.matchesPlayed)) ? Number(raw.matchesPlayed) : undefined,
+              status: raw.status === 'suspended' ? 'suspended' : 'active',
+              ...(phone ? { phoneNumber: phone } : {}),
+              isAdmin: Boolean(isAdminEmail || raw.isAdmin === true || phone === '0977127799'),
+            },
+            isVerifiedAdmin: Boolean(isAdminEmail || raw.isAdmin === true || phone === '0977127799'),
+          };
+        }
+      }
+    } catch {
+      // Fall back to Firestore check below
+    }
+  }
+
+  const applet = readAppletConfig();
+  const projectId =
+    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) ||
+    cleanEnv(process.env.FIREBASE_PROJECT_ID) ||
+    cleanEnv(applet.projectId);
+  const databaseId =
+    cleanEnv(process.env.VITE_FIREBASE_DATABASE_ID) ||
+    cleanEnv(applet.firestoreDatabaseId) ||
+    '(default)';
+
+  if (projectId && params.idToken) {
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/users/${encodeURIComponent(params.uid)}`;
+      const fsRes = await fetch(url, {
+        headers: { Authorization: `Bearer ${params.idToken}` },
+        signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+      });
+      if (fsRes.ok) {
+        const docJson = (await fsRes.json()) as { fields?: Record<string, unknown> };
+        const fields = docJson.fields;
+        if (fields && typeof fields === 'object') {
+          const decoded: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(fields)) {
+            decoded[k] = decodeFirestoreField(v);
+          }
+          const phone = typeof decoded.phoneNumber === 'string' ? decoded.phoneNumber : undefined;
+          const isAdmin = Boolean(isAdminEmail || decoded.isAdmin === true || phone === '0977127799');
+          return {
+            profileFields: {
+              balanceETB: Number.isFinite(Number(decoded.balanceETB)) ? Number(decoded.balanceETB) : undefined,
+              lockedStakeETB: Number.isFinite(Number(decoded.lockedStakeETB)) ? Number(decoded.lockedStakeETB) : undefined,
+              lockedWithdrawalETB: Number.isFinite(Number(decoded.lockedWithdrawalETB)) ? Number(decoded.lockedWithdrawalETB) : undefined,
+              wins: Number.isFinite(Number(decoded.wins)) ? Number(decoded.wins) : undefined,
+              losses: Number.isFinite(Number(decoded.losses)) ? Number(decoded.losses) : undefined,
+              matchesPlayed: Number.isFinite(Number(decoded.matchesPlayed)) ? Number(decoded.matchesPlayed) : undefined,
+              status: decoded.status === 'suspended' ? 'suspended' : 'active',
+              ...(phone ? { phoneNumber: phone } : {}),
+              isAdmin,
+            },
+            isVerifiedAdmin: isAdmin,
+          };
+        }
+      }
+    } catch {
+      // Best-effort Firestore lookup
+    }
+  }
+
+  return {
+    profileFields: null,
+    isVerifiedAdmin: isAdminEmail,
+  };
 }
 
 export async function registerAdminFirebaseIdToken(
@@ -1049,12 +1181,13 @@ export async function ingestAndMatchSmsInRtdb(input: {
 export async function reconcileDepositWithUnmatchedSmsInRtdb(
   depositId: string,
   extraSmsCandidates: SmsLogRecord[] = [],
-  options?: { rejectIfNotFound?: boolean }
+  options?: { rejectIfNotFound?: boolean; expectedUserId?: string }
 ): Promise<{
   matched: boolean;
   rejected?: boolean;
   duplicate?: boolean;
   notFound?: boolean;
+  forbidden?: boolean;
   depositId: string;
   creditedUserId?: string;
   amountETB?: number;
@@ -1071,6 +1204,14 @@ export async function reconcileDepositWithUnmatchedSmsInRtdb(
 
   if (!depRes.ok || !depRes.data || (!smsLogsRes.ok && !smsWebhooksRes.ok)) return null;
   const dep = depRes.data;
+  if (options?.expectedUserId && String(dep.userId ?? '') !== options.expectedUserId) {
+    return {
+      matched: false,
+      forbidden: true,
+      depositId,
+      mismatchReason: 'Deposit belongs to a different account.',
+    };
+  }
   if (dep.status === 'Verified') {
     return {
       matched: true,

@@ -5,20 +5,20 @@
     "systemSettings": {
       "club": {
         ".read": true,
-        ".write": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || newData.child('completedMatchesCount').val() == data.child('completedMatchesCount').val() + 1)"
+        ".write": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (data.exists() && newData.child('completedMatchesCount').val() == data.child('completedMatchesCount').val() + 1 && newData.child('totalCommissionEarnedETB').val() >= data.child('totalCommissionEarnedETB').val() && newData.child('commissionRate').val() == data.child('commissionRate').val() && newData.child('minDepositETB').val() == data.child('minDepositETB').val() && newData.child('maxDepositETB').val() == data.child('maxDepositETB').val() && newData.child('withdrawalCooldownMs').val() == data.child('withdrawalCooldownMs').val() && newData.child('withdrawalRefundWindowMs').val() == data.child('withdrawalRefundWindowMs').val()))"
       }
     },
     "users": {
       ".read": "auth != null && ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799')",
       "$uid": {
         ".read": "auth != null && (auth.uid == $uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))",
-        ".write": "auth != null && (auth.uid == $uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
+        ".write": "auth != null && (((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799') || (auth.uid == $uid && newData.child('balanceETB').isNumber() && newData.child('balanceETB').val() >= 0 && (!newData.child('lockedStakeETB').exists() || (newData.child('lockedStakeETB').isNumber() && newData.child('lockedStakeETB').val() >= 0)) && (!newData.child('lockedWithdrawalETB').exists() || (newData.child('lockedWithdrawalETB').isNumber() && newData.child('lockedWithdrawalETB').val() >= 0)) && ((!data.exists() && (newData.child('balanceETB').val() == 600 || newData.child('balanceETB').val() == 0) && (!newData.child('lockedStakeETB').exists() || newData.child('lockedStakeETB').val() == 0) && (!newData.child('lockedWithdrawalETB').exists() || newData.child('lockedWithdrawalETB').val() == 0) && newData.child('isAdmin').val() != true && newData.child('phoneNumber').val() != '0977127799' && (!newData.child('status').exists() || newData.child('status').val() == 'active')) || (data.exists() && newData.child('isAdmin').val() == data.child('isAdmin').val() && (!newData.child('status').exists() || newData.child('status').val() == data.child('status').val()) && newData.child('phoneNumber').val() != '0977127799' && (!data.child('phoneNumber').exists() || data.child('phoneNumber').val() == '' || newData.child('phoneNumber').val() == data.child('phoneNumber').val())))))"
       }
     },
     "phoneIndex": {
       "$phone": {
         ".read": "auth != null && (!data.exists() || data.child('userId').val() == auth.uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))",
-        ".write": "auth != null && (!data.exists() && newData.child('userId').val() == auth.uid || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
+        ".write": "auth != null && ((!data.exists() && $phone != '0977127799' && newData.child('userId').val() == auth.uid) || ((auth.token.email_verified == true && (auth.token.email == 'amanman771277@gmail.com' || auth.token.email == 'amanuelyohannes929@gmail.com')) || root.child('users').child(auth.uid).child('phoneNumber').val() == '0977127799'))"
       }
     },
     "lobbyPresence": {
@@ -104,7 +104,7 @@
     "userActiveMatches": {
       "$uid": {
         ".read": "auth != null && auth.uid == $uid",
-        ".write": "auth != null"
+        ".write": "auth != null && (auth.uid == $uid || (newData.exists() && newData.isString() && (root.child('matches').child(newData.val()).child('players/red/userId').val() == auth.uid || root.child('matches').child(newData.val()).child('players/yellow/userId').val() == auth.uid)))"
       }
     }
   }
