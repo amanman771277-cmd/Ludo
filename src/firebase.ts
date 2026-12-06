@@ -96,7 +96,16 @@ const hasCompleteEnvConfig = Boolean(
     envConfig.projectId !== 'remixed-project-id'
 );
 
-const useEnvConfig = hasCompleteEnvConfig && !(isAiStudioRuntimeHost && hasProvisionedAppletConfig);
+const hasExplicitRtdbEnvOverride = Boolean(
+  hasCompleteEnvConfig &&
+    (envConfig.databaseURL ||
+      forceRtdbFlag ||
+      envConfig.projectId === 'social-media-54318')
+);
+
+const useEnvConfig =
+  hasCompleteEnvConfig &&
+  (hasExplicitRtdbEnvOverride || !(isAiStudioRuntimeHost && hasProvisionedAppletConfig));
 
 const shouldEnvUseRtdb = Boolean(
   useEnvConfig &&

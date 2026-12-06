@@ -152,6 +152,7 @@ export function AdminView({
   const [minDepositDraft, setMinDepositDraft] = useState('100');
   const [maxDepositDraft, setMaxDepositDraft] = useState('50000');
   const [commissionDraft, setCommissionDraft] = useState('5');
+  const [customBalanceDrafts, setCustomBalanceDrafts] = useState<Record<string, string>>({});
 
   const [smsChannel, setSmsChannel] = useState('Telebirr');
   const [smsRefInput, setSmsRefInput] = useState('');
@@ -504,15 +505,15 @@ export function AdminView({
   const updateUser = async (
     userId: string,
     payload: { balanceDelta?: number; status?: 'active' | 'suspended'; clearCooldown?: boolean }
-  ) => {
-    if ((!adminToken && !isFirebaseAdmin) || busyActionKey === `usr:${userId}`) return;
+  ): Promise<boolean> => {
+    if ((!adminToken && !isFirebaseAdmin) || busyActionKey === `usr:${userId}`) return false;
     setActionMessage(null);
     setBusyActionKey(`usr:${userId}`);
     try {
       if (isFirebaseAdmin) {
         await adminUpdateUserInFirestore(userId, payload);
         setActionMessage(copy.admin.userUpdatedMsg);
-        return;
+        return true;
       }
 
       const res = await fetch(`/api/admin/users/${userId}/update`, {
@@ -528,13 +529,34 @@ export function AdminView({
       if (res.ok && data.dashboard) {
         onAdminDashboardUpdate(data.dashboard);
         setActionMessage(copy.admin.userUpdatedMsg);
+        return true;
       } else {
         setActionMessage(data.error ? tDynamic(data.error) : copy.admin.smsFailedMsg);
+        return false;
       }
     } catch (err) {
       setActionMessage(err instanceof Error ? tDynamic(err.message) : copy.admin.smsFailedMsg);
+      return false;
     } finally {
       setBusyActionKey((prev) => (prev === `usr:${userId}` ? null : prev));
+    }
+  };
+
+  const handleCustomBalanceAdjust = async (userId: string, sign: 1 | -1) => {
+    const raw = (customBalanceDrafts[userId] ?? '').trim();
+    const parsed = Number(raw);
+    if (!raw || !Number.isFinite(parsed) || parsed <= 0 || parsed > 1_000_000) {
+      setActionMessage(copy.admin.invalidCustomAmount);
+      return;
+    }
+    const amount = Math.round(parsed * 100) / 100;
+    const ok = await updateUser(userId, { balanceDelta: sign * amount });
+    if (ok) {
+      setCustomBalanceDrafts((prev) => {
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
     }
   };
 
@@ -1604,11 +1626,46 @@ export function AdminView({
                       </span>
                     </td>
                     <td className="py-3 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <div className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0E1814] px-1.5 py-0.5">
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000000}
+                            step="any"
+                            aria-label={`${u.displayName} ${copy.admin.customAmountPlaceholder}`}
+                            placeholder={copy.admin.customAmountPlaceholder}
+                            value={customBalanceDrafts[u.id] ?? ''}
+                            disabled={busyActionKey === `usr:${u.id}`}
+                            onChange={(e) =>
+                              setCustomBalanceDrafts((prev) => ({
+                                ...prev,
+                                [u.id]: e.target.value,
+                              }))
+                            }
+                            className="w-20 bg-transparent px-1 py-0.5 font-mono text-[11px] text-[#F3F6F4] placeholder-[#6B7E74] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyActionKey === `usr:${u.id}`}
+                            onClick={() => void handleCustomBalanceAdjust(u.id, 1)}
+                            className="rounded bg-[#D4AF37]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/35 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                          >
+                            {copy.admin.addAmount}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyActionKey === `usr:${u.id}`}
+                            onClick={() => void handleCustomBalanceAdjust(u.id, -1)}
+                            className="rounded bg-[#DC2626]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                          >
+                            {copy.admin.deductAmount}
+                          </button>
+                        </div>
                         <button
                           type="button"
                           disabled={busyActionKey === `usr:${u.id}`}
-                          onClick={() => updateUser(u.id, { balanceDelta: 500 })}
+                          onClick={() => void updateUser(u.id, { balanceDelta: 500 })}
                           className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                         >
                           +500
@@ -1616,7 +1673,7 @@ export function AdminView({
                         <button
                           type="button"
                           disabled={busyActionKey === `usr:${u.id}`}
-                          onClick={() => updateUser(u.id, { clearCooldown: true })}
+                          onClick={() => void updateUser(u.id, { clearCooldown: true })}
                           className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                         >
                           {copy.admin.clear2hLock}
@@ -1625,7 +1682,7 @@ export function AdminView({
                           type="button"
                           disabled={busyActionKey === `usr:${u.id}`}
                           onClick={() =>
-                            updateUser(u.id, {
+                            void updateUser(u.id, {
                               status: u.status === 'active' ? 'suspended' : 'active',
                             })
                           }

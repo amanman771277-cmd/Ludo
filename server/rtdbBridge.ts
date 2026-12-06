@@ -125,7 +125,7 @@ function getActiveRtdbAuthParam(): string | null {
 }
 
 export function isRtdbBridgeReady(): boolean {
-  return Boolean(getResolvedRtdbUrl() && getActiveRtdbAuthParam());
+  return Boolean(getResolvedRtdbUrl());
 }
 
 export function isRtdbConfiguredInEnv(): boolean {
@@ -360,13 +360,14 @@ async function rtdbGetWithEtag<T>(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number; data: T | null; etag: string | null }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0, data: null, etag: null };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0, data: null, etag: null };
+  const authQuery = auth ? `?auth=${encodeURIComponent(auth)}` : '';
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const url = cleanPath
-    ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
-    : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
+    ? `${baseUrl}/${cleanPath}.json${authQuery}`
+    : `${baseUrl}/.json${authQuery}`;
   try {
     const res = await fetch(url, {
       headers: { 'X-Firebase-ETag': 'true' },
@@ -390,24 +391,51 @@ async function rtdbQueryEqualTo<T>(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0, data: null };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0, data: null };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const params = new URLSearchParams({
     orderBy: JSON.stringify(orderByChild),
     equalTo: JSON.stringify(equalToValue),
-    auth,
   });
+  if (auth) {
+    params.set('auth', auth);
+  }
   try {
     const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`, {
       signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
     });
-    if (!res.ok) {
-      return { ok: false, status: res.status, data: null };
+    if (res.ok) {
+      const data = (await res.json()) as T | null;
+      return { ok: true, status: res.status, data };
     }
-    const data = (await res.json()) as T | null;
-    return { ok: true, status: res.status, data };
+    if (res.status === 400) {
+      // Fallback when ".indexOn" is not defined in RTDB rules for this child key
+      const authQuery = auth ? `?auth=${encodeURIComponent(auth)}` : '';
+      const fullRes = await fetch(`${baseUrl}/${cleanPath}.json${authQuery}`, {
+        signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
+      });
+      if (!fullRes.ok) {
+        return { ok: false, status: fullRes.status, data: null };
+      }
+      const allData = (await fullRes.json()) as Record<string, Record<string, unknown>> | null;
+      if (!allData || typeof allData !== 'object') {
+        return { ok: true, status: 200, data: null };
+      }
+      const filtered: Record<string, Record<string, unknown>> = {};
+      for (const [k, item] of Object.entries(allData)) {
+        if (item && typeof item === 'object' && String(item[orderByChild] ?? '') === equalToValue) {
+          filtered[k] = item;
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        data: (Object.keys(filtered).length > 0 ? filtered : null) as T | null,
+      };
+    }
+    return { ok: false, status: res.status, data: null };
   } catch {
     return { ok: false, status: 0, data: null };
   }
@@ -419,15 +447,17 @@ async function rtdbQueryLimitToLast<T>(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0, data: null };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0, data: null };
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const params = new URLSearchParams({
     orderBy: JSON.stringify('$key'),
     limitToLast: String(limit),
-    auth,
   });
+  if (auth) {
+    params.set('auth', auth);
+  }
   try {
     const res = await fetch(`${baseUrl}/${cleanPath}.json?${params.toString()}`, {
       signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
@@ -449,8 +479,9 @@ async function rtdbPutIfMatch(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0 };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0 };
+  const authQuery = auth ? `?auth=${encodeURIComponent(auth)}` : '';
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -458,7 +489,7 @@ async function rtdbPutIfMatch(
     headers['if-match'] = etag;
   }
   try {
-    const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json${authQuery}`, {
       method: 'PUT',
       headers,
       body: JSON.stringify(payload),
@@ -476,13 +507,14 @@ async function rtdbPatch(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0 };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0 };
+  const authQuery = auth ? `?auth=${encodeURIComponent(auth)}` : '';
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   const url = cleanPath
-    ? `${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`
-    : `${baseUrl}/.json?auth=${encodeURIComponent(auth)}`;
+    ? `${baseUrl}/${cleanPath}.json${authQuery}`
+    : `${baseUrl}/.json${authQuery}`;
   try {
     const res = await fetch(url, {
       method: 'PATCH',
@@ -501,12 +533,13 @@ async function rtdbDelete(
   authOverride?: string
 ): Promise<{ ok: boolean; status: number }> {
   const baseUrl = getResolvedRtdbUrl();
+  if (!baseUrl) return { ok: false, status: 0 };
   const auth = authOverride ?? getActiveRtdbAuthParam();
-  if (!baseUrl || !auth) return { ok: false, status: 0 };
+  const authQuery = auth ? `?auth=${encodeURIComponent(auth)}` : '';
 
   const cleanPath = nodePath.replace(/^\/+/, '');
   try {
-    const res = await fetch(`${baseUrl}/${cleanPath}.json?auth=${encodeURIComponent(auth)}`, {
+    const res = await fetch(`${baseUrl}/${cleanPath}.json${authQuery}`, {
       method: 'DELETE',
       signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
     });
@@ -2029,6 +2062,11 @@ export async function fetchSystemConfigFromFirebase(): Promise<{
   commissionRate?: number;
   updatedAtMs?: number;
 } | null> {
+  if (getResolvedRtdbUrl()) {
+    const rtdbCfg = await fetchSystemConfigFromRtdb();
+    if (rtdbCfg) return rtdbCfg;
+  }
+
   const applet = readAppletConfig();
   const hasProvisionedApplet = Boolean(
     applet.apiKey &&
@@ -2036,16 +2074,10 @@ export async function fetchSystemConfigFromFirebase(): Promise<{
       applet.appId &&
       applet.projectId !== 'remixed-project-id'
   );
-  const appletRtdbUrl = extractRtdbUrl(applet.databaseURL);
-
-  if (hasProvisionedApplet && !appletRtdbUrl) {
+  if (hasProvisionedApplet) {
     return fetchSystemConfigFromFirestore();
   }
 
-  if (getResolvedRtdbUrl()) {
-    const rtdbCfg = await fetchSystemConfigFromRtdb();
-    if (rtdbCfg) return rtdbCfg;
-  }
   return fetchSystemConfigFromFirestore();
 }
 
@@ -2057,12 +2089,13 @@ export async function syncSystemConfigToRtdb(config: {
 }): Promise<boolean> {
   if (!isRtdbBridgeReady()) return false;
   const rtdbUrl = getResolvedRtdbUrl();
+  if (!rtdbUrl) return false;
   const authParam = getActiveRtdbAuthParam();
-  if (!rtdbUrl || !authParam) return false;
+  const authQuery = authParam ? `?auth=${encodeURIComponent(authParam)}` : '';
 
   try {
     const res = await fetch(
-      `${rtdbUrl}/systemSettings/club.json?auth=${encodeURIComponent(authParam)}`,
+      `${rtdbUrl}/systemSettings/club.json${authQuery}`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -2600,10 +2633,18 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
   };
 }
 
-export async function syncServerUserStateToRtdb(user: UserProfile): Promise<boolean> {
+export async function syncServerUserStateToRtdb(
+  user: UserProfile,
+  ledgerEntry?: LedgerEntry | null
+): Promise<boolean> {
   if (!isRtdbBridgeReady() || !user?.id || user.isBot) return false;
   const nowMs = Date.now();
-  const res = await rtdbPatch('', {
+  const updates: Record<string, unknown> = {
+    ...(user.authProvider ? { [`users/${user.id}/authProvider`]: user.authProvider } : {}),
+    ...(user.telegramId ? { [`users/${user.id}/telegramId`]: user.telegramId } : {}),
+    ...(user.telegramUsername ? { [`users/${user.id}/telegramUsername`]: user.telegramUsername } : {}),
+    ...(user.phoneNumber ? { [`users/${user.id}/phoneNumber`]: user.phoneNumber } : {}),
+    [`users/${user.id}/id`]: user.id,
     [`users/${user.id}/displayName`]: user.displayName,
     [`users/${user.id}/handle`]: user.handle,
     [`users/${user.id}/balanceETB`]: user.balanceETB,
@@ -2640,7 +2681,23 @@ export async function syncServerUserStateToRtdb(user: UserProfile): Promise<bool
       lastActiveAtMs: nowMs,
       updatedAt: nowMs,
     },
-  });
+  };
+
+  if (ledgerEntry) {
+    updates[`ledger/${ledgerEntry.id}`] = {
+      id: ledgerEntry.id,
+      userId: ledgerEntry.userId,
+      type: ledgerEntry.type,
+      amountETB: ledgerEntry.amountETB,
+      description: ledgerEntry.description.slice(0, 240),
+      status: ledgerEntry.status,
+      createdAtMs: ledgerEntry.createdAt,
+      createdAt: ledgerEntry.createdAt,
+      updatedAt: nowMs,
+    };
+  }
+
+  const res = await rtdbPatch('', updates);
   return res.ok;
 }
 
