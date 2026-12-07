@@ -2192,3 +2192,13 @@ export async function claimRealtimeDisconnectTimeoutWin(
   }
   return null;
 }
+
+export async function validateChallengeParticipantRealtime(
+  uid: string,
+  stakeETB: number
+): Promise<{ ok: boolean; reason?: string; profile?: UserProfile }> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.validateChallengeParticipantRtdb(uid, stakeETB);
+  }
+  return { ok: true };
+}

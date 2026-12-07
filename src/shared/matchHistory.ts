@@ -175,9 +175,16 @@ export function reconcileUserProfileProgress(
   const matchesPlayed = Math.max(currentMatches, incomingMatches, wins + losses, mergedHistory.length);
   const nextRev = Math.max(currentRev, incomingRev);
 
+  const preservedProvider = incoming.authProvider ?? current.authProvider;
+  const preservedTelegramId = incoming.telegramId ?? current.telegramId;
+  const preservedTelegramUsername = incoming.telegramUsername ?? current.telegramUsername;
+
   if (incomingIsStale) {
     return {
       ...current,
+      ...(preservedProvider ? { authProvider: preservedProvider } : {}),
+      ...(preservedTelegramId ? { telegramId: preservedTelegramId } : {}),
+      ...(preservedTelegramUsername ? { telegramUsername: preservedTelegramUsername } : {}),
       displayName: incoming.displayName || current.displayName,
       handle: incoming.handle || current.handle,
       online: incoming.online,
@@ -195,6 +202,9 @@ export function reconcileUserProfileProgress(
   return {
     ...current,
     ...incoming,
+    ...(preservedProvider ? { authProvider: preservedProvider } : {}),
+    ...(preservedTelegramId ? { telegramId: preservedTelegramId } : {}),
+    ...(preservedTelegramUsername ? { telegramUsername: preservedTelegramUsername } : {}),
     ...(nextRev > 0 ? { rev: nextRev } : {}),
     wins,
     losses,

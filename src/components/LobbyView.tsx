@@ -44,7 +44,15 @@ export function LobbyView({
 }: LobbyViewProps) {
   const { copy } = useI18n();
   const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
-  const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier);
+  const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier).filter(
+    (p) =>
+      !p.isBot &&
+      !p.isAdmin &&
+      p.id !== 'bot_club' &&
+      p.id !== 'addis_club_bot' &&
+      p.handle?.toLowerCase() !== '@club_sparring' &&
+      (!user || p.id !== user.id)
+  );
   const safeTierCounts = tierCounts && typeof tierCounts === 'object' ? tierCounts : {};
   const safeSentChallengeIds =
     sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
@@ -280,7 +288,7 @@ export function LobbyView({
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
             {safeOnlineInTier.map((opponent) => {
               const alreadySent = safeSentChallengeIds.has(opponent.id);
-              const oppCanAfford = opponent.isBot || opponent.balanceETB >= activeTier;
+              const oppCanAfford = opponent.balanceETB >= activeTier;
               const disabled = user ? insufficientBalance || !oppCanAfford || alreadySent : false;
 
               return (
@@ -292,20 +300,14 @@ export function LobbyView({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
-                      {opponent.isBot ? (
-                        <Bot className="h-4 w-4 text-[#D4AF37] shrink-0" />
-                      ) : (
-                        <UserCheck className="h-4 w-4 text-[#4ADE80] shrink-0" />
-                      )}
+                      <UserCheck className="h-4 w-4 text-[#4ADE80] shrink-0" />
                       <p className="truncate font-display text-sm font-semibold text-[#F3F6F4]">
                         {opponent.displayName}
                       </p>
                     </div>
                     <p className="mt-1 truncate font-mono text-xs text-[#8E9F96] tabular-nums">
                       {opponent.handle} · {opponent.wins} {copy.lobby.winsWord} ·{' '}
-                      {opponent.isBot
-                        ? copy.lobby.instantSparring
-                        : `${opponent.balanceETB.toLocaleString()} ETB`}
+                      {opponent.balanceETB.toLocaleString()} ETB
                     </p>
                   </div>
 
@@ -325,11 +327,7 @@ export function LobbyView({
                           onOpenAuth('login');
                           return;
                         }
-                        if (opponent.isBot) {
-                          onPlayBot(activeTier);
-                        } else {
-                          onSendChallenge(opponent.id, activeTier);
-                        }
+                        onSendChallenge(opponent.id, activeTier);
                       }}
                       className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                         alreadySent
@@ -347,12 +345,12 @@ export function LobbyView({
                       ) : insufficientBalance ? (
                         <>
                           <Lock className="h-3.5 w-3.5" />
-                          {opponent.isBot ? copy.lobby.playNow : copy.lobby.playRequest}
+                          {copy.lobby.playRequest}
                         </>
                       ) : (
                         <>
                           <Swords className="h-3.5 w-3.5" />
-                          {opponent.isBot ? copy.lobby.playNow : copy.lobby.playRequest}
+                          {copy.lobby.playRequest}
                         </>
                       )}
                     </button>

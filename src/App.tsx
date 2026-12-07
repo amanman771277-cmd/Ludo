@@ -56,6 +56,7 @@ import {
   updateUserProfileNameInFirestore,
   updateUserTierInFirestore,
   upsertLobbyPresenceByUid,
+  validateChallengeParticipantRealtime,
   type LiveLobbyPlayer,
 } from './services/firestoreService';
 import {
@@ -213,6 +214,7 @@ export default function App() {
   const rtdbMatchIdsRef = useRef<Set<string>>(new Set());
   const rtdbActiveMatchIdRef = useRef<string | null>(null);
   rtdbActiveMatchIdRef.current = rtdbActiveMatchId;
+  const seenRtdbChallengeIdsRef = useRef<Set<string>>(new Set());
 
   const commitServerUserProfile = useCallback((incoming: UserProfile | null) => {
     if (!incoming) {
@@ -724,12 +726,14 @@ export default function App() {
     };
   }, [firebaseUser?.uid]);
 
-  // Live online presence heartbeat & tab-close offline cleanup for active Firebase players
+  // Live online presence heartbeat & tab-close offline cleanup for active Firebase / RTDB players
   useEffect(() => {
-    if (!isFirebaseConfigured || !firebaseUser || !user || user.authProvider !== 'google') return;
+    if (!isFirebaseConfigured || !user || user.isBot || user.id === 'usr_admin') return;
+    if (databaseBackend !== 'rtdb' && (!firebaseUser || user.authProvider !== 'google')) return;
     if (user.isAdmin || isFirebaseAdmin || user.status !== 'active') return;
 
-    const uid = firebaseUser.uid;
+    const uid = databaseBackend === 'rtdb' ? user.id : firebaseUser?.uid;
+    if (!uid) return;
     void upsertLobbyPresenceByUid(uid, true);
 
     const heartbeat = setInterval(() => {
@@ -757,7 +761,7 @@ export default function App() {
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
     };
-  }, [firebaseUser, user?.id, user?.authProvider, user?.isAdmin, user?.status, isFirebaseAdmin]);
+  }, [firebaseUser, user?.id, user?.authProvider, user?.isAdmin, user?.isBot, user?.status, isFirebaseAdmin]);
 
   // Firebase Auth & real-time user/admin subscriptions
   useEffect(() => {
@@ -1000,7 +1004,14 @@ export default function App() {
     const serverNowMs =
       databaseBackend === 'rtdb' ? getRealtimeServerNow() : presenceNowMs;
     return toSafeArray<LiveLobbyPlayer>(livePresencePlayers).filter((p) => {
-      if (p.profile.isAdmin || p.profile.status !== 'active' || !p.profile.online) {
+      if (
+        p.profile.isBot ||
+        p.profile.id === 'bot_club' ||
+        p.profile.id === 'addis_club_bot' ||
+        p.profile.isAdmin ||
+        p.profile.status !== 'active' ||
+        !p.profile.online
+      ) {
         return false;
       }
       if (!p.lastActiveAtMs || p.lastActiveAtMs <= 0) {
@@ -1088,9 +1099,13 @@ export default function App() {
     const pendingWithdrawalsETB = pendingWithdrawals.reduce((sum, w) => sum + w.amountETB, 0);
     const liveIds = new Set(freshLivePlayers.map((p) => p.profile.id));
 
+    const humanUsers = safeUsers.filter(
+      (u) => !u.isBot && !u.isAdmin && u.id !== 'bot_club' && u.id !== 'usr_admin'
+    );
+
     setAdminDashboard({
       metrics: {
-        totalUsers: safeUsers.length,
+        totalUsers: humanUsers.length,
         onlinePlayers: liveIds.size,
         totalApprovedDepositsETB,
         pendingDepositsCount,
@@ -1102,7 +1117,7 @@ export default function App() {
       },
       deposits: safeDeps,
       withdrawals: safeWds,
-      users: safeUsers.map((u) => ({
+      users: humanUsers.map((u) => ({
         ...u,
         online: liveIds.has(u.id),
       })),
@@ -1314,22 +1329,34 @@ export default function App() {
             }
           });
         lockPromisesRef.current.set(activeMatch.id, lockPromise);
-      } else if (authTokenRef.current) {
-        const token = authTokenRef.current;
-        const lockPromise = fetch('/api/matches/stake-lock', {
-          method: 'POST',
-          headers: getClubAuthHeaders(
-            token,
-            { 'Content-Type': 'application/json' },
-            u.id
-          ),
-          body: JSON.stringify({
-            matchId: activeMatch.id,
-            stakeETB: activeMatch.stakeETB,
-            opponentName,
-          }),
-        })
-          .then(async (res) => {
+      } else if (authTokenRef.current || u.authProvider === 'telegram') {
+        const matchId = activeMatch.id;
+        const stakeETB = activeMatch.stakeETB;
+        const targetUserId = u.id;
+        const lockPromise = (async () => {
+          let token = authTokenRef.current;
+          if (!token && userRef.current?.authProvider === 'telegram') {
+            await performTelegramSignInRef.current(false);
+            token = authTokenRef.current;
+          }
+          if (!token) {
+            lockedMatchIdsRef.current.delete(matchId);
+            return;
+          }
+          try {
+            const res = await fetch('/api/matches/stake-lock', {
+              method: 'POST',
+              headers: getClubAuthHeaders(
+                token,
+                { 'Content-Type': 'application/json' },
+                targetUserId
+              ),
+              body: JSON.stringify({
+                matchId,
+                stakeETB,
+                opponentName,
+              }),
+            });
             const data = await safeJson<{
               user?: UserProfile;
               ledger?: LedgerEntry[];
@@ -1339,13 +1366,13 @@ export default function App() {
               error?: string;
             }>(res);
             if (!res.ok || !data || (!data.locked && !data.duplicate)) {
-              lockedMatchIdsRef.current.delete(activeMatch.id);
+              lockedMatchIdsRef.current.delete(matchId);
               if (mountedRef.current && data?.error && res.status !== 503) {
                 showToast(data.error, 'error');
               }
               return;
             }
-            markSessionMatchFlag('addis_ludo_locked', activeMatch.id);
+            markSessionMatchFlag('addis_ludo_locked', matchId);
             if (!mountedRef.current) return;
             if (data.walletCheckpoint && data.user) {
               setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
@@ -1356,11 +1383,11 @@ export default function App() {
             if (Array.isArray(data.ledger)) {
               setLedger(toSafeArray<LedgerEntry>(data.ledger));
             }
-          })
-          .catch(() => {
-            lockedMatchIdsRef.current.delete(activeMatch.id);
-          });
-        lockPromisesRef.current.set(activeMatch.id, lockPromise);
+          } catch {
+            lockedMatchIdsRef.current.delete(matchId);
+          }
+        })();
+        lockPromisesRef.current.set(matchId, lockPromise);
       } else {
         lockedMatchIdsRef.current.delete(activeMatch.id);
       }
@@ -1540,11 +1567,22 @@ export default function App() {
     }
   }, [activeMatch, commitServerUserProfile, config.commissionRate, user?.id, user?.authProvider, authToken, showToast]);
 
-  // Live RTDB challenges & active match listeners (works seamlessly alongside or without Express WS)
+  // Live RTDB challenges & active match listeners (works across devices & countries for all providers)
   useEffect(() => {
-    if (databaseBackend !== 'rtdb' || !user?.id || user.authProvider !== 'google') return;
+    if (databaseBackend !== 'rtdb' || !user?.id || user.isBot || user.id === 'usr_admin') return;
+    seenRtdbChallengeIdsRef.current.clear();
 
     const unsubChallenges = subscribeIncomingChallengesRealtime(user.id, (invites) => {
+      for (const inv of invites) {
+        if (!seenRtdbChallengeIdsRef.current.has(inv.id)) {
+          seenRtdbChallengeIdsRef.current.add(inv.id);
+          if (mountedRef.current) {
+            showToast(
+              `${inv.fromUserName} ${copyRef.current.app.challengedYouMid} ${inv.stakeETB} ETB!`
+            );
+          }
+        }
+      }
       setIncomingChallenges((prev) => {
         const wsOnly = toSafeArray<ChallengeInvite>(prev).filter((c) => !c.id.startsWith('chal_'));
         const merged = [...invites];
@@ -1568,7 +1606,7 @@ export default function App() {
       unsubChallenges();
       unsubActiveId();
     };
-  }, [user?.id, user?.authProvider]);
+  }, [user?.id, user?.isBot, showToast]);
 
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !rtdbActiveMatchId) return;
@@ -2276,8 +2314,10 @@ export default function App() {
     const admToken = adminTokenRef.current;
     const fbUid =
       firebaseUser?.uid ??
-      (userRef.current?.authProvider === 'google' ? userRef.current.id : null);
-    if (fbUid) {
+      (databaseBackend === 'rtdb' || userRef.current?.authProvider === 'google'
+        ? userRef.current?.id ?? null
+        : null);
+    if (fbUid && !fbUid.startsWith('usr_admin')) {
       await markLobbyPresenceOffline(fbUid);
     }
     if (firebaseUser) {
@@ -2722,6 +2762,10 @@ export default function App() {
       );
       return;
     }
+    if (activeMatch && activeMatch.phase !== 'FINISHED') {
+      showToast('Finish your current match before accepting a new challenge.', 'error');
+      return;
+    }
     if (user.balanceETB < targetInvite.stakeETB) {
       showToast(
         `${copyRef.current.app.insufficientBalanceStakePrefix} ${targetInvite.stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
@@ -2730,16 +2774,33 @@ export default function App() {
       void updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(() => {});
       return;
     }
-    const match = createClientMatchState({
-      redUser: { id: targetInvite.fromUserId, displayName: targetInvite.fromUserName },
-      yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
-      stakeETB: targetInvite.stakeETB,
-      commissionRate: config.commissionRate,
-      nowMs: getRealtimeServerNow(),
-    });
-    rtdbMatchIdsRef.current.add(match.id);
+
     void (async () => {
       try {
+        const challengerCheck = await validateChallengeParticipantRealtime(
+          targetInvite.fromUserId,
+          targetInvite.stakeETB
+        );
+        if (!mountedRef.current) return;
+        if (!challengerCheck.ok) {
+          showToast(
+            challengerCheck.reason ?? 'Challenger balance is insufficient to start match.',
+            'error'
+          );
+          await updateChallengeStatusRealtime(user.id, challengeId, 'declined').catch(() => {});
+          return;
+        }
+        const match = createClientMatchState({
+          redUser: {
+            id: targetInvite.fromUserId,
+            displayName: challengerCheck.profile?.displayName ?? targetInvite.fromUserName,
+          },
+          yellowUser: { id: user.id, displayName: user.displayName, isBot: false },
+          stakeETB: targetInvite.stakeETB,
+          commissionRate: config.commissionRate,
+          nowMs: getRealtimeServerNow(),
+        });
+        rtdbMatchIdsRef.current.add(match.id);
         await saveRealtimeMatchState(match);
         await updateChallengeStatusRealtime(user.id, challengeId, 'accepted', match.id);
         if (!mountedRef.current) return;
@@ -2878,7 +2939,7 @@ export default function App() {
               setPublicTier(tier);
               setUser((prev) => (prev ? { ...prev, currentTier: tier } : prev));
               const wsSent = sendWs('lobby:set_tier', { tier });
-              if (user?.authProvider === 'google') {
+              if (user?.id && (databaseBackend === 'rtdb' || user.authProvider === 'google')) {
                 void updateUserTierInFirestore(user.id, tier);
               }
               if (!wsSent) {
@@ -2891,11 +2952,12 @@ export default function App() {
                 openAuthModal('login');
                 return;
               }
+              if (activeMatch && activeMatch.phase !== 'FINISHED') {
+                navigate('arena');
+                return;
+              }
               const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
-              const preferRtdbMatch =
-                databaseBackend === 'rtdb' &&
-                user.authProvider === 'google' &&
-                (targetPlayer?.authProvider === 'google' || !toUserId.startsWith('usr_'));
+              const preferRtdbMatch = databaseBackend === 'rtdb' && !targetPlayer?.isBot;
 
               if (!preferRtdbMatch && sendWs('challenge:send', { toUserId, stakeETB })) return;
 
@@ -2924,6 +2986,17 @@ export default function App() {
 
               void (async () => {
                 try {
+                  const targetCheck = await validateChallengeParticipantRealtime(toUserId, stakeETB);
+                  if (!mountedRef.current) return;
+                  if (!targetCheck.ok) {
+                    setSentChallengeIds((prev) => {
+                      const next = new Set(prev);
+                      next.delete(toUserId);
+                      return next;
+                    });
+                    showToast(targetCheck.reason ?? 'Unable to challenge player.', 'error');
+                    return;
+                  }
                   await sendChallengeRealtime(invite);
                   if (!mountedRef.current) return;
 

@@ -416,18 +416,51 @@ export function subscribeLiveLobbyPresenceRtdb(
     (snap) => {
       const players: LiveLobbyPlayer[] = [];
       for (const [id, data] of entriesFromSnapshot(snap.val())) {
+        const uid = String(data.userId ?? id);
+        const handleStr = String(data.handle ?? '@player');
+        const isBot =
+          Boolean(data.isBot) ||
+          uid === 'bot_club' ||
+          uid === 'addis_club_bot' ||
+          id === 'bot_club' ||
+          id === 'addis_club_bot' ||
+          handleStr.toLowerCase() === '@club_sparring';
         const isAdmin = Boolean(data.isAdmin);
         const status = data.status === 'suspended' ? 'suspended' : 'active';
         const isOnline = Boolean(data.isOnline ?? data.online);
-        if (isAdmin || status !== 'active' || !isOnline) continue;
+        if (isBot || isAdmin || status !== 'active' || !isOnline) continue;
+
+        const telegramId =
+          typeof data.telegramId === 'string' && data.telegramId.trim().length > 0
+            ? data.telegramId.trim()
+            : /^\d{4,20}$/.test(uid)
+              ? uid
+              : undefined;
+        const telegramUsername =
+          typeof data.telegramUsername === 'string' && data.telegramUsername.trim().length > 0
+            ? data.telegramUsername.trim()
+            : undefined;
+        const inferredProvider: UserProfile['authProvider'] =
+          data.authProvider === 'telegram' ||
+          data.authProvider === 'local' ||
+          data.authProvider === 'google'
+            ? data.authProvider
+            : telegramId
+              ? 'telegram'
+              : uid.startsWith('usr_')
+                ? 'local'
+                : 'google';
+
         const wins = Number(data.wins ?? 0);
         players.push({
           lastActiveAtMs: Number(data.lastActiveAtMs ?? 0),
           profile: {
-            id: String(data.userId ?? id),
-            authProvider: 'google',
+            id: uid,
+            authProvider: inferredProvider,
+            ...(telegramId ? { telegramId } : {}),
+            ...(telegramUsername ? { telegramUsername } : {}),
             displayName: String(data.displayName ?? 'Player'),
-            handle: String(data.handle ?? '@player'),
+            handle: handleStr,
             isAdmin: false,
             balanceETB: Number(data.balanceETB ?? 0),
             lockedStakeETB: 0,
@@ -451,8 +484,13 @@ export function subscribeLiveLobbyPresenceRtdb(
   );
 }
 
+function isTelegramAdminHandleOrUsername(username: unknown): boolean {
+  if (typeof username !== 'string') return false;
+  return username.trim().replace(/^@+/, '').toLowerCase() === 'amanman777';
+}
+
 export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolean): Promise<void> {
-  if (!rtdb || !uid) return;
+  if (!rtdb || !uid || uid === 'bot_club' || uid === 'usr_admin') return;
   ensureRtdbServerTimeSync();
   try {
     const [userSnap, presenceSnap] = await Promise.all([
@@ -461,7 +499,28 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
     ]);
     if (!userSnap.exists()) return;
     const u = userSnap.val() as Record<string, unknown>;
-    const docIsAdmin = Boolean(u.isAdmin);
+    if (Boolean(u.isBot)) return;
+
+    const tgUsername =
+      typeof u.telegramUsername === 'string' && u.telegramUsername.trim().length > 0
+        ? u.telegramUsername.trim()
+        : undefined;
+    const tgId =
+      typeof u.telegramId === 'string' && u.telegramId.trim().length > 0
+        ? u.telegramId.trim()
+        : /^\d{4,20}$/.test(uid)
+          ? uid
+          : undefined;
+    const authProvider: UserProfile['authProvider'] =
+      u.authProvider === 'telegram' || u.authProvider === 'local' || u.authProvider === 'google'
+        ? u.authProvider
+        : tgId
+          ? 'telegram'
+          : uid.startsWith('usr_')
+            ? 'local'
+            : 'google';
+
+    const docIsAdmin = Boolean(u.isAdmin) || isTelegramAdminHandleOrUsername(tgUsername);
     const effectiveAdmin =
       docIsAdmin ||
       isDesignatedAdminAccount({
@@ -477,6 +536,7 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
       await onDisconnect(presenceRef)
         .update({
           isOnline: false,
+          online: false,
           updatedAt: rtdbServerTimestamp(),
         })
         .catch(() => {});
@@ -486,13 +546,18 @@ export async function upsertLobbyPresenceByUidRtdb(uid: string, isOnline: boolea
 
     await set(presenceRef, {
       userId: uid,
+      id: uid,
+      authProvider,
+      ...(tgId ? { telegramId: tgId } : {}),
+      ...(tgUsername ? { telegramUsername: tgUsername } : {}),
       displayName: String(u.displayName ?? 'Player'),
       handle: String(u.handle ?? '@player'),
       currentTier: Number(u.currentTier ?? 100),
       balanceETB: Number(u.balanceETB ?? 0),
       wins: Number(u.wins ?? 0),
       isOnline: nextOnline,
-      isAdmin: docIsAdmin,
+      online: nextOnline,
+      isAdmin: effectiveAdmin,
       status: userStatus,
       lastActiveAtMs: getRtdbServerNow(),
       updatedAt: rtdbServerTimestamp(),
@@ -568,6 +633,7 @@ export async function updateUserTierRtdb(uid: string, currentTier: number): Prom
         const u = userSnap.val() as Record<string, unknown>;
         const effectiveAdmin =
           Boolean(u.isAdmin) ||
+          isTelegramAdminHandleOrUsername(u.telegramUsername) ||
           isDesignatedAdminAccount({
             email: typeof u.email === 'string' ? u.email : undefined,
             phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
@@ -575,11 +641,12 @@ export async function updateUserTierRtdb(uid: string, currentTier: number): Prom
         const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
         if (!effectiveAdmin && userStatus === 'active') {
           updates[`lobbyPresence/${uid}/isOnline`] = true;
+          updates[`lobbyPresence/${uid}/online`] = true;
         }
       }
     } else if (userSnap.exists()) {
       const u = userSnap.val() as Record<string, unknown>;
-      const docIsAdmin = Boolean(u.isAdmin);
+      const docIsAdmin = Boolean(u.isAdmin) || isTelegramAdminHandleOrUsername(u.telegramUsername);
       const effectiveAdmin =
         docIsAdmin ||
         isDesignatedAdminAccount({
@@ -587,15 +654,38 @@ export async function updateUserTierRtdb(uid: string, currentTier: number): Prom
           phoneNumber: typeof u.phoneNumber === 'string' ? u.phoneNumber : undefined,
         });
       const userStatus = u.status === 'suspended' ? 'suspended' : 'active';
-      if (!effectiveAdmin && userStatus === 'active') {
+      if (!effectiveAdmin && userStatus === 'active' && !Boolean(u.isBot)) {
+        const tgUsername =
+          typeof u.telegramUsername === 'string' && u.telegramUsername.trim().length > 0
+            ? u.telegramUsername.trim()
+            : undefined;
+        const tgId =
+          typeof u.telegramId === 'string' && u.telegramId.trim().length > 0
+            ? u.telegramId.trim()
+            : /^\d{4,20}$/.test(uid)
+              ? uid
+              : undefined;
+        const authProvider: UserProfile['authProvider'] =
+          u.authProvider === 'telegram' || u.authProvider === 'local' || u.authProvider === 'google'
+            ? u.authProvider
+            : tgId
+              ? 'telegram'
+              : uid.startsWith('usr_')
+                ? 'local'
+                : 'google';
         updates[`lobbyPresence/${uid}`] = {
           userId: uid,
+          id: uid,
+          authProvider,
+          ...(tgId ? { telegramId: tgId } : {}),
+          ...(tgUsername ? { telegramUsername: tgUsername } : {}),
           displayName: String(u.displayName ?? 'Player'),
           handle: String(u.handle ?? '@player'),
           currentTier,
           balanceETB: Number(u.balanceETB ?? 0),
           wins: Number(u.wins ?? 0),
           isOnline: true,
+          online: true,
           isAdmin: false,
           status: userStatus,
           lastActiveAtMs: nowServerMs,
@@ -3022,6 +3112,33 @@ export async function markRtdbMatchSeatOfflineRtdb(
     });
   } catch {
     // Expected when browser is already offline; RTDB onDisconnect handles server side
+  }
+}
+
+export async function validateChallengeParticipantRtdb(
+  uid: string,
+  stakeETB: number
+): Promise<{ ok: boolean; reason?: string; profile?: UserProfile }> {
+  if (!rtdb || !uid) return { ok: true };
+  try {
+    const snap = await get(ref(rtdb, `users/${uid}`));
+    if (!snap.exists()) {
+      return { ok: false, reason: 'Selected player profile is unavailable.' };
+    }
+    const profile = mapDocToUserProfile(uid, snap.val() as Record<string, unknown>);
+    if (profile.status === 'suspended') {
+      return { ok: false, reason: `${profile.displayName} account is suspended.`, profile };
+    }
+    if (profile.balanceETB < stakeETB) {
+      return {
+        ok: false,
+        reason: `${profile.displayName} does not have sufficient balance for ${stakeETB} ETB.`,
+        profile,
+      };
+    }
+    return { ok: true, profile };
+  } catch {
+    return { ok: true };
   }
 }
 

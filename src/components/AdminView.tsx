@@ -75,7 +75,7 @@ interface AdminViewProps {
   onAdminLogout: () => void;
 }
 
-type AdminTab = 'overview' | 'deposits' | 'withdrawals' | 'sms' | 'controls';
+type AdminTab = 'overview' | 'users' | 'deposits' | 'withdrawals' | 'sms' | 'controls';
 type DepositSortField = 'createdAt' | 'amount';
 type SortDirection = 'desc' | 'asc';
 
@@ -128,6 +128,7 @@ export function AdminView({
   const safeStakeTiers = toSafeArray<number>(dashboard?.config?.stakeTiers);
 
   const [tab, setTab] = useState<AdminTab>('overview');
+  const [userSearch, setUserSearch] = useState('');
   const [depositSearch, setDepositSearch] = useState('');
   const [depositSortField, setDepositSortField] = useState<DepositSortField>('createdAt');
   const [depositSortDir, setDepositSortDir] = useState<SortDirection>('desc');
@@ -249,6 +250,72 @@ export function AdminView({
       return depositSortDir === 'desc' ? valB - valA : valA - valB;
     });
   }, [safeDashboardDeposits, depositSearch, depositSortField, depositSortDir]);
+
+  const nonBotUsers = useMemo(
+    () =>
+      safeDashboardUsers.filter(
+        (u) => !u.isBot && !u.isAdmin && u.id !== 'bot_club' && u.id !== 'usr_admin'
+      ),
+    [safeDashboardUsers]
+  );
+
+  const userDirectoryStats = useMemo(() => {
+    let telegramCount = 0;
+    let localCount = 0;
+    let googleCount = 0;
+    let onlineCount = 0;
+    for (const u of nonBotUsers) {
+      if (u.online) onlineCount += 1;
+      const isTg = u.authProvider === 'telegram' || Boolean(u.telegramId);
+      if (isTg) {
+        telegramCount += 1;
+      } else if (u.authProvider === 'google') {
+        googleCount += 1;
+      } else {
+        localCount += 1;
+      }
+    }
+    return {
+      total: nonBotUsers.length,
+      onlineCount,
+      telegramCount,
+      localCount,
+      googleCount,
+    };
+  }, [nonBotUsers]);
+
+  const filteredSortedUsers = useMemo(() => {
+    const rawQuery = userSearch.trim().toLowerCase();
+    const filtered = rawQuery
+      ? nonBotUsers.filter((u) => {
+          const haystacks = [
+            u.displayName,
+            u.handle,
+            u.telegramUsername ? `@${u.telegramUsername.replace(/^@/, '')}` : '',
+            u.telegramId,
+            u.phoneNumber,
+            u.email,
+            u.id,
+          ];
+          return haystacks.some((val) => val && val.toLowerCase().includes(rawQuery));
+        })
+      : nonBotUsers;
+
+    return [...filtered].sort((a, b) => {
+      if (Boolean(a.online) !== Boolean(b.online)) {
+        return a.online ? -1 : 1;
+      }
+      if (b.balanceETB !== a.balanceETB) {
+        return b.balanceETB - a.balanceETB;
+      }
+      const gamesA = Number(a.matchesPlayed) || 0;
+      const gamesB = Number(b.matchesPlayed) || 0;
+      if (gamesB !== gamesA) {
+        return gamesB - gamesA;
+      }
+      return (a.displayName || '').localeCompare(b.displayName || '');
+    });
+  }, [nonBotUsers, userSearch]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -804,6 +871,10 @@ export function AdminView({
           [
             { id: 'overview', label: copy.admin.overviewTab },
             {
+              id: 'users',
+              label: `${copy.admin.usersTab} (${nonBotUsers.length})`,
+            },
+            {
               id: 'deposits',
               label: `${copy.admin.depositsTab} (${metrics.pendingDepositsCount})`,
             },
@@ -837,18 +908,22 @@ export function AdminView({
       {tab === 'overview' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
+            <button
+              type="button"
+              onClick={() => setTab('users')}
+              className="rounded-xl border border-white/10 bg-[#13201A] p-5 text-left transition-colors hover:border-[#D4AF37]/50 cursor-pointer"
+            >
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
                 <span>{copy.admin.totalUsers}</span>
                 <Users className="h-4 w-4 text-[#A3B3AA]" />
               </div>
               <p className="mt-2 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
-                {metrics.totalUsers}
+                {nonBotUsers.length}
               </p>
               <p className="mt-1 text-xs text-[#4ADE80] tabular-nums">
-                {metrics.onlinePlayers} {copy.admin.onlineNowSuffix}
+                {userDirectoryStats.onlineCount} {copy.admin.onlineNowSuffix}
               </p>
-            </div>
+            </button>
 
             <div className="rounded-xl border border-white/10 bg-[#13201A] p-5">
               <div className="flex items-center justify-between text-xs text-[#8E9F96]">
@@ -935,6 +1010,270 @@ export function AdminView({
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* REGISTERED PLAYERS DIRECTORY */}
+      {tab === 'users' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+            <div className="rounded-xl border border-white/10 bg-[#13201A] p-4">
+              <span className="text-xs text-[#8E9F96]">{copy.admin.totalRegisteredLabel}</span>
+              <p className="mt-1.5 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
+                {userDirectoryStats.total}
+              </p>
+              <p className="mt-0.5 text-xs text-[#4ADE80] tabular-nums">
+                {userDirectoryStats.onlineCount} {copy.admin.onlineNowSuffix}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#38BDF8]/25 bg-[#13201A] p-4">
+              <span className="text-xs text-[#7DD3FC]">{copy.admin.telegramUsersLabel}</span>
+              <p className="mt-1.5 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
+                {userDirectoryStats.telegramCount}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#D4AF37]/25 bg-[#13201A] p-4">
+              <span className="text-xs text-[#F8E7A6]">{copy.admin.localUsersLabel}</span>
+              <p className="mt-1.5 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
+                {userDirectoryStats.localCount}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-[#13201A] p-4">
+              <span className="text-xs text-[#A3B3AA]">{copy.admin.googleUsersLabel}</span>
+              <p className="mt-1.5 font-mono text-2xl font-bold text-[#F3F6F4] tabular-nums">
+                {userDirectoryStats.googleCount}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#13201A] p-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#F3F6F4]">
+                {copy.admin.registeredUsersTitle}
+              </h2>
+              <p className="mt-0.5 text-xs text-[#8E9F96]">
+                {copy.admin.registeredUsersSubtitle}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative min-w-[240px] sm:w-80">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder={copy.admin.searchUsersPlaceholder}
+                  aria-label={copy.admin.searchUsersPlaceholder}
+                  className="w-full rounded-lg border border-white/15 bg-[#0E1814] py-2 pl-9 pr-9 text-xs text-[#F3F6F4] placeholder:text-[#73857C] focus:border-[#D4AF37] focus:outline-none"
+                />
+                {userSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setUserSearch('')}
+                    aria-label={copy.admin.clearFilter}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#8E9F96] hover:text-[#F3F6F4] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <span className="font-mono text-xs text-[#A3B3AA] tabular-nums">
+                {copy.admin.showingPrefix} {filteredSortedUsers.length} {copy.admin.showingMid}{' '}
+                {nonBotUsers.length} {copy.admin.showingUsersSuffix}
+              </span>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-white/10 bg-[#13201A]">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-white/10 bg-[#0E1814] text-[#8E9F96]">
+                <tr>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colUsernameId}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colAccountType}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colMatchRecord}</th>
+                  <th className="px-4 py-3 font-medium text-right">{copy.admin.colAmount}</th>
+                  <th className="px-4 py-3 font-medium">{copy.admin.colStatus}</th>
+                  <th className="px-4 py-3 font-medium text-right">{copy.admin.colControls}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {filteredSortedUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-[#8E9F96]">
+                      {copy.admin.noUsersMatch} &ldquo;{userSearch.trim()}&rdquo;.{' '}
+                      {userSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setUserSearch('')}
+                          className="text-[#D4AF37] hover:underline cursor-pointer"
+                        >
+                          {copy.admin.clearFilter}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredSortedUsers.map((u) => {
+                    const isTelegramAccount =
+                      u.authProvider === 'telegram' || Boolean(u.telegramId);
+                    const isGoogleAccount = !isTelegramAccount && u.authProvider === 'google';
+                    const normalizedHandle = u.telegramUsername
+                      ? `@${u.telegramUsername.replace(/^@+/, '')}`
+                      : u.handle || `@${u.id}`;
+                    const games = Number(u.matchStats?.totalGames ?? u.matchesPlayed) || 0;
+                    const wins = Number(u.matchStats?.wins ?? u.wins) || 0;
+                    const losses =
+                      Number(u.matchStats?.losses ?? u.losses) || Math.max(0, games - wins);
+                    const winPct =
+                      typeof u.matchStats?.winPercentage === 'number'
+                        ? Math.round(u.matchStats.winPercentage)
+                        : games > 0
+                          ? Math.round((wins / games) * 100)
+                          : 0;
+
+                    return (
+                      <tr key={u.id} className="hover:bg-white/[0.02]">
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`h-2 w-2 rounded-full shrink-0 ${
+                                u.online ? 'bg-[#4ADE80]' : 'bg-[#64748B]'
+                              }`}
+                            />
+                            <span className="font-medium text-[#F3F6F4]">{u.displayName}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                u.online
+                                  ? 'bg-[#4ADE80]/15 text-[#4ADE80]'
+                                  : 'bg-white/5 text-[#8E9F96]'
+                              }`}
+                            >
+                              {u.online ? copy.admin.onlineBadge : copy.admin.offlineBadge}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 font-mono text-[11px] text-[#D4AF37]">
+                            {normalizedHandle}
+                          </p>
+                        </td>
+
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-block rounded px-2 py-0.5 text-[10px] font-semibold ${
+                              isTelegramAccount
+                                ? 'bg-[#38BDF8]/15 text-[#7DD3FC]'
+                                : isGoogleAccount
+                                  ? 'bg-white/10 text-[#E2E8F0]'
+                                  : 'bg-[#D4AF37]/15 text-[#F8E7A6]'
+                            }`}
+                          >
+                            {isTelegramAccount
+                              ? copy.admin.tgBadge
+                              : isGoogleAccount
+                                ? copy.admin.googleBadge
+                                : copy.admin.localBadge}
+                          </span>
+                          <p className="mt-1 font-mono text-[11px] text-[#8E9F96]">
+                            {u.telegramId
+                              ? `TG:${u.telegramId}`
+                              : u.phoneNumber || u.email || u.id}
+                          </p>
+                        </td>
+
+                        <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5CF] tabular-nums whitespace-nowrap">
+                          {wins}W - {losses}L · {games} · {winPct}%
+                        </td>
+
+                        <td className="px-4 py-3 text-right font-mono font-semibold text-[#D4AF37] tabular-nums whitespace-nowrap">
+                          {u.balanceETB.toLocaleString()} ETB
+                        </td>
+
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <span
+                            className={
+                              u.status === 'active' ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'
+                            }
+                          >
+                            {tStatus(u.status)}
+                          </span>
+                        </td>
+
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <div className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0E1814] px-1.5 py-0.5">
+                              <input
+                                type="number"
+                                min={1}
+                                max={1000000}
+                                step="any"
+                                aria-label={`${u.displayName} ${copy.admin.customAmountPlaceholder}`}
+                                placeholder={copy.admin.customAmountPlaceholder}
+                                value={customBalanceDrafts[u.id] ?? ''}
+                                disabled={busyActionKey === `usr:${u.id}`}
+                                onChange={(e) =>
+                                  setCustomBalanceDrafts((prev) => ({
+                                    ...prev,
+                                    [u.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-20 bg-transparent px-1 py-0.5 font-mono text-[11px] text-[#F3F6F4] placeholder-[#6B7E74] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyActionKey === `usr:${u.id}`}
+                                onClick={() => void handleCustomBalanceAdjust(u.id, 1)}
+                                className="rounded bg-[#D4AF37]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#D4AF37] hover:bg-[#D4AF37]/35 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                              >
+                                {copy.admin.addAmount}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyActionKey === `usr:${u.id}`}
+                                onClick={() => void handleCustomBalanceAdjust(u.id, -1)}
+                                className="rounded bg-[#DC2626]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/35 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                              >
+                                {copy.admin.deductAmount}
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busyActionKey === `usr:${u.id}`}
+                              onClick={() => void updateUser(u.id, { balanceDelta: 500 })}
+                              className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              +500
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyActionKey === `usr:${u.id}`}
+                              onClick={() => void updateUser(u.id, { clearCooldown: true })}
+                              className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#CBD5CF] hover:border-[#D4AF37] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                            >
+                              {copy.admin.clear2hLock}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyActionKey === `usr:${u.id}`}
+                              onClick={() =>
+                                void updateUser(u.id, {
+                                  status: u.status === 'active' ? 'suspended' : 'active',
+                                })
+                              }
+                              className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#FCA5A5] hover:border-[#DC2626] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                            >
+                              {u.status === 'active' ? copy.admin.suspend : copy.admin.activate}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
@@ -1607,7 +1946,7 @@ export function AdminView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {safeDashboardUsers.map((u) => (
+                {nonBotUsers.map((u) => (
                   <tr key={u.id}>
                     <td className="py-3 text-[#F3F6F4]">
                       {u.displayName}{' '}

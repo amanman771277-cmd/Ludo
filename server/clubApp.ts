@@ -324,11 +324,13 @@ export function createClubServer(): ClubServerInstance {
     const isTelegram =
       existing?.authProvider === 'telegram' || rtdbUser.authProvider === 'telegram';
     const tgUsername = existing?.telegramUsername ?? rtdbUser.telegramUsername;
+    const tgId = existing?.telegramId ?? rtdbUser.telegramId ?? (isTelegram ? rtdbUser.id : undefined);
     const reconciled = reconcileUserProfileProgress(existing, {
       ...rtdbUser,
       ...(isTelegram
         ? {
             authProvider: 'telegram' as const,
+            ...(tgId ? { telegramId: tgId } : {}),
             ...(tgUsername ? { telegramUsername: tgUsername } : {}),
             isAdmin: store.isAdminTelegramUsername(tgUsername),
           }
@@ -983,16 +985,21 @@ export function createClubServer(): ClubServerInstance {
   let activeConfigSyncPromise: Promise<boolean> | null = null;
 
   const syncServerConfigFromFirebase = async (force = false): Promise<boolean> => {
+    if (activeConfigSyncPromise) {
+      if (!force) {
+        return activeConfigSyncPromise;
+      }
+      await activeConfigSyncPromise.catch(() => false);
+    }
     const now = Date.now();
-    if (!force && now - lastFirebaseConfigSyncAt < 3000) return false;
-    if (activeConfigSyncPromise && !force) {
-      return activeConfigSyncPromise;
+    if (!force && lastFirebaseConfigSyncAt > 0 && now - lastFirebaseConfigSyncAt < 3000) {
+      return false;
     }
 
     const run = (async (): Promise<boolean> => {
-      lastFirebaseConfigSyncAt = Date.now();
       const remote = await fetchSystemConfigFromFirebase().catch(() => null);
       if (!remote) return false;
+      lastFirebaseConfigSyncAt = Date.now();
       if (
         lastLocalAdminConfigAt > 0 &&
         (!remote.updatedAtMs || remote.updatedAtMs <= lastLocalAdminConfigAt)
@@ -1226,15 +1233,36 @@ export function createClubServer(): ClubServerInstance {
       }
     }
 
+    const buildBootstrapPresencePatch = (u: UserProfile) => {
+      const isOnlineHuman = Boolean(u.online && u.status === 'active' && !u.isAdmin);
+      return {
+        userId: u.id,
+        id: u.id,
+        ...(u.authProvider ? { authProvider: u.authProvider } : {}),
+        ...(u.telegramId ? { telegramId: u.telegramId } : {}),
+        ...(u.telegramUsername ? { telegramUsername: u.telegramUsername } : {}),
+        displayName: u.displayName,
+        handle: u.handle,
+        currentTier: u.currentTier,
+        balanceETB: u.balanceETB,
+        wins: u.wins,
+        isOnline: isOnlineHuman,
+        online: isOnlineHuman,
+        isAdmin: Boolean(u.isAdmin),
+        status: u.status,
+      };
+    };
+
     if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
       if (responseUser.currentTier !== requestedTier) {
         responseUser.currentTier = requestedTier;
+        responseUser.online = true;
         store.scheduleSnapshotSave();
         if (isRtdbTrackedUser(responseUser)) {
           await patchUserFieldsInRtdb(
             responseUser.id,
             { currentTier: requestedTier, online: true },
-            { currentTier: requestedTier, isOnline: true, online: true }
+            buildBootstrapPresencePatch(responseUser)
           );
         }
         broadcastLobbyState();
@@ -1244,7 +1272,7 @@ export function createClubServer(): ClubServerInstance {
       await patchUserFieldsInRtdb(
         responseUser.id,
         { online: true },
-        { isOnline: true, online: true }
+        buildBootstrapPresencePatch(responseUser)
       );
     }
 
@@ -1850,7 +1878,33 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
-    if (!Number.isFinite(stakeETB) || stakeETB <= 0 || !store.config.stakeTiers.includes(stakeETB)) {
+    let effectiveStakeETB = stakeETB;
+    if (isRtdbBridgeReady()) {
+      const rtdbMatch = await fetchRtdbMatchRawServer(matchId);
+      if (rtdbMatch) {
+        const players = (rtdbMatch.players ?? {}) as Record<
+          string,
+          { userId?: string } | undefined
+        >;
+        const redUid = String(players.red?.userId ?? '');
+        const yellowUid = String(players.yellow?.userId ?? '');
+        if (redUid !== user.id && yellowUid !== user.id) {
+          res.status(403).json({ error: 'Not a participant in this match.' });
+          return;
+        }
+        if (rtdbMatch.phase === 'FINISHED') {
+          res.status(400).json({ error: 'Match is already finished.' });
+          return;
+        }
+        const rtdbStake = Number(rtdbMatch.stakeETB);
+        if (Number.isFinite(rtdbStake) && rtdbStake > 0) {
+          effectiveStakeETB = rtdbStake;
+        }
+      } else if (!Number.isFinite(effectiveStakeETB) || effectiveStakeETB <= 0 || !store.config.stakeTiers.includes(effectiveStakeETB)) {
+        res.status(400).json({ error: 'Invalid match stake tier.' });
+        return;
+      }
+    } else if (!Number.isFinite(effectiveStakeETB) || effectiveStakeETB <= 0 || !store.config.stakeTiers.includes(effectiveStakeETB)) {
       res.status(400).json({ error: 'Invalid match stake tier.' });
       return;
     }
@@ -1872,7 +1926,7 @@ export function createClubServer(): ClubServerInstance {
           lockMatchStakeAtomicallyInRtdb({
             uid: user.id,
             matchId,
-            stakeETB,
+            stakeETB: effectiveStakeETB,
             opponentName,
           }),
         user.id
@@ -1912,7 +1966,7 @@ export function createClubServer(): ClubServerInstance {
     const memResult = store.lockMatchStakeForUser({
       userId: user.id,
       matchId,
-      stakeETB,
+      stakeETB: effectiveStakeETB,
       opponentName,
     });
     if (!memResult.locked && !memResult.duplicate) {
