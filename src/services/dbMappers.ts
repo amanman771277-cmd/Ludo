@@ -22,8 +22,9 @@ import {
   DESIGNATED_ADMIN_PHONE,
 } from '../firebase';
 import { extractSmsRecordFields } from '../shared/smsParser';
+import { normalizeFavoriteEntries } from '../shared/matchHistory';
 
-export const LOBBY_PRESENCE_TTL_MS = 300_000;
+export const LOBBY_PRESENCE_TTL_MS = 90_000;
 
 export interface LiveLobbyPlayer {
   profile: UserProfile;
@@ -119,11 +120,17 @@ export function normalizeUserMatchRecord(raw: unknown, fallbackIndex = 0): UserM
       ? d.finishReason
       : undefined;
 
+  const opponentUserId =
+    typeof d.opponentUserId === 'string' && d.opponentUserId.trim().length > 0
+      ? d.opponentUserId.trim()
+      : undefined;
+
   return {
     id,
     matchId: id,
     stakeETB,
     stake: stakeETB,
+    ...(opponentUserId ? { opponentUserId } : {}),
     opponentName: opponentNameRaw,
     opponent: opponentNameRaw,
     result,
@@ -361,6 +368,8 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
       : undefined;
   const revRaw = Number(data.rev ?? 0);
 
+  const favorites = normalizeFavoriteEntries(data.favorites);
+
   return {
     id,
     email,
@@ -375,7 +384,7 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
     lockedStakeETB: Number(data.lockedStakeETB ?? 0),
     lockedWithdrawalETB: Number(data.lockedWithdrawalETB ?? 0),
     lastDepositAt: typeof data.lastDepositAtMs === 'number' ? data.lastDepositAtMs : null,
-    online: Boolean(data.online ?? true),
+    online: data.online === true,
     currentTier: Number(data.currentTier ?? 100),
     status: data.status === 'suspended' ? 'suspended' : 'active',
     wins,
@@ -383,6 +392,7 @@ export function mapDocToUserProfile(id: string, data: Record<string, unknown>): 
     matchesPlayed,
     matchStats,
     matchHistory: rawHistory,
+    favorites,
     payoutSettings: (data.payoutSettings as PayoutAccountSettings | undefined) ?? undefined,
     ...(Number.isFinite(revRaw) && revRaw > 0 ? { rev: revRaw } : {}),
   };

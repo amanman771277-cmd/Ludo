@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Flag, Trophy, ArrowLeft, WifiOff } from 'lucide-react';
+import { Volume2, VolumeX, Flag, Trophy, ArrowLeft, WifiOff, Star } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import { getRealtimeServerNow } from '../services/firestoreService';
 import type { MatchMoveLogItem, MatchState, PlayerSeatColor } from '../shared/types';
@@ -14,6 +14,13 @@ interface MatchArenaProps {
   currentUserId: string;
   commissionRate?: number;
   isRtdbMatch?: boolean;
+  favoriteIds?: Set<string>;
+  onToggleFavorite?: (target: {
+    userId: string;
+    displayName: string;
+    handle: string;
+    telegramUsername?: string;
+  }) => void;
   onRoll: (matchId: string) => void;
   onMoveToken: (matchId: string, tokenIndex: number) => void;
   onForfeit: (matchId: string) => void;
@@ -77,6 +84,8 @@ export function MatchArena({
   currentUserId,
   commissionRate = 0.05,
   isRtdbMatch = false,
+  favoriteIds,
+  onToggleFavorite,
   onRoll,
   onMoveToken,
   onForfeit,
@@ -591,16 +600,63 @@ export function MatchArena({
                   </div>
                 </div>
 
-            {match.phase === 'FINISHED' && (
-              <button
-                type="button"
-                onClick={onBackToLobby}
-                className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                {copy.arena.playAgain}
-              </button>
-            )}
+            {match.phase === 'FINISHED' && (() => {
+              const oppSeat =
+                match.players.red.userId === currentUserId
+                  ? match.players.yellow
+                  : match.players.yellow.userId === currentUserId
+                    ? match.players.red
+                    : null;
+              const canFavoriteOpp = Boolean(
+                onToggleFavorite &&
+                  oppSeat &&
+                  oppSeat.userId &&
+                  !oppSeat.isBot &&
+                  oppSeat.userId !== 'bot_club' &&
+                  oppSeat.userId !== currentUserId
+              );
+              const isOppFavorited = Boolean(
+                canFavoriteOpp && oppSeat && favoriteIds?.has(oppSeat.userId)
+              );
+
+              return (
+                <div className="mt-3 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={onBackToLobby}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                    {copy.arena.playAgain}
+                  </button>
+                  {canFavoriteOpp && oppSeat && onToggleFavorite && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onToggleFavorite({
+                          userId: oppSeat.userId,
+                          displayName: oppSeat.displayName,
+                          handle: `@${
+                            oppSeat.displayName
+                              .toLowerCase()
+                              .replace(/[^a-z0-9_]/g, '')
+                              .slice(0, 18) || oppSeat.userId.slice(-6)
+                          }`,
+                        })
+                      }
+                      className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        isOppFavorited
+                          ? 'border-[#D4AF37]/50 bg-[#D4AF37]/15 text-[#D4AF37]'
+                          : 'border-white/15 bg-[#0E1814] text-[#E5ECE8] hover:border-[#D4AF37]/45 hover:text-[#D4AF37]'
+                      }`}
+                    >
+                      <Star className={`h-3.5 w-3.5 ${isOppFavorited ? 'fill-[#D4AF37]' : ''}`} />
+                      {isOppFavorited ? copy.lobby.favoritedLabel : copy.lobby.favoriteAdd}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Player Cards */}

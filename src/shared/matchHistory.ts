@@ -1,4 +1,45 @@
-import type { UserMatchRecord, UserMatchStats, UserProfile } from './types';
+import type { FavoritePlayerEntry, UserMatchRecord, UserMatchStats, UserProfile } from './types';
+
+export function normalizeFavoriteEntries(raw: unknown): FavoritePlayerEntry[] {
+  const entries = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? Object.values(raw as Record<string, unknown>)
+      : [];
+  const byId = new Map<string, FavoritePlayerEntry>();
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const d = item as Record<string, unknown>;
+    const userId = typeof d.userId === 'string' ? d.userId.trim() : '';
+    if (!userId || userId === 'bot_club' || userId === 'addis_club_bot' || userId === 'usr_admin') {
+      continue;
+    }
+    const displayName =
+      typeof d.displayName === 'string' && d.displayName.trim().length > 0
+        ? d.displayName.trim().slice(0, 60)
+        : 'Player';
+    const handle =
+      typeof d.handle === 'string' && d.handle.trim().length > 0
+        ? d.handle.trim()
+        : `@${userId.slice(-6)}`;
+    const telegramUsername =
+      typeof d.telegramUsername === 'string' && d.telegramUsername.trim().length > 0
+        ? d.telegramUsername.trim().replace(/^@+/, '')
+        : undefined;
+    const addedAtRaw = Number(d.addedAt ?? 0);
+    const addedAt = Number.isFinite(addedAtRaw) && addedAtRaw > 0 ? addedAtRaw : Date.now();
+    byId.set(userId, {
+      userId,
+      displayName,
+      handle,
+      ...(telegramUsername ? { telegramUsername } : {}),
+      addedAt,
+    });
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.addedAt - a.addedAt)
+    .slice(0, 100);
+}
 
 export function toSafeRecordArray<T>(val: unknown): T[] {
   if (Array.isArray(val)) {
@@ -54,11 +95,17 @@ export function normalizeUserMatchRecordShared(
       ? d.finishReason
       : undefined;
 
+  const opponentUserId =
+    typeof d.opponentUserId === 'string' && d.opponentUserId.trim().length > 0
+      ? d.opponentUserId.trim()
+      : undefined;
+
   return {
     id,
     matchId: id,
     stakeETB,
     stake: stakeETB,
+    ...(opponentUserId ? { opponentUserId } : {}),
     opponentName,
     opponent: opponentName,
     result,
@@ -178,6 +225,11 @@ export function reconcileUserProfileProgress(
   const preservedProvider = incoming.authProvider ?? current.authProvider;
   const preservedTelegramId = incoming.telegramId ?? current.telegramId;
   const preservedTelegramUsername = incoming.telegramUsername ?? current.telegramUsername;
+  const resolvedFavorites = Array.isArray(incoming.favorites)
+    ? normalizeFavoriteEntries(incoming.favorites)
+    : Array.isArray(current.favorites)
+      ? normalizeFavoriteEntries(current.favorites)
+      : undefined;
 
   if (incomingIsStale) {
     return {
@@ -190,6 +242,11 @@ export function reconcileUserProfileProgress(
       online: incoming.online,
       currentTier: incoming.currentTier ?? current.currentTier,
       payoutSettings: incoming.payoutSettings ?? current.payoutSettings,
+      ...(Array.isArray(current.favorites)
+        ? { favorites: normalizeFavoriteEntries(current.favorites) }
+        : resolvedFavorites
+          ? { favorites: resolvedFavorites }
+          : {}),
       ...(nextRev > 0 ? { rev: nextRev } : {}),
       wins,
       losses,
@@ -205,6 +262,7 @@ export function reconcileUserProfileProgress(
     ...(preservedProvider ? { authProvider: preservedProvider } : {}),
     ...(preservedTelegramId ? { telegramId: preservedTelegramId } : {}),
     ...(preservedTelegramUsername ? { telegramUsername: preservedTelegramUsername } : {}),
+    ...(resolvedFavorites ? { favorites: resolvedFavorites } : {}),
     ...(nextRev > 0 ? { rev: nextRev } : {}),
     wins,
     losses,

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Star } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { UserMatchRecord, UserMatchStats, UserProfile } from '../shared/types';
 import { mergeMatchHistories } from '../shared/matchHistory';
@@ -9,6 +10,13 @@ interface MatchStatsProps {
   user: UserProfile;
   authToken?: string | null;
   variant?: 'compact' | 'full';
+  favoriteIds?: Set<string>;
+  onToggleFavorite?: (target: {
+    userId: string;
+    displayName: string;
+    handle: string;
+    telegramUsername?: string;
+  }) => void;
 }
 
 interface MatchStatsApiPayload {
@@ -17,7 +25,13 @@ interface MatchStatsApiPayload {
   matchHistory?: UserMatchRecord[];
 }
 
-export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsProps) {
+export function MatchStats({
+  user,
+  authToken,
+  variant = 'compact',
+  favoriteIds,
+  onToggleFavorite,
+}: MatchStatsProps) {
   const { copy } = useI18n();
   const [fetchedStats, setFetchedStats] = useState<UserMatchStats | null>(null);
   const [fetchedHistory, setFetchedHistory] = useState<UserMatchRecord[] | null>(null);
@@ -289,7 +303,51 @@ export function MatchStats({ user, authToken, variant = 'compact' }: MatchStatsP
                       className="transition-colors duration-150 hover:bg-white/[0.04]"
                     >
                       <td className="px-4 sm:px-6 py-3 font-sans font-medium text-[#F3F6F4]">
-                        {rec?.opponentName || copy.arena.opponentFallback}
+                        <div className="flex items-center gap-2">
+                          <span>{rec?.opponentName || copy.arena.opponentFallback}</span>
+                          {onToggleFavorite &&
+                            rec?.opponentUserId &&
+                            rec.opponentUserId !== 'bot_club' &&
+                            rec.opponentUserId !== user.id && (
+                              <button
+                                type="button"
+                                aria-label={
+                                  favoriteIds?.has(rec.opponentUserId)
+                                    ? copy.lobby.favoriteRemove
+                                    : copy.lobby.favoriteAdd
+                                }
+                                title={
+                                  favoriteIds?.has(rec.opponentUserId)
+                                    ? copy.lobby.favoriteRemove
+                                    : copy.lobby.favoriteAdd
+                                }
+                                onClick={() => {
+                                  const name = rec.opponentName || copy.arena.opponentFallback;
+                                  const cleanSlug =
+                                    name
+                                      .toLowerCase()
+                                      .replace(/[^a-z0-9]+/g, '_')
+                                      .replace(/^_|_$/g, '') || 'player';
+                                  onToggleFavorite({
+                                    userId: rec.opponentUserId!,
+                                    displayName: name,
+                                    handle: `@${cleanSlug}`,
+                                  });
+                                }}
+                                className={`inline-flex h-6 w-6 items-center justify-center rounded border transition-colors cursor-pointer shrink-0 ${
+                                  favoriteIds?.has(rec.opponentUserId)
+                                    ? 'border-[#D4AF37]/45 bg-[#D4AF37]/15 text-[#D4AF37]'
+                                    : 'border-white/10 bg-white/5 text-[#8E9F96] hover:border-[#D4AF37]/40 hover:text-[#D4AF37]'
+                                }`}
+                              >
+                                <Star
+                                  className={`h-3 w-3 ${
+                                    favoriteIds?.has(rec.opponentUserId) ? 'fill-[#D4AF37]' : ''
+                                  }`}
+                                />
+                              </button>
+                            )}
+                        </div>
                       </td>
                       <td className="px-4 sm:px-6 py-3 text-right text-[#CBD5CF]">
                         {stakeETB.toLocaleString()} ETB

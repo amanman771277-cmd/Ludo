@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { Check, Swords, X } from 'lucide-react';
 import { Header, type AppView } from './components/Header';
-import { LobbyView } from './components/LobbyView';
+import { LobbyView, type FavoritePlayerTarget } from './components/LobbyView';
 import { MatchArena } from './components/MatchArena';
 import { WalletView } from './components/WalletView';
 import { RulesView } from './components/RulesView';
@@ -36,6 +36,7 @@ import {
   reconcilePendingDepositInBackend,
   reconcilePendingDepositWithSmsInFirestore,
   saveRealtimeMatchState,
+  searchRegisteredPlayersRealtime,
   sendChallengeRealtime,
   signOutFirebase,
   subscribeAdminDashboardCollections,
@@ -52,6 +53,7 @@ import {
   syncMatchSettlementInFirestore,
   syncMatchStakeLockInFirestore,
   toSafeArray,
+  toggleFavoritePlayerRealtime,
   updateChallengeStatusRealtime,
   updateUserProfileNameInFirestore,
   updateUserTierInFirestore,
@@ -74,7 +76,10 @@ import {
   isTelegramMiniApp,
   isTelegramWebView,
 } from './services/telegramWebApp';
-import { reconcileUserProfileProgress } from './shared/matchHistory';
+import {
+  normalizeFavoriteEntries,
+  reconcileUserProfileProgress,
+} from './shared/matchHistory';
 import { getClubAuthHeaders, safeJson, setClubWalletCheckpoint } from './utils/safeFetch';
 import type {
   AdminDashboardPayload,
@@ -1015,7 +1020,7 @@ export default function App() {
         return false;
       }
       if (!p.lastActiveAtMs || p.lastActiveAtMs <= 0) {
-        return true;
+        return false;
       }
       return serverNowMs - p.lastActiveAtMs <= LOBBY_PRESENCE_TTL_MS;
     });
@@ -1029,6 +1034,7 @@ export default function App() {
         !p.isBot &&
         !p.isAdmin &&
         p.status === 'active' &&
+        p.online !== false &&
         p.id !== user?.id &&
         p.currentTier === activeLobbyTier
     );
@@ -1060,6 +1066,28 @@ export default function App() {
     return merged;
   }, [activeLobbyTier, freshLivePlayers, onlineInTier, user?.id]);
 
+  const allOnlinePlayers = useMemo(() => {
+    const byId = new Map<string, UserProfile>();
+    for (const entry of freshLivePlayers) {
+      const p = entry.profile;
+      if (p.id === user?.id || p.isBot || p.isAdmin || p.status !== 'active') continue;
+      byId.set(p.id, { ...p, online: true });
+    }
+    for (const p of effectiveOnlineInTier) {
+      if (p.id === user?.id || p.isBot || p.isAdmin || p.status !== 'active' || p.online === false) {
+        continue;
+      }
+      if (!byId.has(p.id)) {
+        byId.set(p.id, { ...p, online: true });
+      }
+    }
+    return Array.from(byId.values());
+  }, [effectiveOnlineInTier, freshLivePlayers, user?.id]);
+
+  const favoriteIds = useMemo(() => {
+    return new Set(normalizeFavoriteEntries(user?.favorites).map((f) => f.userId));
+  }, [user?.favorites]);
+
   const effectiveTierCounts = useMemo(() => {
     if (!isFirebaseConfigured) return tierCounts;
 
@@ -1069,6 +1097,7 @@ export default function App() {
         !p.isBot &&
         !p.isAdmin &&
         p.status === 'active' &&
+        p.online !== false &&
         p.id !== user?.id &&
         p.currentTier === activeLobbyTier &&
         !firebaseIds.has(p.id)
@@ -1076,7 +1105,9 @@ export default function App() {
 
     const counts: Record<number, number> = {};
     for (const tier of toSafeArray<number>(config.stakeTiers)) {
-      const fbCount = freshLivePlayers.filter((p) => p.profile.currentTier === tier).length;
+      const fbCount = freshLivePlayers.filter(
+        (p) => p.profile.id !== user?.id && p.profile.currentTier === tier
+      ).length;
       counts[tier] = fbCount + (tier === activeLobbyTier ? extraServerInActiveTier : 0);
     }
     return counts;
@@ -1302,9 +1333,15 @@ export default function App() {
     const isYellow = activeMatch.players.yellow.userId === u.id;
     if (!isRed && !isYellow) return;
 
-    const opponentName = isRed
-      ? activeMatch.players.yellow.displayName
-      : activeMatch.players.red.displayName;
+    const oppSeat = isRed ? activeMatch.players.yellow : activeMatch.players.red;
+    const opponentName = oppSeat.displayName;
+    const opponentUserId =
+      oppSeat.userId &&
+      !oppSeat.isBot &&
+      oppSeat.userId !== 'bot_club' &&
+      oppSeat.userId !== 'addis_club_bot'
+        ? oppSeat.userId
+        : undefined;
 
     if (
       activeMatch.phase !== 'FINISHED' &&
@@ -1432,6 +1469,7 @@ export default function App() {
               commissionETB,
               commissionRate,
               opponentName,
+              ...(opponentUserId ? { opponentUserId } : {}),
               winnerName: winnerSeat.displayName,
               winnerColor,
               finishReason,
@@ -1487,6 +1525,7 @@ export default function App() {
                 stakeETB,
                 won,
                 opponentName,
+                ...(opponentUserId ? { opponentUserId } : {}),
                 winnerColor,
                 finishReason,
               }),
@@ -2744,6 +2783,167 @@ export default function App() {
     }
   };
 
+  const handleToggleFavorite = useCallback(
+    async (target: FavoritePlayerTarget) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+      if (
+        !target.userId ||
+        target.userId === currentUser.id ||
+        target.userId === 'bot_club' ||
+        target.userId === 'addis_club_bot' ||
+        target.userId === 'usr_admin'
+      ) {
+        return;
+      }
+
+      const existing = normalizeFavoriteEntries(currentUser.favorites);
+      const alreadySaved = existing.some((f) => f.userId === target.userId);
+      const entry = {
+        userId: target.userId,
+        displayName: target.displayName.trim() || 'Player',
+        handle: target.handle.trim() || `@${target.userId.slice(-6)}`,
+        ...(target.telegramUsername
+          ? { telegramUsername: target.telegramUsername.replace(/^@+/, '') }
+          : {}),
+        addedAt: Date.now(),
+      };
+      const optimisticFavorites = alreadySaved
+        ? existing.filter((f) => f.userId !== target.userId)
+        : normalizeFavoriteEntries([entry, ...existing]);
+
+      commitServerUserProfile({
+        ...currentUser,
+        favorites: optimisticFavorites,
+      });
+      showToast(
+        alreadySaved
+          ? copyRef.current.lobby.removedFavoriteToast
+          : copyRef.current.lobby.addedFavoriteToast
+      );
+
+      let persistedViaServer = false;
+      if (currentUser.authProvider !== 'google') {
+        let token = authTokenRef.current;
+        if (!token && currentUser.authProvider === 'telegram') {
+          await performTelegramSignInRef.current(false);
+          token = authTokenRef.current;
+        }
+        if (token) {
+          try {
+            const res = await fetch('/api/users/favorites/toggle', {
+              method: 'POST',
+              headers: getClubAuthHeaders(
+                token,
+                { 'Content-Type': 'application/json' },
+                currentUser.id
+              ),
+              body: JSON.stringify({
+                targetUserId: entry.userId,
+                displayName: entry.displayName,
+                handle: entry.handle,
+                telegramUsername: entry.telegramUsername,
+              }),
+            });
+            const data = await safeJson<{
+              user?: UserProfile;
+              walletCheckpoint?: string;
+            }>(res);
+            if (res.ok && data?.user) {
+              persistedViaServer = true;
+              if (data.walletCheckpoint) {
+                setClubWalletCheckpoint(data.walletCheckpoint, data.user.id);
+              }
+              if (mountedRef.current && userRef.current?.id === data.user.id) {
+                commitServerUserProfile(data.user);
+              }
+            }
+          } catch {
+            // Fall through to direct Firebase persistence below if configured
+          }
+        }
+      }
+
+      if (!persistedViaServer && isFirebaseConfigured) {
+        const nextFavs = await toggleFavoritePlayerRealtime(currentUser.id, entry);
+        if (nextFavs && mountedRef.current && userRef.current?.id === currentUser.id) {
+          commitServerUserProfile({
+            ...userRef.current,
+            favorites: nextFavs,
+          });
+        }
+      }
+    },
+    [commitServerUserProfile, openAuthModal, showToast]
+  );
+
+  const handleSearchPlayers = useCallback(
+    async (queryText: string): Promise<UserProfile[]> => {
+      const clean = queryText.trim();
+      if (!clean) return [];
+
+      const callerId = userRef.current?.id;
+      const token = authTokenRef.current;
+
+      const [serverRes, rtdbRes] = await Promise.allSettled([
+        fetch(`/api/players/search?q=${encodeURIComponent(clean)}`, {
+          headers: getClubAuthHeaders(token, {}, callerId),
+        }).then((r) => (r.ok ? safeJson<{ players?: UserProfile[] }>(r) : null)),
+        isFirebaseConfigured && databaseBackend === 'rtdb'
+          ? searchRegisteredPlayersRealtime(clean, callerId)
+          : Promise.resolve<UserProfile[]>([]),
+      ]);
+
+      const merged = new Map<string, UserProfile>();
+      const onlineIdSet = new Set(allOnlinePlayers.map((p) => p.id));
+
+      const addCandidate = (p: UserProfile) => {
+        if (
+          !p.id ||
+          p.id === callerId ||
+          p.isBot ||
+          p.isAdmin ||
+          p.id === 'bot_club' ||
+          p.id === 'addis_club_bot' ||
+          p.id === 'usr_admin' ||
+          p.status !== 'active'
+        ) {
+          return;
+        }
+        const prev = merged.get(p.id);
+        merged.set(p.id, {
+          ...p,
+          wins: 0,
+          losses: 0,
+          matchesPlayed: 0,
+          online: Boolean(prev?.online || p.online || onlineIdSet.has(p.id)),
+        });
+      };
+
+      if (rtdbRes.status === 'fulfilled') {
+        for (const p of rtdbRes.value) {
+          addCandidate(p);
+        }
+      }
+      if (serverRes.status === 'fulfilled' && Array.isArray(serverRes.value?.players)) {
+        for (const p of serverRes.value.players) {
+          addCandidate(p);
+        }
+      }
+
+      return Array.from(merged.values())
+        .sort((a, b) => {
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          return a.displayName.localeCompare(b.displayName);
+        })
+        .slice(0, 20);
+    },
+    [allOnlinePlayers]
+  );
+
   const handleRespondChallenge = (challengeId: string, accept: boolean) => {
     const targetInvite = toSafeArray<ChallengeInvite>(incomingChallenges).find(
       (c) => c.id === challengeId
@@ -2933,8 +3133,14 @@ export default function App() {
             publicTier={publicTier}
             config={config}
             onlineInTier={effectiveOnlineInTier}
+            allOnlinePlayers={allOnlinePlayers}
             tierCounts={effectiveTierCounts}
             sentChallengeIds={sentChallengeIds}
+            favoriteIds={favoriteIds}
+            onToggleFavorite={(target) => {
+              void handleToggleFavorite(target);
+            }}
+            onSearchPlayers={handleSearchPlayers}
             onSelectTier={(tier) => {
               setPublicTier(tier);
               setUser((prev) => (prev ? { ...prev, currentTier: tier } : prev));
@@ -2956,7 +3162,9 @@ export default function App() {
                 navigate('arena');
                 return;
               }
-              const targetPlayer = effectiveOnlineInTier.find((p) => p.id === toUserId);
+              const targetPlayer =
+                effectiveOnlineInTier.find((p) => p.id === toUserId) ??
+                allOnlinePlayers.find((p) => p.id === toUserId);
               const preferRtdbMatch = databaseBackend === 'rtdb' && !targetPlayer?.isBot;
 
               if (!preferRtdbMatch && sendWs('challenge:send', { toUserId, stakeETB })) return;
@@ -3099,6 +3307,10 @@ export default function App() {
             currentUserId={user?.id ?? ''}
             commissionRate={config.commissionRate}
             isRtdbMatch={isRtdbMatchId(activeMatch?.id)}
+            favoriteIds={favoriteIds}
+            onToggleFavorite={(target) => {
+              void handleToggleFavorite(target);
+            }}
             onRoll={(matchId) => {
               void handleRollDie(matchId);
             }}
@@ -3160,6 +3372,10 @@ export default function App() {
           <ProfileView
             user={user}
             authToken={authToken}
+            favoriteIds={favoriteIds}
+            onToggleFavorite={(target) => {
+              void handleToggleFavorite(target);
+            }}
             onUpdateProfileName={(name) => {
               void handleUpdateProfileName(name);
             }}

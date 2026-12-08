@@ -25,6 +25,7 @@ import type {
   AdminDashboardPayload,
   ChallengeInvite,
   DepositRecord,
+  FavoritePlayerEntry,
   LedgerEntry,
   MatchMoveLogItem,
   MatchState,
@@ -36,6 +37,7 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
+import { normalizeFavoriteEntries } from '../shared/matchHistory';
 import {
   computeMatchStats,
   DEFAULT_SYSTEM_CONFIG,
@@ -451,9 +453,11 @@ export function subscribeLiveLobbyPresenceRtdb(
                 ? 'local'
                 : 'google';
 
+        const rawActive = Number(data.lastActiveAtMs ?? data.updatedAt ?? 0);
+        const lastActiveAtMs = Number.isFinite(rawActive) && rawActive > 0 ? rawActive : 0;
         const wins = Number(data.wins ?? 0);
         players.push({
-          lastActiveAtMs: Number(data.lastActiveAtMs ?? 0),
+          lastActiveAtMs,
           profile: {
             id: uid,
             authProvider: inferredProvider,
@@ -1820,6 +1824,7 @@ export async function syncMatchSettlementRtdb(input: {
   payoutETB: number;
   commissionETB: number;
   commissionRate?: number;
+  opponentUserId?: string;
   opponentName: string;
   winnerName: string;
   winnerColor: PlayerSeatColor;
@@ -1890,6 +1895,7 @@ export async function syncMatchSettlementRtdb(input: {
           matchId: input.matchId,
           stakeETB: input.stakeETB,
           stake: input.stakeETB,
+          ...(input.opponentUserId ? { opponentUserId: input.opponentUserId } : {}),
           opponentName: input.opponentName,
           opponent: input.opponentName,
           result,
@@ -3200,5 +3206,136 @@ export async function claimDisconnectTimeoutWinRtdb(
     return normalizeMatchState(txRes.snapshot.val());
   } catch {
     return null;
+  }
+}
+
+export async function toggleFavoritePlayerRtdb(
+  uid: string,
+  target: FavoritePlayerEntry
+): Promise<FavoritePlayerEntry[] | null> {
+  if (!rtdb || !uid || !target.userId || uid === target.userId) return null;
+  try {
+    let nextFavorites: FavoritePlayerEntry[] | null = null;
+    const txRes = await runTransaction(ref(rtdb, `users/${uid}`), (current) => {
+      if (!current || typeof current !== 'object') return current;
+      const d = current as Record<string, unknown>;
+      const existing = normalizeFavoriteEntries(d.favorites);
+      const alreadyExists = existing.some((f) => f.userId === target.userId);
+      nextFavorites = alreadyExists
+        ? existing.filter((f) => f.userId !== target.userId)
+        : normalizeFavoriteEntries([{ ...target, addedAt: Date.now() }, ...existing]);
+      return {
+        ...d,
+        favorites: nextFavorites,
+        rev: (Number(d.rev ?? 0) || 0) + 1,
+        updatedAt: rtdbServerTimestamp(),
+      };
+    });
+    return txRes.committed ? nextFavorites : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchRegisteredPlayersRtdb(
+  queryText: string,
+  excludeUserId?: string
+): Promise<UserProfile[]> {
+  if (!rtdb) return [];
+  const normalized = queryText.trim().replace(/^@+/, '').toLowerCase();
+  if (!normalized) return [];
+
+  try {
+    ensureRtdbServerTimeSync();
+    const [usersSnap, presenceSnap] = await Promise.all([
+      get(ref(rtdb, 'users')),
+      get(ref(rtdb, 'lobbyPresence')),
+    ]);
+    if (!usersSnap.exists()) return [];
+
+    const nowMs = getRtdbServerNow();
+    const freshOnlineIds = new Set<string>();
+    if (presenceSnap.exists()) {
+      for (const [pKey, pVal] of entriesFromSnapshot(presenceSnap.val())) {
+        const uid = String(pVal.userId ?? pKey);
+        const isOnline = Boolean(pVal.isOnline ?? pVal.online);
+        const isAdmin = Boolean(pVal.isAdmin);
+        const isBot = Boolean(pVal.isBot) || uid === 'bot_club' || uid === 'addis_club_bot';
+        const status = pVal.status === 'suspended' ? 'suspended' : 'active';
+        const lastActive = Number(pVal.lastActiveAtMs ?? pVal.updatedAt ?? 0);
+        if (
+          isOnline &&
+          !isAdmin &&
+          !isBot &&
+          status === 'active' &&
+          Number.isFinite(lastActive) &&
+          lastActive > 0 &&
+          nowMs - lastActive <= 90_000
+        ) {
+          freshOnlineIds.add(uid);
+        }
+      }
+    }
+
+    const results: UserProfile[] = [];
+    for (const [uid, raw] of entriesFromSnapshot(usersSnap.val())) {
+      if (uid === excludeUserId || uid === 'bot_club' || uid === 'addis_club_bot' || uid === 'usr_admin') {
+        continue;
+      }
+      if (Boolean(raw.isBot) || Boolean(raw.isAdmin)) continue;
+      const status = raw.status === 'suspended' ? 'suspended' : 'active';
+      if (status !== 'active') continue;
+
+      const displayName = String(raw.displayName ?? 'Player');
+      const handle = String(raw.handle ?? '@player');
+      const telegramUsername =
+        typeof raw.telegramUsername === 'string' && raw.telegramUsername.trim().length > 0
+          ? raw.telegramUsername.trim().replace(/^@+/, '')
+          : undefined;
+      const matches =
+        displayName.toLowerCase().includes(normalized) ||
+        handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
+        (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false);
+      if (!matches) continue;
+
+      results.push({
+        id: uid,
+        ...(raw.authProvider === 'telegram' || raw.authProvider === 'local' || raw.authProvider === 'google'
+          ? { authProvider: raw.authProvider }
+          : {}),
+        ...(typeof raw.telegramId === 'string' && raw.telegramId.trim()
+          ? { telegramId: raw.telegramId.trim() }
+          : {}),
+        ...(telegramUsername ? { telegramUsername } : {}),
+        displayName,
+        handle,
+        isAdmin: false,
+        balanceETB: Number(raw.balanceETB ?? 0),
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: freshOnlineIds.has(uid),
+        currentTier: Number(raw.currentTier ?? 100) || 100,
+        status: 'active',
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: {
+          totalGames: 0,
+          wins: 0,
+          losses: 0,
+          winPercentage: 0,
+        },
+      });
+    }
+
+    return results
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.displayName.localeCompare(b.displayName);
+      })
+      .slice(0, 25);
+  } catch {
+    return [];
   }
 }

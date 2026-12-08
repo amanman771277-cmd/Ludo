@@ -10,6 +10,7 @@ import {
 import { calculateMatchEconomics, getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import {
   mergeMatchHistories,
+  normalizeFavoriteEntries,
   reconcileUserProfileProgress,
 } from '../src/shared/matchHistory.ts';
 import type {
@@ -17,6 +18,7 @@ import type {
   ChallengeInvite,
   DepositAuditLogEntry,
   DepositRecord,
+  FavoritePlayerEntry,
   LedgerEntry,
   MatchState,
   PlayerSeatColor,
@@ -71,6 +73,7 @@ export class ClubStore {
   recentMatches: AdminDashboardPayload['recentMatches'] = [];
   private lockedMatchUserKeys = new Set<string>();
   private settledMatchUserKeys = new Set<string>();
+  private lastUserActivityAt = new Map<string, number>();
 
   totalCommissionEarnedETB = 0;
   completedMatchesCount = 0;
@@ -588,6 +591,7 @@ export class ClubStore {
     });
 
     this.scheduleSnapshotSave();
+    this.markUserOnline(id, true);
     const authToken = this.issueSessionToken(id);
     return { user: profile, authToken };
   }
@@ -613,7 +617,7 @@ export class ClubStore {
       throw Object.assign(new Error('This account has been suspended.'), { statusCode: 403 });
     }
 
-    user.online = true;
+    this.markUserOnline(user.id, true);
     const authToken = this.issueSessionToken(user.id);
     const isAdmin = Boolean(user.isAdmin && normalizedPhone === this.adminPhone);
     const adminToken = isAdmin ? this.issueAdminToken() : undefined;
@@ -751,16 +755,58 @@ export class ClubStore {
     }
   }
 
-  getOnlinePlayersForTier(tier: number, excludeUserId?: string): UserProfile[] {
+  markUserOnline(userId: string, online: boolean) {
+    const user = this.users.get(userId);
+    if (online) {
+      this.lastUserActivityAt.set(userId, Date.now());
+      if (user) {
+        user.online = !user.isAdmin && !user.isBot && user.status === 'active';
+      }
+    } else {
+      this.lastUserActivityAt.delete(userId);
+      if (user) {
+        user.online = false;
+      }
+    }
+  }
+
+  isUserActivelyOnline(
+    user: UserProfile,
+    hasActiveSocketFn?: (uid: string) => boolean
+  ): boolean {
+    if (!user || user.isBot || user.isAdmin || user.status !== 'active') return false;
+    if (hasActiveSocketFn?.(user.id)) return true;
+    const lastActive = this.lastUserActivityAt.get(user.id) ?? 0;
+    return Boolean(user.online && lastActive > 0 && Date.now() - lastActive <= 90_000);
+  }
+
+  getOnlinePlayersForTier(
+    tier: number,
+    excludeUserId?: string,
+    hasActiveSocketFn?: (uid: string) => boolean
+  ): UserProfile[] {
     return Array.from(this.users.values()).filter(
       (u) =>
-        !u.isBot &&
-        u.online &&
-        u.status === 'active' &&
-        !u.isAdmin &&
+        this.isUserActivelyOnline(u, hasActiveSocketFn) &&
         u.id !== excludeUserId &&
         u.currentTier === tier
     );
+  }
+
+  toggleFavoritePlayer(userId: string, target: FavoritePlayerEntry): FavoritePlayerEntry[] {
+    const user = this.users.get(userId);
+    if (!user || !target.userId || target.userId === userId) {
+      return user?.favorites ?? [];
+    }
+    const current = normalizeFavoriteEntries(user.favorites);
+    const exists = current.some((f) => f.userId === target.userId);
+    const nextFavorites = exists
+      ? current.filter((f) => f.userId !== target.userId)
+      : normalizeFavoriteEntries([{ ...target, addedAt: Date.now() }, ...current]);
+    user.favorites = nextFavorites;
+    this.bumpUserRev(user);
+    this.scheduleSnapshotSave();
+    return nextFavorites;
   }
 
   getUserLedger(userId: string): LedgerEntry[] {
@@ -925,8 +971,13 @@ export class ClubStore {
     return verified?.role === 'admin';
   }
 
-  getAdminDashboard(): AdminDashboardPayload {
-    const allUsers = Array.from(this.users.values()).filter((u) => !u.isBot && !u.isAdmin);
+  getAdminDashboard(hasActiveSocketFn?: (uid: string) => boolean): AdminDashboardPayload {
+    const allUsers = Array.from(this.users.values())
+      .filter((u) => !u.isBot && !u.isAdmin)
+      .map((u) => ({
+        ...u,
+        online: this.isUserActivelyOnline(u, hasActiveSocketFn),
+      }));
     const totalApprovedDepositsETB = this.deposits
       .filter((d) => d.status === 'Verified')
       .reduce((acc, d) => acc + d.requestedAmountETB, 0);
@@ -1145,6 +1196,7 @@ export class ClubStore {
       this.ledger.sort((a, b) => b.createdAt - a.createdAt);
     }
 
+    this.markUserOnline(telegramId, !isTelegramAdmin && profile.status === 'active');
     this.flushSnapshotSync();
     const authToken = this.issueSessionToken(telegramId);
     const adminToken = isTelegramAdmin ? this.issueAdminToken() : undefined;
@@ -1220,6 +1272,7 @@ export class ClubStore {
         };
 
     this.users.set(synced.id, synced);
+    this.markUserOnline(synced.id, !verifiedAdminFlag && synced.status === 'active');
     this.bumpUserRev(synced);
     if (synced.phoneNumber && verifiedAdminFlag) {
       const normalized = this.normalizePhone(synced.phoneNumber);
@@ -1821,6 +1874,7 @@ export class ClubStore {
               matchId: match.id,
               stakeETB: match.stakeETB,
               stake: match.stakeETB,
+              ...(loserSeat.userId && !loserSeat.isBot ? { opponentUserId: loserSeat.userId } : {}),
               opponentName: loserSeat.displayName,
               opponent: loserSeat.displayName,
               result: 'win' as const,
@@ -1884,6 +1938,7 @@ export class ClubStore {
               matchId: match.id,
               stakeETB: match.stakeETB,
               stake: match.stakeETB,
+              ...(winnerSeat.userId && !winnerSeat.isBot ? { opponentUserId: winnerSeat.userId } : {}),
               opponentName: winnerSeat.displayName,
               opponent: winnerSeat.displayName,
               result: 'loss' as const,

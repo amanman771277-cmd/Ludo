@@ -38,6 +38,7 @@ import type {
   AdminDashboardPayload,
   ChallengeInvite,
   DepositRecord,
+  FavoritePlayerEntry,
   LedgerEntry,
   MatchState,
   PayoutAccountSettings,
@@ -48,6 +49,7 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
+import { normalizeFavoriteEntries } from '../shared/matchHistory';
 import {
   computeMatchStats,
   DEFAULT_SYSTEM_CONFIG,
@@ -1209,6 +1211,7 @@ export async function syncMatchSettlementInFirestore(input: {
   payoutETB: number;
   commissionETB: number;
   commissionRate?: number;
+  opponentUserId?: string;
   opponentName: string;
   winnerName: string;
   winnerColor: PlayerSeatColor;
@@ -1285,6 +1288,7 @@ export async function syncMatchSettlementInFirestore(input: {
           matchId: input.matchId,
           stakeETB: input.stakeETB,
           stake: input.stakeETB,
+          ...(input.opponentUserId ? { opponentUserId: input.opponentUserId } : {}),
           opponentName: input.opponentName,
           opponent: input.opponentName,
           result,
@@ -2201,4 +2205,45 @@ export async function validateChallengeParticipantRealtime(
     return rtdbService.validateChallengeParticipantRtdb(uid, stakeETB);
   }
   return { ok: true };
+}
+
+export async function toggleFavoritePlayerRealtime(
+  uid: string,
+  target: FavoritePlayerEntry
+): Promise<FavoritePlayerEntry[] | null> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.toggleFavoritePlayerRtdb(uid, target);
+  }
+  if (!db || !uid || !target.userId || uid === target.userId) return null;
+  try {
+    let nextFavorites: FavoritePlayerEntry[] | null = null;
+    await runTransaction(db, async (tx) => {
+      const userRef = doc(db!, 'users', uid);
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) return;
+      const d = snap.data() as Record<string, unknown>;
+      const existing = normalizeFavoriteEntries(d.favorites);
+      const exists = existing.some((f) => f.userId === target.userId);
+      nextFavorites = exists
+        ? existing.filter((f) => f.userId !== target.userId)
+        : normalizeFavoriteEntries([{ ...target, addedAt: Date.now() }, ...existing]);
+      tx.update(userRef, {
+        favorites: nextFavorites,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    return nextFavorites;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchRegisteredPlayersRealtime(
+  queryText: string,
+  excludeUserId?: string
+): Promise<UserProfile[]> {
+  if (databaseBackend === 'rtdb') {
+    return rtdbService.searchRegisteredPlayersRtdb(queryText, excludeUserId);
+  }
+  return [];
 }

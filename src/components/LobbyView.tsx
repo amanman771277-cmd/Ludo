@@ -1,32 +1,64 @@
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
   Lock,
   LogIn,
+  Search,
   Send,
+  Star,
   Swords,
   UserCheck,
   UserPlus,
   Wallet,
+  X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
-import type { SystemConfig, UserProfile } from '../shared/types';
+import type { FavoritePlayerEntry, SystemConfig, UserProfile } from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
 import { toSafeArray } from '../services/dbMappers';
 import { calculateMatchEconomics, getCommissionPercent } from '../shared/feeCalculator';
+
+export interface FavoritePlayerTarget {
+  userId: string;
+  displayName: string;
+  handle: string;
+  telegramUsername?: string;
+}
 
 interface LobbyViewProps {
   user: UserProfile | null;
   publicTier: number;
   config: SystemConfig;
   onlineInTier: UserProfile[];
+  allOnlinePlayers?: UserProfile[];
   tierCounts: Record<number, number>;
   sentChallengeIds: Set<string>;
+  favoriteIds?: Set<string>;
   onSelectTier: (tier: number) => void;
   onOpenAuth: (mode?: AuthModalMode) => void;
   onSendChallenge: (toUserId: string, stakeETB: number) => void;
   onPlayBot: (stakeETB: number) => void;
   onOpenWalletDeposit: () => void;
+  onToggleFavorite?: (target: FavoritePlayerTarget) => void;
+  onSearchPlayers?: (query: string) => Promise<UserProfile[]>;
+}
+
+function isRealActiveHuman(p: UserProfile | null | undefined, currentUserId?: string): p is UserProfile {
+  if (!p) return false;
+  if (
+    p.isBot ||
+    p.isAdmin ||
+    p.id === 'bot_club' ||
+    p.id === 'addis_club_bot' ||
+    p.id === 'usr_admin' ||
+    p.handle?.toLowerCase() === '@club_sparring' ||
+    p.status === 'suspended'
+  ) {
+    return false;
+  }
+  if (currentUserId && p.id === currentUserId) return false;
+  return true;
 }
 
 export function LobbyView({
@@ -34,25 +66,119 @@ export function LobbyView({
   publicTier,
   config,
   onlineInTier,
+  allOnlinePlayers = [],
   tierCounts,
   sentChallengeIds,
+  favoriteIds,
   onSelectTier,
   onOpenAuth,
   onSendChallenge,
   onPlayBot,
   onOpenWalletDeposit,
+  onToggleFavorite,
+  onSearchPlayers,
 }: LobbyViewProps) {
   const { copy } = useI18n();
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<UserProfile[]>([]);
+  const [searching, setSearching] = useState(false);
+
   const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
-  const safeOnlineInTier = toSafeArray<UserProfile>(onlineInTier).filter(
-    (p) =>
-      !p.isBot &&
-      !p.isAdmin &&
-      p.id !== 'bot_club' &&
-      p.id !== 'addis_club_bot' &&
-      p.handle?.toLowerCase() !== '@club_sparring' &&
-      (!user || p.id !== user.id)
+  const safeOnlineInTier = useMemo(
+    () =>
+      toSafeArray<UserProfile>(onlineInTier).filter(
+        (p) => isRealActiveHuman(p, user?.id) && p.online !== false
+      ),
+    [onlineInTier, user?.id]
   );
+
+  const onlineById = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const p of toSafeArray<UserProfile>(allOnlinePlayers)) {
+      if (isRealActiveHuman(p, user?.id) && p.online === true) {
+        map.set(p.id, p);
+      }
+    }
+    for (const p of safeOnlineInTier) {
+      if (p.online === true) {
+        map.set(p.id, p);
+      }
+    }
+    return map;
+  }, [allOnlinePlayers, safeOnlineInTier, user?.id]);
+
+  const safeFavorites = useMemo(
+    () =>
+      toSafeArray<FavoritePlayerEntry>(user?.favorites).filter(
+        (f) => f && f.userId && f.userId !== user?.id && f.userId !== 'bot_club'
+      ),
+    [user?.favorites, user?.id]
+  );
+
+  const derivedFavoriteIds = useMemo(() => {
+    if (favoriteIds instanceof Set) return favoriteIds;
+    return new Set(safeFavorites.map((f) => f.userId));
+  }, [favoriteIds, safeFavorites]);
+
+  useEffect(() => {
+    const clean = searchQuery.trim();
+    if (!clean) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+
+    const norm = clean.replace(/^@+/, '').toLowerCase();
+    const immediateLocal = Array.from(onlineById.values()).filter(
+      (p) =>
+        p.displayName.toLowerCase().includes(norm) ||
+        p.handle.replace(/^@+/, '').toLowerCase().includes(norm) ||
+        (p.telegramUsername ? p.telegramUsername.toLowerCase().includes(norm) : false)
+    );
+    setSearchResults(immediateLocal);
+
+    if (!onSearchPlayers) return;
+    let cancelled = false;
+    setSearching(true);
+    const timer = setTimeout(() => {
+      void onSearchPlayers(clean)
+        .then((remote) => {
+          if (cancelled) return;
+          const merged = new Map<string, UserProfile>();
+          for (const item of toSafeArray<UserProfile>(remote)) {
+            if (!isRealActiveHuman(item, user?.id)) continue;
+            const liveOverlay = onlineById.get(item.id);
+            merged.set(item.id, {
+              ...item,
+              online: Boolean(liveOverlay || item.online === true),
+              ...(liveOverlay ? { balanceETB: liveOverlay.balanceETB, currentTier: liveOverlay.currentTier } : {}),
+            });
+          }
+          for (const localItem of immediateLocal) {
+            if (!merged.has(localItem.id)) {
+              merged.set(localItem.id, localItem);
+            }
+          }
+          const sorted = Array.from(merged.values()).sort((a, b) => {
+            if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+            return a.displayName.localeCompare(b.displayName);
+          });
+          setSearchResults(sorted);
+        })
+        .catch(() => {
+          // Keep immediate local matches on transient network error
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, onlineById, onSearchPlayers, user?.id]);
+
   const safeTierCounts = tierCounts && typeof tierCounts === 'object' ? tierCounts : {};
   const safeSentChallengeIds =
     sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
@@ -66,9 +192,22 @@ export function LobbyView({
     ? Math.max(0, Math.round((activeTier - user.balanceETB) * 100) / 100)
     : 0;
 
+  const isSearchActive = searchQuery.trim().length > 0;
+
+  const formatSecondaryHandle = (handle: string, telegramUsername?: string) => {
+    const cleanHandle = handle?.trim() || '@player';
+    if (telegramUsername) {
+      const cleanTg = `@${telegramUsername.replace(/^@+/, '')}`;
+      if (cleanTg.toLowerCase() !== cleanHandle.toLowerCase()) {
+        return `${cleanTg} · ${cleanHandle}`;
+      }
+      return cleanTg;
+    }
+    return cleanHandle;
+  };
+
   return (
     <section className="mx-auto max-w-[1380px] space-y-6 sm:space-y-8 px-4 sm:px-6 py-6 sm:py-8">
-
       <div className="relative overflow-hidden rounded-2xl border border-[#D4AF37]/25 bg-[#111D17]">
         <img
           src="/src/assets/images/lounge_emerald_felt_1795462615902.jpg"
@@ -201,6 +340,142 @@ export function LobbyView({
         </div>
       </div>
 
+      {user && (
+        <div
+          data-testid="lobby-favorites-section"
+          className="rounded-2xl border border-[#D4AF37]/20 bg-[#13201A] p-4 sm:p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Star className="h-4 w-4 fill-[#D4AF37] text-[#D4AF37]" />
+              <h2 className="font-display text-base font-semibold text-[#F3F6F4]">
+                {copy.lobby.favoritesTitle}
+              </h2>
+              {safeFavorites.length > 0 && (
+                <span className="font-mono text-xs text-[#8E9F96] tabular-nums">
+                  ({safeFavorites.length})
+                </span>
+              )}
+            </div>
+          </div>
+
+          {safeFavorites.length === 0 ? (
+            <p className="mt-2 text-xs text-[#8E9F96]">{copy.lobby.favoritesEmptyHint}</p>
+          ) : (
+            <div className="mt-3.5 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+              {safeFavorites.map((fav) => {
+                const livePlayer = onlineById.get(fav.userId);
+                const isOnline = Boolean(livePlayer);
+                const alreadySent = safeSentChallengeIds.has(fav.userId);
+                const oppCanAfford = livePlayer ? livePlayer.balanceETB >= activeTier : true;
+                const challengeDisabled =
+                  !isOnline || insufficientBalance || !oppCanAfford || alreadySent;
+
+                return (
+                  <div
+                    key={fav.userId}
+                    data-testid={`favorite-card-${fav.userId}`}
+                    className={`flex items-center justify-between gap-3 rounded-xl border p-3.5 ${
+                      isOnline
+                        ? 'border-[#4ADE80]/30 bg-[#0E1814]'
+                        : 'border-white/10 bg-[#0E1814]/65'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          aria-hidden="true"
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                            isOnline ? 'bg-[#4ADE80]' : 'bg-[#64748B]'
+                          }`}
+                        />
+                        <p className="truncate font-display text-sm font-semibold text-[#F3F6F4]">
+                          {livePlayer?.displayName ?? fav.displayName}
+                        </p>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="truncate text-[#8E9F96]">
+                          {formatSecondaryHandle(
+                            livePlayer?.handle ?? fav.handle,
+                            livePlayer?.telegramUsername ?? fav.telegramUsername
+                          )}
+                        </span>
+                        <span
+                          className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            isOnline
+                              ? 'bg-[#4ADE80]/15 text-[#4ADE80]'
+                              : 'bg-white/5 text-[#8E9F96]'
+                          }`}
+                        >
+                          {isOnline ? copy.lobby.onlineBadge : copy.lobby.offlineBadge}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isOnline && (
+                        <button
+                          type="button"
+                          disabled={challengeDisabled}
+                          title={
+                            insufficientBalance
+                              ? `${copy.lobby.insufficientBalance} (${user.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
+                              : !oppCanAfford
+                                ? copy.lobby.opponentBelowTier
+                                : undefined
+                          }
+                          onClick={() => onSendChallenge(fav.userId, activeTier)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                            alreadySent
+                              ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                              : challengeDisabled
+                                ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                                : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                          }`}
+                        >
+                          {alreadySent ? (
+                            <>
+                              <Send className="h-3.5 w-3.5" />
+                              {copy.lobby.requestSent}
+                            </>
+                          ) : (
+                            <>
+                              <Swords className="h-3.5 w-3.5" />
+                              {copy.lobby.playRequest}
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      {onToggleFavorite && (
+                        <button
+                          type="button"
+                          aria-label={copy.lobby.favoriteRemove}
+                          title={copy.lobby.favoriteRemove}
+                          onClick={() =>
+                            onToggleFavorite({
+                              userId: fav.userId,
+                              displayName: livePlayer?.displayName ?? fav.displayName,
+                              handle: livePlayer?.handle ?? fav.handle,
+                              ...(livePlayer?.telegramUsername || fav.telegramUsername
+                                ? { telegramUsername: livePlayer?.telegramUsername ?? fav.telegramUsername }
+                                : {}),
+                            })
+                          }
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#D4AF37]/35 bg-[#D4AF37]/10 text-[#D4AF37] hover:bg-[#D4AF37]/20 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Star className="h-3.5 w-3.5 fill-[#D4AF37]" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="rounded-2xl border border-white/10 bg-[#13201A] p-4 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
           <div>
@@ -242,6 +517,32 @@ export function LobbyView({
           </div>
         </div>
 
+        {/* Player Search Bar directly above Online Players */}
+        <div className="mt-4 flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8E9F96]" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={copy.lobby.searchPlayersPlaceholder}
+              aria-label={copy.lobby.searchPlayersPlaceholder}
+              data-testid="lobby-player-search-input"
+              className="w-full rounded-xl border border-white/15 bg-[#0E1814] py-2.5 pl-9 pr-9 text-sm text-[#F3F6F4] placeholder:text-[#73857C] focus:border-[#D4AF37] focus:outline-none"
+            />
+            {isSearchActive && (
+              <button
+                type="button"
+                aria-label={copy.lobby.clearSearch}
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-[#8E9F96] hover:bg-white/10 hover:text-[#F3F6F4] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
         {user && insufficientBalance && (
           <div
             role="alert"
@@ -279,7 +580,143 @@ export function LobbyView({
           </div>
         )}
 
-        {safeOnlineInTier.length === 0 ? (
+        {isSearchActive ? (
+          <div className="mt-5 space-y-3" data-testid="lobby-search-results">
+            <div className="flex items-center justify-between text-xs text-[#A3B3AA]">
+              <span>
+                {copy.lobby.searchResultsTitle} ({searchResults.length})
+              </span>
+              {searching && <span className="font-mono">{copy.lobby.searchingPlayers}</span>}
+            </div>
+
+            {searchResults.length === 0 ? (
+              <div className="py-8 text-center text-sm text-[#8E9F96]">
+                {searching
+                  ? copy.lobby.searchingPlayers
+                  : `${copy.lobby.noSearchMatches} "${searchQuery.trim()}"`}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                {searchResults.map((player) => {
+                  const isOnline = Boolean(player.online);
+                  const alreadySent = safeSentChallengeIds.has(player.id);
+                  const oppCanAfford = player.balanceETB >= activeTier;
+                  const disabled =
+                    !isOnline || (user ? insufficientBalance || !oppCanAfford || alreadySent : false);
+                  const isFavorite = derivedFavoriteIds.has(player.id);
+
+                  return (
+                    <div
+                      key={player.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-[#0E1814] p-4 ${
+                        isOnline ? 'border-[#4ADE80]/30' : 'border-white/10 opacity-85'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            aria-hidden="true"
+                            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                              isOnline ? 'bg-[#4ADE80]' : 'bg-[#64748B]'
+                            }`}
+                          />
+                          <p className="truncate font-display text-sm font-semibold text-[#F3F6F4]">
+                            {player.displayName}
+                          </p>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs">
+                          <span className="truncate text-[#8E9F96]">
+                            {formatSecondaryHandle(player.handle, player.telegramUsername)}
+                          </span>
+                          <span
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              isOnline
+                                ? 'bg-[#4ADE80]/15 text-[#4ADE80]'
+                                : 'bg-white/5 text-[#8E9F96]'
+                            }`}
+                          >
+                            {isOnline ? copy.lobby.onlineBadge : copy.lobby.offlineBadge}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isOnline && (
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            title={
+                              insufficientBalance
+                                ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
+                                : !oppCanAfford
+                                  ? copy.lobby.opponentBelowTier
+                                  : undefined
+                            }
+                            onClick={() => {
+                              if (!user) {
+                                onOpenAuth('login');
+                                return;
+                              }
+                              onSendChallenge(player.id, activeTier);
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                              alreadySent
+                                ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                                : disabled
+                                  ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                                  : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                            }`}
+                          >
+                            {alreadySent ? (
+                              <>
+                                <Send className="h-3.5 w-3.5" />
+                                {copy.lobby.requestSent}
+                              </>
+                            ) : (
+                              <>
+                                <Swords className="h-3.5 w-3.5" />
+                                {copy.lobby.playRequest}
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {onToggleFavorite && (
+                          <button
+                            type="button"
+                            aria-label={isFavorite ? copy.lobby.favoriteRemove : copy.lobby.favoriteAdd}
+                            title={isFavorite ? copy.lobby.favoriteRemove : copy.lobby.favoriteAdd}
+                            onClick={() => {
+                              if (!user) {
+                                onOpenAuth('login');
+                                return;
+                              }
+                              onToggleFavorite({
+                                userId: player.id,
+                                displayName: player.displayName,
+                                handle: player.handle,
+                                ...(player.telegramUsername
+                                  ? { telegramUsername: player.telegramUsername }
+                                  : {}),
+                              });
+                            }}
+                            className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                              isFavorite
+                                ? 'border-[#D4AF37]/45 bg-[#D4AF37]/15 text-[#D4AF37]'
+                                : 'border-white/15 bg-white/5 text-[#8E9F96] hover:border-[#D4AF37]/40 hover:text-[#D4AF37]'
+                            }`}
+                          >
+                            <Star className={`h-3.5 w-3.5 ${isFavorite ? 'fill-[#D4AF37]' : ''}`} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : safeOnlineInTier.length === 0 ? (
           <div className="py-10 text-center text-sm text-[#8E9F96]">
             {copy.lobby.emptyTierPrefix} {activeTier.toLocaleString()} ETB{' '}
             {copy.lobby.emptyTierSuffix}
@@ -290,6 +727,7 @@ export function LobbyView({
               const alreadySent = safeSentChallengeIds.has(opponent.id);
               const oppCanAfford = opponent.balanceETB >= activeTier;
               const disabled = user ? insufficientBalance || !oppCanAfford || alreadySent : false;
+              const isFavorite = derivedFavoriteIds.has(opponent.id);
 
               return (
                 <div
@@ -305,13 +743,47 @@ export function LobbyView({
                         {opponent.displayName}
                       </p>
                     </div>
-                    <p className="mt-1 truncate font-mono text-xs text-[#8E9F96] tabular-nums">
-                      {opponent.handle} · {opponent.wins} {copy.lobby.winsWord} ·{' '}
-                      {opponent.balanceETB.toLocaleString()} ETB
-                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs text-[#8E9F96] tabular-nums">
+                      <span className="truncate">
+                        {formatSecondaryHandle(opponent.handle, opponent.telegramUsername)}
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded bg-[#4ADE80]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#4ADE80]">
+                        <span className="h-1.5 w-1.5 rounded-full bg-[#4ADE80]" />
+                        {copy.lobby.onlineBadge}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onToggleFavorite && (
+                      <button
+                        type="button"
+                        aria-label={isFavorite ? copy.lobby.favoriteRemove : copy.lobby.favoriteAdd}
+                        title={isFavorite ? copy.lobby.favoriteRemove : copy.lobby.favoriteAdd}
+                        onClick={() => {
+                          if (!user) {
+                            onOpenAuth('login');
+                            return;
+                          }
+                          onToggleFavorite({
+                            userId: opponent.id,
+                            displayName: opponent.displayName,
+                            handle: opponent.handle,
+                            ...(opponent.telegramUsername
+                              ? { telegramUsername: opponent.telegramUsername }
+                              : {}),
+                          });
+                        }}
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors cursor-pointer shrink-0 ${
+                          isFavorite
+                            ? 'border-[#D4AF37]/45 bg-[#D4AF37]/15 text-[#D4AF37]'
+                            : 'border-white/15 bg-white/5 text-[#8E9F96] hover:border-[#D4AF37]/40 hover:text-[#D4AF37]'
+                        }`}
+                      >
+                        <Star className={`h-3.5 w-3.5 ${isFavorite ? 'fill-[#D4AF37]' : ''}`} />
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       disabled={disabled}

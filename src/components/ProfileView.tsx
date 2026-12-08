@@ -8,6 +8,13 @@ import { PayoutAccountsPanel } from './PayoutAccountsPanel';
 interface ProfileViewProps {
   user: UserProfile | null;
   authToken: string | null;
+  favoriteIds?: Set<string>;
+  onToggleFavorite?: (target: {
+    userId: string;
+    displayName: string;
+    handle: string;
+    telegramUsername?: string;
+  }) => void;
   onUpdateProfileName: (name: string) => void;
   onUserUpdated: (user: UserProfile) => void;
   onLogout: () => void;
@@ -18,6 +25,8 @@ interface ProfileViewProps {
 export function ProfileView({
   user,
   authToken,
+  favoriteIds,
+  onToggleFavorite,
   onUpdateProfileName,
   onUserUpdated,
   onLogout,
@@ -157,7 +166,13 @@ export function ProfileView({
 
       <PayoutAccountsPanel user={user} authToken={authToken} onUserUpdated={onUserUpdated} />
 
-      <MatchStats user={user} authToken={authToken} variant="full" />
+      <MatchStats
+        user={user}
+        authToken={authToken}
+        variant="full"
+        favoriteIds={favoriteIds}
+        onToggleFavorite={onToggleFavorite}
+      />
     </section>
   );
 }

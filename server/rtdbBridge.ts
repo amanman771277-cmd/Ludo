@@ -13,10 +13,12 @@ import { getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import {
   computeMatchStatsShared,
   mergeMatchHistories,
+  normalizeFavoriteEntries,
 } from '../src/shared/matchHistory.ts';
 import type {
   DepositAuditLogEntry,
   DepositRecord,
+  FavoritePlayerEntry,
   LedgerEntry,
   PlayerSeatColor,
   SmsLogRecord,
@@ -2259,7 +2261,7 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
         : typeof data.lastDepositAt === 'number'
           ? data.lastDepositAt
           : null,
-    online: data.online !== false,
+    online: data.online === true,
     currentTier: Number(data.currentTier ?? 100) || 100,
     status: data.status === 'suspended' ? 'suspended' : 'active',
     wins,
@@ -2267,6 +2269,7 @@ function mapRtdbRecordToUserProfile(uid: string, data: Record<string, unknown>):
     matchesPlayed,
     matchStats,
     matchHistory,
+    favorites: normalizeFavoriteEntries(data.favorites),
     ...(data.payoutSettings && typeof data.payoutSettings === 'object'
       ? { payoutSettings: data.payoutSettings as UserProfile['payoutSettings'] }
       : {}),
@@ -2660,6 +2663,9 @@ export async function syncServerUserStateToRtdb(
     [`users/${user.id}/matchesPlayed`]: user.matchesPlayed,
     [`users/${user.id}/matchStats`]: user.matchStats,
     [`users/${user.id}/matchHistory`]: mergeMatchHistories(user.matchHistory),
+    ...(Array.isArray(user.favorites)
+      ? { [`users/${user.id}/favorites`]: normalizeFavoriteEntries(user.favorites) }
+      : {}),
     ...(typeof user.rev === 'number' ? { [`users/${user.id}/rev`]: user.rev } : {}),
     ...(user.payoutSettings ? { [`users/${user.id}/payoutSettings`]: user.payoutSettings } : {}),
     [`users/${user.id}/updatedAt`]: nowMs,
@@ -2904,21 +2910,54 @@ export async function fetchAdminCollectionsFromRtdb(): Promise<{
   smsLogs: SmsLogRecord[];
 } | null> {
   if (!isRtdbBridgeReady()) return null;
-  const [usersRes, depositsRes, withdrawalsRes, smsLogsRes] = await Promise.all([
+  const [usersRes, depositsRes, withdrawalsRes, smsLogsRes, presenceRes] = await Promise.all([
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('users'),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('deposits'),
     rtdbGetWithEtag<Record<string, Record<string, unknown>>>('withdrawals'),
     rtdbQueryLimitToLast<Record<string, Record<string, unknown>>>('smsLogs', 80),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('lobbyPresence'),
   ]);
   if (!usersRes.ok && !depositsRes.ok && !withdrawalsRes.ok && !smsLogsRes.ok) {
     return null;
+  }
+
+  const nowMs = Date.now();
+  const PRESENCE_TTL_MS = 90_000;
+  const freshOnlineIds = new Set<string>();
+  if (presenceRes.ok && presenceRes.data) {
+    for (const [pKey, pVal] of Object.entries(presenceRes.data)) {
+      if (!pVal || typeof pVal !== 'object') continue;
+      const uid = String(pVal.userId ?? pKey);
+      const isOnline = Boolean(pVal.isOnline ?? pVal.online);
+      const isAdmin = Boolean(pVal.isAdmin);
+      const isBot = Boolean(pVal.isBot) || uid === 'bot_club' || uid === 'addis_club_bot';
+      const status = pVal.status === 'suspended' ? 'suspended' : 'active';
+      const lastActiveMs = Number(pVal.lastActiveAtMs ?? pVal.updatedAt ?? 0);
+      if (
+        isOnline &&
+        !isAdmin &&
+        !isBot &&
+        status === 'active' &&
+        Number.isFinite(lastActiveMs) &&
+        lastActiveMs > 0 &&
+        nowMs - lastActiveMs <= PRESENCE_TTL_MS
+      ) {
+        freshOnlineIds.add(uid);
+      }
+    }
   }
 
   const users: UserProfile[] =
     usersRes.ok && usersRes.data
       ? Object.entries(usersRes.data)
           .filter(([, raw]) => raw && typeof raw === 'object')
-          .map(([uid, raw]) => mapRtdbRecordToUserProfile(uid, raw))
+          .map(([uid, raw]) => {
+            const mapped = mapRtdbRecordToUserProfile(uid, raw);
+            return {
+              ...mapped,
+              online: freshOnlineIds.has(uid),
+            };
+          })
       : [];
   const deposits: DepositRecord[] =
     depositsRes.ok && depositsRes.data
@@ -3128,6 +3167,7 @@ export async function settleMatchAtomicallyInRtdb(input: {
   payoutETB: number;
   commissionETB: number;
   commissionRate?: number;
+  opponentUserId?: string;
   opponentName: string;
   winnerName: string;
   winnerColor: PlayerSeatColor;
@@ -3249,6 +3289,7 @@ export async function settleMatchAtomicallyInRtdb(input: {
           matchId: input.matchId,
           stakeETB: input.stakeETB,
           stake: input.stakeETB,
+          ...(input.opponentUserId ? { opponentUserId: input.opponentUserId } : {}),
           opponentName: input.opponentName,
           opponent: input.opponentName,
           result,
@@ -3380,5 +3421,124 @@ export async function settleMatchAtomicallyInRtdb(input: {
     user: null,
     ledgerEntry: null,
   };
+}
+
+export async function toggleFavoritePlayerInRtdbServer(
+  uid: string,
+  target: FavoritePlayerEntry
+): Promise<FavoritePlayerEntry[] | null> {
+  if (!isRtdbBridgeReady() || !uid || !target.userId || uid === target.userId) return null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const userRes = await rtdbGetWithEtag<Record<string, unknown>>(`users/${uid}`);
+    if (!userRes.ok || !userRes.data) return null;
+    const current = normalizeFavoriteEntries(userRes.data.favorites);
+    const exists = current.some((f) => f.userId === target.userId);
+    const nextFavorites = exists
+      ? current.filter((f) => f.userId !== target.userId)
+      : normalizeFavoriteEntries([{ ...target, addedAt: Date.now() }, ...current]);
+    const nextRev = (Number(userRes.data.rev ?? 0) || 0) + 1;
+    const putRes = await rtdbPutIfMatch(
+      `users/${uid}`,
+      {
+        ...userRes.data,
+        favorites: nextFavorites,
+        rev: nextRev,
+        updatedAt: Date.now(),
+      },
+      userRes.etag
+    );
+    if (putRes.status === 412) continue;
+    if (!putRes.ok) return null;
+    return nextFavorites;
+  }
+  return null;
+}
+
+export async function searchPlayersInRtdbServer(
+  queryText: string,
+  excludeUserId?: string
+): Promise<Array<Pick<UserProfile, 'id' | 'displayName' | 'handle' | 'telegramUsername' | 'currentTier' | 'balanceETB' | 'online' | 'status'>>> {
+  if (!isRtdbBridgeReady()) return [];
+  const normalized = queryText.trim().replace(/^@+/, '').toLowerCase();
+  if (!normalized) return [];
+
+  const [usersRes, presenceRes] = await Promise.all([
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('users'),
+    rtdbGetWithEtag<Record<string, Record<string, unknown>>>('lobbyPresence'),
+  ]);
+  if (!usersRes.ok || !usersRes.data) return [];
+
+  const nowMs = Date.now();
+  const PRESENCE_TTL_MS = 90_000;
+  const freshOnlineIds = new Set<string>();
+  if (presenceRes.ok && presenceRes.data) {
+    for (const [pKey, pVal] of Object.entries(presenceRes.data)) {
+      if (!pVal || typeof pVal !== 'object') continue;
+      const uid = String(pVal.userId ?? pKey);
+      const isOnline = Boolean(pVal.isOnline ?? pVal.online);
+      const isAdmin = Boolean(pVal.isAdmin);
+      const isBot = Boolean(pVal.isBot) || uid === 'bot_club' || uid === 'addis_club_bot';
+      const status = pVal.status === 'suspended' ? 'suspended' : 'active';
+      const lastActiveMs = Number(pVal.lastActiveAtMs ?? pVal.updatedAt ?? 0);
+      if (
+        isOnline &&
+        !isAdmin &&
+        !isBot &&
+        status === 'active' &&
+        Number.isFinite(lastActiveMs) &&
+        lastActiveMs > 0 &&
+        nowMs - lastActiveMs <= PRESENCE_TTL_MS
+      ) {
+        freshOnlineIds.add(uid);
+      }
+    }
+  }
+
+  const results: Array<
+    Pick<
+      UserProfile,
+      'id' | 'displayName' | 'handle' | 'telegramUsername' | 'currentTier' | 'balanceETB' | 'online' | 'status'
+    >
+  > = [];
+
+  for (const [uid, raw] of Object.entries(usersRes.data)) {
+    if (!raw || typeof raw !== 'object') continue;
+    if (uid === excludeUserId || uid === 'bot_club' || uid === 'addis_club_bot' || uid === 'usr_admin') {
+      continue;
+    }
+    if (Boolean(raw.isBot) || Boolean(raw.isAdmin)) continue;
+    const status = raw.status === 'suspended' ? 'suspended' : 'active';
+    if (status !== 'active') continue;
+
+    const displayName = String(raw.displayName ?? 'Player');
+    const handle = String(raw.handle ?? '@player');
+    const telegramUsername =
+      typeof raw.telegramUsername === 'string' && raw.telegramUsername.trim().length > 0
+        ? raw.telegramUsername.trim().replace(/^@+/, '')
+        : undefined;
+    const matches =
+      displayName.toLowerCase().includes(normalized) ||
+      handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
+      (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false);
+    if (!matches) continue;
+
+    results.push({
+      id: uid,
+      displayName,
+      handle,
+      ...(telegramUsername ? { telegramUsername } : {}),
+      currentTier: Number(raw.currentTier ?? 100) || 100,
+      balanceETB: Number(raw.balanceETB ?? 0) || 0,
+      online: freshOnlineIds.has(uid),
+      status,
+    });
+  }
+
+  results.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  return results.slice(0, 25);
 }
 

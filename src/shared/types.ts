@@ -7,6 +7,7 @@ export interface UserMatchRecord {
   matchId?: string;
   stakeETB: number;
   stake?: number;
+  opponentUserId?: string;
   opponentName: string;
   opponent?: string;
   result: 'win' | 'loss';
@@ -17,6 +18,14 @@ export interface UserMatchRecord {
   endedAt: number;
   timestamp?: number;
   finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
+}
+
+export interface FavoritePlayerEntry {
+  userId: string;
+  displayName: string;
+  handle: string;
+  telegramUsername?: string;
+  addedAt: number;
 }
 
 export interface UserMatchStats {
@@ -63,6 +72,7 @@ export interface UserProfile {
   matchesPlayed: number;
   matchStats: UserMatchStats;
   matchHistory?: UserMatchRecord[];
+  favorites?: FavoritePlayerEntry[];
   payoutSettings?: PayoutAccountSettings;
   rev?: number;
 }

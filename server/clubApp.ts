@@ -25,9 +25,11 @@ import {
   reconcileDepositWithUnmatchedSmsInRtdb,
   reconcileDepositWithUserTokenInRtdb,
   registerAdminFirebaseIdToken,
+  searchPlayersInRtdbServer,
   settleMatchAtomicallyInRtdb,
   syncServerUserStateToRtdb,
   syncSystemConfigToRtdb,
+  toggleFavoritePlayerInRtdbServer,
   upsertAndLoadTelegramUserInRtdb,
   verifyFirebaseIdTokenWithLookup,
 } from './rtdbBridge.ts';
@@ -52,6 +54,7 @@ import { reconcileUserProfileProgress } from '../src/shared/matchHistory.ts';
 import type {
   ChallengeInvite,
   DepositRecord,
+  FavoritePlayerEntry,
   LedgerEntry,
   MatchState,
   PlayerSeatColor,
@@ -179,10 +182,7 @@ export function createClubServer(): ClubServerInstance {
     for (const tier of store.config.stakeTiers) {
       counts[tier] = Array.from(store.users.values()).filter(
         (u) =>
-          u.online &&
-          u.status === 'active' &&
-          !u.isBot &&
-          !u.isAdmin &&
+          store.isUserActivelyOnline(u, hasActiveUserSocket) &&
           u.currentTier === tier
       ).length;
     }
@@ -195,7 +195,11 @@ export function createClubServer(): ClubServerInstance {
       if (client.userId) {
         const user = store.users.get(client.userId);
         if (!user) continue;
-        const onlineInTier = store.getOnlinePlayersForTier(user.currentTier, user.id);
+        const onlineInTier = store.getOnlinePlayersForTier(
+          user.currentTier,
+          user.id,
+          hasActiveUserSocket
+        );
         sendWs(client.ws, 'lobby:state', {
           user,
           config: store.config,
@@ -204,7 +208,7 @@ export function createClubServer(): ClubServerInstance {
         });
       } else {
         const tier = client.publicTier ?? store.config.stakeTiers[0] ?? 100;
-        const onlineInTier = store.getOnlinePlayersForTier(tier);
+        const onlineInTier = store.getOnlinePlayersForTier(tier, undefined, hasActiveUserSocket);
         sendWs(client.ws, 'lobby:public', {
           config: store.config,
           onlineInTier,
@@ -215,7 +219,7 @@ export function createClubServer(): ClubServerInstance {
   };
 
   const broadcastAdminDashboard = () => {
-    const dashboard = store.getAdminDashboard();
+    const dashboard = store.getAdminDashboard(hasActiveUserSocket);
     for (const client of clients) {
       if (client.isAdmin) {
         sendWs(client.ws, 'admin:dashboard', dashboard);
@@ -374,10 +378,10 @@ export function createClubServer(): ClubServerInstance {
             }
           : {}),
       });
-      if (existing?.online) {
-        merged.online = true;
-      }
+      const isFreshOnline = Boolean(remoteUser.online || hasActiveUserSocket(remoteUser.id));
+      merged.online = isFreshOnline;
       store.users.set(merged.id, merged);
+      store.markUserOnline(merged.id, isFreshOnline);
     }
 
     for (const dep of remote.deposits) {
@@ -449,9 +453,24 @@ export function createClubServer(): ClubServerInstance {
     const winnerSeat = match.players[winnerColor];
     const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
     const loserSeat = match.players[loserColor];
-    const participants: Array<{ seat: typeof winnerSeat; oppName: string; won: boolean }> = [
-      { seat: winnerSeat, oppName: loserSeat.displayName, won: true },
-      { seat: loserSeat, oppName: winnerSeat.displayName, won: false },
+    const participants: Array<{
+      seat: typeof winnerSeat;
+      oppUserId?: string;
+      oppName: string;
+      won: boolean;
+    }> = [
+      {
+        seat: winnerSeat,
+        oppUserId: loserSeat.userId && !loserSeat.isBot ? loserSeat.userId : undefined,
+        oppName: loserSeat.displayName,
+        won: true,
+      },
+      {
+        seat: loserSeat,
+        oppUserId: winnerSeat.userId && !winnerSeat.isBot ? winnerSeat.userId : undefined,
+        oppName: winnerSeat.displayName,
+        won: false,
+      },
     ];
 
     for (const p of participants) {
@@ -469,6 +488,7 @@ export function createClubServer(): ClubServerInstance {
               payoutETB: p.won ? match.winnerPayoutETB : 0,
               commissionETB: match.commissionETB,
               commissionRate: match.commissionRate ?? store.config.commissionRate,
+              ...(p.oppUserId ? { opponentUserId: p.oppUserId } : {}),
               opponentName: p.oppName,
               winnerName: winnerSeat.displayName,
               winnerColor,
@@ -1141,7 +1161,7 @@ export function createClubServer(): ClubServerInstance {
       res.json({
         user: null,
         config: store.config,
-        onlineInTier: store.getOnlinePlayersForTier(tier),
+        onlineInTier: store.getOnlinePlayersForTier(tier, undefined, hasActiveUserSocket),
         tierCounts: getTierOnlineCounts(),
         ledger: [],
         deposits: [],
@@ -1187,7 +1207,7 @@ export function createClubServer(): ClubServerInstance {
                   isAdmin: isTelegramAdmin,
                 }
               : {}),
-            online: true,
+            online: !isTelegramAdmin && !currentInStore.isAdmin && currentInStore.status === 'active',
           };
           const reconciled = reconcileUserProfileProgress(currentInStore, refreshed);
           store.users.set(reconciled.id, reconciled);
@@ -1219,7 +1239,7 @@ export function createClubServer(): ClubServerInstance {
             res.json({
               user: null,
               config: store.config,
-              onlineInTier: store.getOnlinePlayersForTier(tier),
+              onlineInTier: store.getOnlinePlayersForTier(tier, undefined, hasActiveUserSocket),
               tierCounts: getTierOnlineCounts(),
               ledger: [],
               deposits: [],
@@ -1253,27 +1273,32 @@ export function createClubServer(): ClubServerInstance {
       };
     };
 
+    const canBeOnline = responseUser.status === 'active' && !responseUser.isAdmin;
     if (Number.isFinite(requestedTier) && store.config.stakeTiers.includes(requestedTier)) {
       if (responseUser.currentTier !== requestedTier) {
         responseUser.currentTier = requestedTier;
-        responseUser.online = true;
+        store.markUserOnline(responseUser.id, canBeOnline);
         store.scheduleSnapshotSave();
         if (isRtdbTrackedUser(responseUser)) {
           await patchUserFieldsInRtdb(
             responseUser.id,
-            { currentTier: requestedTier, online: true },
+            { currentTier: requestedTier, online: canBeOnline },
             buildBootstrapPresencePatch(responseUser)
           );
         }
         broadcastLobbyState();
+      } else {
+        store.markUserOnline(responseUser.id, canBeOnline);
       }
-    } else if (isRtdbTrackedUser(responseUser)) {
-      responseUser.online = true;
-      await patchUserFieldsInRtdb(
-        responseUser.id,
-        { online: true },
-        buildBootstrapPresencePatch(responseUser)
-      );
+    } else {
+      store.markUserOnline(responseUser.id, canBeOnline);
+      if (isRtdbTrackedUser(responseUser)) {
+        await patchUserFieldsInRtdb(
+          responseUser.id,
+          { online: canBeOnline },
+          buildBootstrapPresencePatch(responseUser)
+        );
+      }
     }
 
     const notifications = store.consumeUserNotices(responseUser.id);
@@ -1289,11 +1314,11 @@ export function createClubServer(): ClubServerInstance {
         ? {
             isAdmin: true,
             adminToken: tgAdminToken,
-            adminDashboard: store.getAdminDashboard(),
+            adminDashboard: store.getAdminDashboard(hasActiveUserSocket),
           }
         : {}),
       config: store.config,
-      onlineInTier: store.getOnlinePlayersForTier(tier, responseUser.id),
+      onlineInTier: store.getOnlinePlayersForTier(tier, responseUser.id, hasActiveUserSocket),
       tierCounts: getTierOnlineCounts(),
       ledger: store.getUserLedger(responseUser.id),
       deposits: store.getUserDeposits(responseUser.id),
@@ -1514,7 +1539,7 @@ export function createClubServer(): ClubServerInstance {
     if (user) {
       const sockets = userSockets.get(user.id);
       if (!sockets || sockets.size === 0) {
-        user.online = false;
+        store.markUserOnline(user.id, false);
         if (isRtdbTrackedUser(user)) {
           void patchUserFieldsInRtdb(user.id, { online: false }, { isOnline: false, online: false });
         }
@@ -1790,6 +1815,135 @@ export function createClubServer(): ClubServerInstance {
     res.json({ user, ...(walletCheckpoint ? { walletCheckpoint } : {}) });
   });
 
+  app.post('/api/users/favorites/toggle', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    const body = (req.body ?? {}) as {
+      targetUserId?: string;
+      displayName?: string;
+      handle?: string;
+      telegramUsername?: string;
+    };
+    const targetUserId = typeof body.targetUserId === 'string' ? body.targetUserId.trim().slice(0, 128) : '';
+    if (
+      !targetUserId ||
+      targetUserId === user.id ||
+      targetUserId === 'bot_club' ||
+      targetUserId === 'addis_club_bot' ||
+      targetUserId === 'usr_admin'
+    ) {
+      res.status(400).json({ error: 'Valid target player ID is required.' });
+      return;
+    }
+
+    const knownTarget = store.users.get(targetUserId);
+    const displayName =
+      (typeof body.displayName === 'string' && body.displayName.trim().slice(0, 60)) ||
+      knownTarget?.displayName ||
+      'Player';
+    const rawHandle =
+      (typeof body.handle === 'string' && body.handle.trim().slice(0, 40)) ||
+      knownTarget?.handle ||
+      '@player';
+    const handle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+    const rawTgUsername =
+      (typeof body.telegramUsername === 'string' && body.telegramUsername.trim().replace(/^@+/, '').slice(0, 32)) ||
+      knownTarget?.telegramUsername;
+
+    const entry: FavoritePlayerEntry = {
+      userId: targetUserId,
+      displayName,
+      handle,
+      ...(rawTgUsername ? { telegramUsername: rawTgUsername } : {}),
+      addedAt: Date.now(),
+    };
+
+    let favorites = store.toggleFavoritePlayer(user.id, entry);
+    if (isRtdbTrackedUser(user) && isRtdbBridgeReady()) {
+      const rtdbFavs = await toggleFavoritePlayerInRtdbServer(user.id, entry).catch(() => null);
+      if (rtdbFavs) {
+        user.favorites = rtdbFavs;
+        favorites = rtdbFavs;
+        store.scheduleSnapshotSave();
+      }
+    }
+
+    const walletCheckpoint = attachCheckpointHeader(res, user.id);
+    res.json({
+      user,
+      favorites,
+      ...(walletCheckpoint ? { walletCheckpoint } : {}),
+    });
+  });
+
+  app.get('/api/players/search', async (req, res) => {
+    const qRaw = typeof req.query.q === 'string' ? req.query.q : '';
+    const normalized = qRaw.trim().replace(/^@+/, '').toLowerCase();
+    if (!normalized) {
+      res.json({ players: [] });
+      return;
+    }
+
+    const token = extractBearerToken(req);
+    const checkpointToken = getRequestCheckpoint(req);
+    const caller = await resolveUserByToken(token, checkpointToken).catch(() => null);
+    const excludeUserId = caller?.id;
+
+    const merged = new Map<
+      string,
+      Pick<
+        UserProfile,
+        'id' | 'displayName' | 'handle' | 'telegramUsername' | 'currentTier' | 'balanceETB' | 'online' | 'status'
+      >
+    >();
+
+    if (isRtdbBridgeReady()) {
+      const rtdbPlayers = await searchPlayersInRtdbServer(qRaw, excludeUserId).catch(() => []);
+      for (const p of rtdbPlayers) {
+        const localUser = store.users.get(p.id);
+        merged.set(p.id, {
+          ...p,
+          online: Boolean(
+            p.online ||
+              hasActiveUserSocket(p.id) ||
+              (localUser && store.isUserActivelyOnline(localUser, hasActiveUserSocket))
+          ),
+        });
+      }
+    }
+
+    for (const u of store.users.values()) {
+      if (u.id === excludeUserId || u.isBot || u.isAdmin || u.status !== 'active') continue;
+      const matches =
+        u.displayName.toLowerCase().includes(normalized) ||
+        u.handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
+        (u.telegramUsername ? u.telegramUsername.toLowerCase().includes(normalized) : false);
+      if (!matches) continue;
+      const prev = merged.get(u.id);
+      merged.set(u.id, {
+        id: u.id,
+        displayName: prev?.displayName ?? u.displayName,
+        handle: prev?.handle ?? u.handle,
+        ...((prev?.telegramUsername ?? u.telegramUsername)
+          ? { telegramUsername: prev?.telegramUsername ?? u.telegramUsername }
+          : {}),
+        currentTier: prev?.currentTier ?? u.currentTier,
+        balanceETB: prev?.balanceETB ?? u.balanceETB,
+        online: Boolean(prev?.online || store.isUserActivelyOnline(u, hasActiveUserSocket)),
+        status: 'active',
+      });
+    }
+
+    const players = Array.from(merged.values())
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.displayName.localeCompare(b.displayName);
+      })
+      .slice(0, 25);
+
+    res.json({ players });
+  });
+
   // --- Atomic Stake Lock & Match Settlement (Authenticated, Idempotent) ---
   app.post('/api/matches/stake-lock', async (req, res) => {
     const user = await resolveSessionUser(req, res);
@@ -2019,6 +2173,8 @@ export function createClubServer(): ClubServerInstance {
         : undefined;
     let winnerName = won ? user.displayName : opponentName;
 
+    let opponentUserId: string | undefined;
+
     const serverMatch = store.matches.get(matchId);
     if (serverMatch) {
       const seatColor = getSeatColorForUser(serverMatch, user.id);
@@ -2034,6 +2190,10 @@ export function createClubServer(): ClubServerInstance {
       stakeETB = serverMatch.stakeETB;
       winnerColor = serverMatch.winner;
       won = serverMatch.winner === seatColor;
+      opponentUserId =
+        serverMatch.players[oppColor].userId && !serverMatch.players[oppColor].isBot
+          ? serverMatch.players[oppColor].userId
+          : undefined;
       opponentName = serverMatch.players[oppColor].displayName;
       winnerName = serverMatch.players[serverMatch.winner].displayName;
       finishReason = serverMatch.finishReason;
@@ -2042,7 +2202,7 @@ export function createClubServer(): ClubServerInstance {
       if (rtdbMatch) {
         const players = (rtdbMatch.players ?? {}) as Record<
           string,
-          { userId?: string; displayName?: string } | undefined
+          { userId?: string; displayName?: string; isBot?: boolean } | undefined
         >;
         const redUid = String(players.red?.userId ?? '');
         const yellowUid = String(players.yellow?.userId ?? '');
@@ -2062,6 +2222,10 @@ export function createClubServer(): ClubServerInstance {
         stakeETB = Number(rtdbMatch.stakeETB ?? stakeETB);
         winnerColor = rtdbWinner;
         won = rtdbWinner === seatColor;
+        const oppUidRaw = String(players[oppColor]?.userId ?? '');
+        if (oppUidRaw && !players[oppColor]?.isBot && oppUidRaw !== 'bot_club') {
+          opponentUserId = oppUidRaw;
+        }
         opponentName = String(players[oppColor]?.displayName ?? opponentName).slice(0, 60);
         winnerName = String(players[rtdbWinner]?.displayName ?? winnerName).slice(0, 60);
         finishReason =
@@ -2102,6 +2266,7 @@ export function createClubServer(): ClubServerInstance {
             payoutETB: won ? economics.winnerPayoutETB : 0,
             commissionETB: economics.commissionETB,
             commissionRate: economics.commissionRate,
+            ...(opponentUserId ? { opponentUserId } : {}),
             opponentName,
             winnerName,
             winnerColor,
@@ -3109,7 +3274,7 @@ export function createClubServer(): ClubServerInstance {
     await syncServerConfigFromFirebase();
     await hydrateAdminCollectionsFromRtdb();
     await reconcileExpiredWithdrawals();
-    res.json(store.getAdminDashboard());
+    res.json(store.getAdminDashboard(hasActiveUserSocket));
   });
 
   app.post('/api/admin/deposits/:id/review', requireAdminAuth, async (req, res) => {
@@ -3914,13 +4079,14 @@ export function createClubServer(): ClubServerInstance {
                 const tier = meta.publicTier ?? store.config.stakeTiers[0] ?? 100;
                 sendWs(ws, 'lobby:public', {
                   config: store.config,
-                  onlineInTier: store.getOnlinePlayersForTier(tier),
+                  onlineInTier: store.getOnlinePlayersForTier(tier, undefined, hasActiveUserSocket),
                   tierCounts: getTierOnlineCounts(),
                 });
                 return;
               }
 
-              user.online = true;
+              const canBeOnline = !user.isAdmin && user.status === 'active';
+              store.markUserOnline(user.id, canBeOnline);
 
               if (meta.userId && meta.userId !== user.id) {
                 userSockets.get(meta.userId)?.delete(ws);
@@ -3970,7 +4136,7 @@ export function createClubServer(): ClubServerInstance {
                 userSockets.delete(oldId);
                 const u = store.users.get(oldId);
                 if (u && !u.isBot) {
-                  u.online = false;
+                  store.markUserOnline(u.id, false);
                   if (isRtdbTrackedUser(u)) {
                     void patchUserFieldsInRtdb(u.id, { online: false }, { isOnline: false, online: false });
                   }
@@ -3988,7 +4154,7 @@ export function createClubServer(): ClubServerInstance {
             const token = typeof payload.token === 'string' ? payload.token : undefined;
             if (store.isValidAdminToken(token)) {
               meta.isAdmin = true;
-              sendWs(ws, 'admin:dashboard', store.getAdminDashboard());
+              sendWs(ws, 'admin:dashboard', store.getAdminDashboard(hasActiveUserSocket));
               for (const queuedSms of pendingFirebaseSmsLogs.values()) {
                 sendWs(ws, 'sms:received', queuedSms);
               }
@@ -4003,6 +4169,7 @@ export function createClubServer(): ClubServerInstance {
                 const sender = store.users.get(meta.userId);
                 if (sender) {
                   sender.currentTier = tier;
+                  store.markUserOnline(sender.id, !sender.isAdmin && sender.status === 'active');
                   store.scheduleSnapshotSave();
                   if (isRtdbTrackedUser(sender)) {
                     void patchUserFieldsInRtdb(
@@ -4017,7 +4184,7 @@ export function createClubServer(): ClubServerInstance {
                 meta.publicTier = tier;
                 sendWs(ws, 'lobby:public', {
                   config: store.config,
-                  onlineInTier: store.getOnlinePlayersForTier(tier),
+                  onlineInTier: store.getOnlinePlayersForTier(tier, undefined, hasActiveUserSocket),
                   tierCounts: getTierOnlineCounts(),
                 });
               }
@@ -4215,7 +4382,7 @@ export function createClubServer(): ClubServerInstance {
             userSockets.delete(meta.userId);
             const user = store.users.get(meta.userId);
             if (user && !user.isBot) {
-              user.online = false;
+              store.markUserOnline(user.id, false);
               if (isRtdbTrackedUser(user)) {
                 void patchUserFieldsInRtdb(user.id, { online: false }, { isOnline: false, online: false });
               }
