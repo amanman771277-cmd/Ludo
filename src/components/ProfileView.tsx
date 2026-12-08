@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, LogIn, LogOut } from 'lucide-react';
+import { ArrowLeft, LogIn } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
 import type { UserProfile } from '../shared/types';
 import { MatchStats } from './MatchStats';
@@ -17,7 +17,7 @@ interface ProfileViewProps {
   }) => void;
   onUpdateProfileName: (name: string) => void;
   onUserUpdated: (user: UserProfile) => void;
-  onLogout: () => void;
+  onLogout?: () => void;
   onBackToLobby: () => void;
   onRequireAuth: () => void;
 }
@@ -29,7 +29,6 @@ export function ProfileView({
   onToggleFavorite,
   onUpdateProfileName,
   onUserUpdated,
-  onLogout,
   onBackToLobby,
   onRequireAuth,
 }: ProfileViewProps) {
@@ -94,15 +93,6 @@ export function ProfileView({
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             {copy.profile.backToLobby}
-          </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            data-testid="profile-sign-out"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DC2626]/35 bg-[#DC2626]/10 px-4 py-2 text-xs font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/20 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            {copy.profile.signOut}
           </button>
         </div>
       </div>

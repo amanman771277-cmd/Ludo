@@ -4,7 +4,6 @@ import {
   EyeOff,
   Globe,
   LogIn,
-  LogOut,
   MoreVertical,
   ScrollText,
   Settings,
@@ -25,7 +24,7 @@ interface HeaderProps {
   hasActiveMatch: boolean;
   onQuickDeposit: () => void;
   onOpenLogin: () => void;
-  onLogout: () => void;
+  onLogout?: () => void;
 }
 
 export function Header({
@@ -36,7 +35,6 @@ export function Header({
   hasActiveMatch,
   onQuickDeposit,
   onOpenLogin,
-  onLogout,
 }: HeaderProps) {
   const { lang, setLang, copy } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -348,23 +346,6 @@ export function Header({
                     </div>
                   </div>
 
-                  {user && (
-                    <div className="mt-1 border-t border-white/10 pt-1">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        data-testid="header-menu-signout"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onLogout();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[#FCA5A5] hover:bg-[#DC2626]/15 transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <LogOut className="h-3.5 w-3.5 shrink-0" />
-                        <span>{copy.header.signOut}</span>
-                      </button>
-                    </div>
-                  )}
                 </div>
               </div>
             )}
