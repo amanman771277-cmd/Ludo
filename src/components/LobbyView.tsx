@@ -82,6 +82,10 @@ export function LobbyView({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<UserProfile[]>([]);
   const [searching, setSearching] = useState(false);
+  const [depositPromptTarget, setDepositPromptTarget] = useState<{
+    displayName: string;
+    stakeETB: number;
+  } | null>(null);
 
   const safeStakeTiers = toSafeArray<number>(config?.stakeTiers);
   const safeOnlineInTier = useMemo(
@@ -369,7 +373,7 @@ export function LobbyView({
                 const alreadySent = safeSentChallengeIds.has(fav.userId);
                 const oppCanAfford = livePlayer ? livePlayer.balanceETB >= activeTier : true;
                 const challengeDisabled =
-                  !isOnline || insufficientBalance || !oppCanAfford || alreadySent;
+                  !isOnline || !oppCanAfford || alreadySent;
 
                 return (
                   <div
@@ -424,19 +428,35 @@ export function LobbyView({
                                 ? copy.lobby.opponentBelowTier
                                 : undefined
                           }
-                          onClick={() => onSendChallenge(fav.userId, activeTier)}
+                          onClick={() => {
+                            if (insufficientBalance) {
+                              setDepositPromptTarget({
+                                displayName: livePlayer?.displayName ?? fav.displayName,
+                                stakeETB: activeTier,
+                              });
+                              return;
+                            }
+                            onSendChallenge(fav.userId, activeTier);
+                          }}
                           className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                             alreadySent
                               ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
                               : challengeDisabled
                                 ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                                : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                                : insufficientBalance
+                                  ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                                  : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
                           }`}
                         >
                           {alreadySent ? (
                             <>
                               <Send className="h-3.5 w-3.5" />
                               {copy.lobby.requestSent}
+                            </>
+                          ) : insufficientBalance ? (
+                            <>
+                              <Lock className="h-3.5 w-3.5" />
+                              {copy.lobby.playRequest}
                             </>
                           ) : (
                             <>
@@ -498,20 +518,11 @@ export function LobbyView({
             )}
             <button
               type="button"
-              disabled={insufficientBalance}
-              title={
-                insufficientBalance
-                  ? `${copy.lobby.insufficientShortfallTitle} ${balanceShortfallETB.toLocaleString()} ETB ${copy.lobby.insufficientShortfallEnd}`
-                  : undefined
-              }
-              onClick={() => (user ? onPlayBot(activeTier) : onOpenAuth('login'))}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                !insufficientBalance
-                  ? 'bg-[#D4AF37] text-[#0A110E] hover:bg-[#E5C158] cursor-pointer'
-                  : 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-              }`}
+              data-testid="lobby-play-bot-button"
+              onClick={() => (user ? onPlayBot(0) : onOpenAuth('login'))}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              {insufficientBalance ? <Lock className="h-3.5 w-3.5" /> : <Bot className="h-4 w-4" />}
+              <Bot className="h-4 w-4" />
               {user ? copy.lobby.playBot : copy.lobby.loginToPlay}
             </button>
           </div>
@@ -602,7 +613,7 @@ export function LobbyView({
                   const alreadySent = safeSentChallengeIds.has(player.id);
                   const oppCanAfford = player.balanceETB >= activeTier;
                   const disabled =
-                    !isOnline || (user ? insufficientBalance || !oppCanAfford || alreadySent : false);
+                    !isOnline || (user ? !oppCanAfford || alreadySent : false);
                   const isFavorite = derivedFavoriteIds.has(player.id);
 
                   return (
@@ -657,6 +668,13 @@ export function LobbyView({
                                 onOpenAuth('login');
                                 return;
                               }
+                              if (insufficientBalance) {
+                                setDepositPromptTarget({
+                                  displayName: player.displayName,
+                                  stakeETB: activeTier,
+                                });
+                                return;
+                              }
                               onSendChallenge(player.id, activeTier);
                             }}
                             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -664,13 +682,20 @@ export function LobbyView({
                                 ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
                                 : disabled
                                   ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                                  : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                                  : insufficientBalance
+                                    ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                                    : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
                             }`}
                           >
                             {alreadySent ? (
                               <>
                                 <Send className="h-3.5 w-3.5" />
                                 {copy.lobby.requestSent}
+                              </>
+                            ) : insufficientBalance ? (
+                              <>
+                                <Lock className="h-3.5 w-3.5" />
+                                {copy.lobby.playRequest}
                               </>
                             ) : (
                               <>
@@ -726,7 +751,7 @@ export function LobbyView({
             {safeOnlineInTier.map((opponent) => {
               const alreadySent = safeSentChallengeIds.has(opponent.id);
               const oppCanAfford = opponent.balanceETB >= activeTier;
-              const disabled = user ? insufficientBalance || !oppCanAfford || alreadySent : false;
+              const disabled = user ? !oppCanAfford || alreadySent : false;
               const isFavorite = derivedFavoriteIds.has(opponent.id);
 
               return (
@@ -799,6 +824,13 @@ export function LobbyView({
                           onOpenAuth('login');
                           return;
                         }
+                        if (insufficientBalance) {
+                          setDepositPromptTarget({
+                            displayName: opponent.displayName,
+                            stakeETB: activeTier,
+                          });
+                          return;
+                        }
                         onSendChallenge(opponent.id, activeTier);
                       }}
                       className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -806,7 +838,9 @@ export function LobbyView({
                           ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
                           : disabled
                             ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                            : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                            : insufficientBalance
+                              ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                              : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
                       }`}
                     >
                       {alreadySent ? (
@@ -844,6 +878,99 @@ export function LobbyView({
           </div>
         )}
       </div>
+
+      {user && depositPromptTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="deposit-prompt-title"
+          data-testid="lobby-deposit-prompt-modal"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#D4AF37]/40 bg-[#0E1814] p-5 sm:p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/15 text-[#FDE68A]">
+                  <Wallet className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3
+                    id="deposit-prompt-title"
+                    className="font-display text-base sm:text-lg font-bold text-[#F3F6F4]"
+                  >
+                    {copy.lobby.depositPromptTitle}
+                  </h3>
+                  <p className="text-xs text-[#A3B3AA]">{depositPromptTarget.displayName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={copy.lobby.closePromptBtn}
+                onClick={() => setDepositPromptTarget(null)}
+                className="rounded-lg p-1.5 text-[#8E9F96] hover:bg-white/10 hover:text-[#F3F6F4] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2 rounded-xl border border-white/10 bg-[#13201A] p-3.5 font-mono text-xs tabular-nums">
+              <div className="flex items-center justify-between">
+                <span className="text-[#8E9F96]">{copy.lobby.depositPromptRequiredLabel}</span>
+                <span className="font-semibold text-[#F3F6F4]">
+                  {depositPromptTarget.stakeETB.toLocaleString()} ETB
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[#8E9F96]">{copy.lobby.depositPromptBalanceLabel}</span>
+                <span className="font-semibold text-[#FDE68A]">
+                  {user.balanceETB.toLocaleString('en-US', { maximumFractionDigits: 2 })} ETB
+                </span>
+              </div>
+              <div className="flex items-center justify-between border-t border-white/10 pt-2">
+                <span className="text-[#8E9F96]">{copy.lobby.depositPromptShortfallLabel}</span>
+                <span className="font-bold text-[#D4AF37]">
+                  {Math.max(
+                    0,
+                    Math.round((depositPromptTarget.stakeETB - user.balanceETB) * 100) / 100
+                  ).toLocaleString('en-US', { maximumFractionDigits: 2 })}{' '}
+                  ETB
+                </span>
+              </div>
+            </div>
+
+            <p className="mt-3 text-xs leading-relaxed text-[#CBD5CF]">
+              {copy.lobby.depositPromptHint}
+            </p>
+
+            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
+              <button
+                type="button"
+                data-testid="lobby-deposit-prompt-confirm"
+                onClick={() => {
+                  setDepositPromptTarget(null);
+                  onOpenWalletDeposit();
+                }}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#D4AF37] px-4 py-2.5 text-xs font-bold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer"
+              >
+                <Wallet className="h-4 w-4" />
+                {copy.lobby.depositNowBtn}
+              </button>
+              <button
+                type="button"
+                data-testid="lobby-deposit-prompt-play-bot"
+                onClick={() => {
+                  setDepositPromptTarget(null);
+                  onPlayBot(0);
+                }}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#13201A] px-4 py-2.5 text-xs font-semibold text-[#F3F6F4] hover:border-[#D4AF37]/50 hover:text-[#D4AF37] transition-colors cursor-pointer"
+              >
+                <Bot className="h-4 w-4" />
+                {copy.lobby.playBotFreeBtn}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

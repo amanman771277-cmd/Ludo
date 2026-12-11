@@ -308,8 +308,11 @@ export function MatchArena({
   const opponentColor: PlayerSeatColor | null =
     myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
   const opponentSeat = opponentColor ? match.players?.[opponentColor] : null;
+  const isFreeBotMatch =
+    match.stakeETB <= 0 ||
+    Boolean(match.players?.red?.isBot || match.players?.yellow?.isBot);
   const disconnectSecondsLeft =
-    opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
+    !isFreeBotMatch && opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
       ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - effectiveNow) / 1000))
       : null;
 
@@ -363,21 +366,29 @@ export function MatchArena({
             {copy.arena.liveMatchTitle}
           </h1>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums">
-            <span>
-              {copy.arena.stakeWord} {match.stakeETB} ETB
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {copy.arena.poolWord} {match.poolETB} ETB
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {matchFeePct}% {copy.arena.feeWord} {match.commissionETB} ETB
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="text-[#D4AF37]">
-              {copy.arena.winWord} {match.winnerPayoutETB} ETB
-            </span>
+            {isFreeBotMatch ? (
+              <span className="text-[#4ADE80] font-semibold">
+                {copy.arena.freeFunBadge}
+              </span>
+            ) : (
+              <>
+                <span>
+                  {copy.arena.stakeWord} {match.stakeETB} ETB
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {copy.arena.poolWord} {match.poolETB} ETB
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {matchFeePct}% {copy.arena.feeWord} {match.commissionETB} ETB
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#D4AF37]">
+                  {copy.arena.winWord} {match.winnerPayoutETB} ETB
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -532,8 +543,9 @@ export function MatchArena({
                                 {finishReasonText ? ` · ${finishReasonText}` : ''}
                               </p>
                               <p className="mt-1 font-mono text-xs text-[#FCA5A5] tabular-nums">
-                                {copy.arena.stakeSettledPrefix}
-                                {match.stakeETB} ETB
+                                {isFreeBotMatch
+                                  ? copy.arena.freeFunLossNote
+                                  : `${copy.arena.stakeSettledPrefix}${match.stakeETB} ETB`}
                               </p>
                             </div>
                           </div>
@@ -563,9 +575,9 @@ export function MatchArena({
                                 </p>
                               )}
                               <p className="mt-1 font-mono text-xs text-[#E5ECE8] tabular-nums">
-                                {copy.arena.creditedPrefix}
-                                {match.winnerPayoutETB} ETB ({matchFeePct}% {copy.arena.feeWord}:{' '}
-                                {match.commissionETB} ETB)
+                                {isFreeBotMatch
+                                  ? copy.arena.freeFunWinNote
+                                  : `${copy.arena.creditedPrefix}${match.winnerPayoutETB} ETB (${matchFeePct}% ${copy.arena.feeWord}: ${match.commissionETB} ETB)`}
                               </p>
                             </div>
                           </div>

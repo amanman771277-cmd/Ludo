@@ -450,6 +450,13 @@ export function createClubServer(): ClubServerInstance {
     match: MatchState,
     winnerColor: PlayerSeatColor
   ) => {
+    if (
+      match.stakeETB <= 0 ||
+      match.players.red.isBot ||
+      match.players.yellow.isBot
+    ) {
+      return;
+    }
     const winnerSeat = match.players[winnerColor];
     const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
     const loserSeat = match.players[loserColor];
@@ -769,37 +776,51 @@ export function createClubServer(): ClubServerInstance {
     yellowUser: UserProfile,
     stakeETB: number
   ): MatchState => {
-    if (!redUser.isBot) {
-      redUser.balanceETB = Math.round((redUser.balanceETB - stakeETB) * 100) / 100;
-      redUser.lockedStakeETB = Math.round((redUser.lockedStakeETB + stakeETB) * 100) / 100;
+    const isFreeBotMatch = Boolean(redUser.isBot || yellowUser.isBot || stakeETB <= 0);
+    const effectiveStakeETB = isFreeBotMatch ? 0 : stakeETB;
+
+    if (effectiveStakeETB > 0 && !redUser.isBot) {
+      redUser.balanceETB = Math.round((redUser.balanceETB - effectiveStakeETB) * 100) / 100;
+      redUser.lockedStakeETB = Math.round((redUser.lockedStakeETB + effectiveStakeETB) * 100) / 100;
       store.bumpUserRev(redUser);
       store.ledger.unshift({
         id: `led_${crypto.randomBytes(4).toString('hex')}`,
         userId: redUser.id,
         type: 'stake_lock',
-        amountETB: -stakeETB,
-        description: `Escrowed stake for ${stakeETB} ETB match vs ${yellowUser.displayName}`,
+        amountETB: -effectiveStakeETB,
+        description: `Escrowed stake for ${effectiveStakeETB} ETB match vs ${yellowUser.displayName}`,
         status: 'Locked',
         createdAt: Date.now(),
       });
     }
-    if (!yellowUser.isBot) {
-      yellowUser.balanceETB = Math.round((yellowUser.balanceETB - stakeETB) * 100) / 100;
-      yellowUser.lockedStakeETB = Math.round((yellowUser.lockedStakeETB + stakeETB) * 100) / 100;
+    if (effectiveStakeETB > 0 && !yellowUser.isBot) {
+      yellowUser.balanceETB = Math.round((yellowUser.balanceETB - effectiveStakeETB) * 100) / 100;
+      yellowUser.lockedStakeETB = Math.round((yellowUser.lockedStakeETB + effectiveStakeETB) * 100) / 100;
       store.bumpUserRev(yellowUser);
       store.ledger.unshift({
         id: `led_${crypto.randomBytes(4).toString('hex')}`,
         userId: yellowUser.id,
         type: 'stake_lock',
-        amountETB: -stakeETB,
-        description: `Escrowed stake for ${stakeETB} ETB match vs ${redUser.displayName}`,
+        amountETB: -effectiveStakeETB,
+        description: `Escrowed stake for ${effectiveStakeETB} ETB match vs ${redUser.displayName}`,
         status: 'Locked',
         createdAt: Date.now(),
       });
     }
-    store.scheduleSnapshotSave();
+    if (effectiveStakeETB > 0) {
+      store.scheduleSnapshotSave();
+    }
 
-    const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
+    const economics =
+      effectiveStakeETB > 0
+        ? calculateMatchEconomics(effectiveStakeETB, store.config.commissionRate)
+        : {
+            stakeETB: 0,
+            poolETB: 0,
+            commissionRate: 0,
+            commissionETB: 0,
+            winnerPayoutETB: 0,
+          };
     const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
 
     const match: MatchState = {
@@ -843,7 +864,9 @@ export function createClubServer(): ClubServerInstance {
           id: `log_${crypto.randomBytes(3).toString('hex')}`,
           color: 'red',
           playerName: redUser.displayName,
-          text: `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
+          text: isFreeBotMatch
+            ? 'Free practice match started vs Addis Club Bot (0 ETB)'
+            : `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
           timestamp: Date.now(),
         },
       ],
@@ -852,16 +875,16 @@ export function createClubServer(): ClubServerInstance {
     };
 
     store.matches.set(match.id, match);
-    if (!redUser.isBot) {
+    if (effectiveStakeETB > 0 && !redUser.isBot) {
       store.markMatchStakeLocked(match.id, redUser.id);
       if (isRtdbTrackedUser(redUser)) {
-        persistServerMatchLockToRtdb(redUser, match.id, stakeETB, yellowUser.displayName);
+        persistServerMatchLockToRtdb(redUser, match.id, effectiveStakeETB, yellowUser.displayName);
       }
     }
-    if (!yellowUser.isBot) {
+    if (effectiveStakeETB > 0 && !yellowUser.isBot) {
       store.markMatchStakeLocked(match.id, yellowUser.id);
       if (isRtdbTrackedUser(yellowUser)) {
-        persistServerMatchLockToRtdb(yellowUser, match.id, stakeETB, redUser.displayName);
+        persistServerMatchLockToRtdb(yellowUser, match.id, effectiveStakeETB, redUser.displayName);
       }
     }
     broadcastMatchState(match);
@@ -1973,6 +1996,22 @@ export function createClubServer(): ClubServerInstance {
         res.status(403).json({ error: 'Not a participant in this match.' });
         return;
       }
+      if (
+        serverMatch.stakeETB <= 0 ||
+        serverMatch.players.red.isBot ||
+        serverMatch.players.yellow.isBot
+      ) {
+        const finalUser = store.users.get(user.id) ?? user;
+        const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
+        res.json({
+          user: finalUser,
+          ...(walletCheckpoint ? { walletCheckpoint } : {}),
+          ledger: store.getUserLedger(user.id),
+          locked: false,
+          duplicate: true,
+        });
+        return;
+      }
       if (user.authProvider === 'telegram' && shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
         res.status(503).json({
           error: 'Firebase Realtime Database credentials are not configured on the server.',
@@ -2184,6 +2223,22 @@ export function createClubServer(): ClubServerInstance {
       }
       if (serverMatch.phase !== 'FINISHED' || !serverMatch.winner) {
         res.status(400).json({ error: 'Match is not finished yet.' });
+        return;
+      }
+      if (
+        serverMatch.stakeETB <= 0 ||
+        serverMatch.players.red.isBot ||
+        serverMatch.players.yellow.isBot
+      ) {
+        const finalUser = store.users.get(user.id) ?? user;
+        const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
+        res.json({
+          user: finalUser,
+          ...(walletCheckpoint ? { walletCheckpoint } : {}),
+          ledger: store.getUserLedger(user.id),
+          settled: false,
+          duplicate: true,
+        });
         return;
       }
       const oppColor: PlayerSeatColor = seatColor === 'red' ? 'yellow' : 'red';
@@ -4200,26 +4255,15 @@ export function createClubServer(): ClubServerInstance {
           if (!sender) return;
 
           if (msg.type === 'match:start_bot') {
-            const stakeETB = Number(payload.stakeETB);
             void (async () => {
               await syncServerConfigFromFirebase(true);
               if (!meta.userId || meta.userId !== sender.id) return;
-              if (!store.config.stakeTiers.includes(stakeETB)) {
-                sendWs(ws, 'toast:error', { message: 'Invalid stake tier selected.' });
-                return;
-              }
-              if (sender.balanceETB < stakeETB) {
-                sendWs(ws, 'toast:error', {
-                  message: `Insufficient balance for ${stakeETB} ETB stake.`,
-                });
-                return;
-              }
               if (store.getActiveMatchForUser(sender.id)) {
                 sendWs(ws, 'toast:error', { message: 'Finish or forfeit your current match first.' });
                 return;
               }
               const bot = store.users.get('bot_club')!;
-              createAndStartMatch(sender, bot, stakeETB);
+              createAndStartMatch(sender, bot, 0);
             })();
             return;
           }
@@ -4236,6 +4280,14 @@ export function createClubServer(): ClubServerInstance {
                 sendWs(ws, 'toast:error', { message: 'Selected player is no longer online.' });
                 return;
               }
+              if (target.isBot) {
+                if (store.getActiveMatchForUser(sender.id)) {
+                  sendWs(ws, 'toast:error', { message: 'You are already in an active match.' });
+                  return;
+                }
+                createAndStartMatch(sender, target, 0);
+                return;
+              }
               if (!store.config.stakeTiers.includes(stakeETB)) {
                 sendWs(ws, 'toast:error', { message: 'Invalid stake tier.' });
                 return;
@@ -4246,7 +4298,7 @@ export function createClubServer(): ClubServerInstance {
                 });
                 return;
               }
-              if (!target.isBot && target.balanceETB < stakeETB) {
+              if (target.balanceETB < stakeETB) {
                 sendWs(ws, 'toast:error', {
                   message: `${target.displayName} does not have sufficient balance for ${stakeETB} ETB.`,
                 });
@@ -4254,11 +4306,6 @@ export function createClubServer(): ClubServerInstance {
               }
               if (store.getActiveMatchForUser(sender.id)) {
                 sendWs(ws, 'toast:error', { message: 'You are already in an active match.' });
-                return;
-              }
-
-              if (target.isBot) {
-                createAndStartMatch(sender, target, stakeETB);
                 return;
               }
 

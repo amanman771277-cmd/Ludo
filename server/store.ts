@@ -555,7 +555,7 @@ export class ClubStore {
       handle,
       phoneNumber: normalizedPhone,
       isAdmin: false,
-      balanceETB: 600,
+      balanceETB: 0,
       lockedStakeETB: 0,
       lockedWithdrawalETB: 0,
       lastDepositAt: null,
@@ -580,15 +580,6 @@ export class ClubStore {
     this.users.set(id, profile);
     this.phoneToUserId.set(normalizedPhone, id);
     this.userCredentials.set(id, this.hashPassword(password));
-    this.ledger.unshift({
-      id: `led_${crypto.randomBytes(4).toString('hex')}`,
-      userId: id,
-      type: 'deposit',
-      amountETB: 600,
-      description: 'Welcome lounge starter balance',
-      status: 'Credited',
-      createdAt: Date.now(),
-    });
 
     this.scheduleSnapshotSave();
     this.markUserOnline(id, true);
@@ -1132,7 +1123,7 @@ export class ClubStore {
         displayName: input.displayName,
         handle: input.handle,
         isAdmin: isTelegramAdmin,
-        balanceETB: 600,
+        balanceETB: 0,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
         lastDepositAt: null,
@@ -1153,16 +1144,6 @@ export class ClubStore {
           },
         },
       };
-
-      this.ledger.unshift({
-        id: `led_${crypto.randomBytes(4).toString('hex')}`,
-        userId: telegramId,
-        type: 'deposit',
-        amountETB: 600,
-        description: 'Welcome lounge starter balance',
-        status: 'Credited',
-        createdAt: Date.now(),
-      });
     }
 
     this.users.set(telegramId, profile);
@@ -1824,6 +1805,13 @@ export class ClubStore {
     winnerSettled: boolean;
     loserSettled: boolean;
   } {
+    if (
+      match.stakeETB <= 0 ||
+      match.players.red.isBot ||
+      match.players.yellow.isBot
+    ) {
+      return { winnerSettled: false, loserSettled: false };
+    }
     const winnerSeat = match.players[winnerColor];
     const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
     const loserSeat = match.players[loserColor];

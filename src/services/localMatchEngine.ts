@@ -25,7 +25,10 @@ export function createClientMatchState(input: {
   commissionRate: number;
   nowMs?: number;
 }): MatchState {
-  const economics = calculateMatchEconomics(input.stakeETB, input.commissionRate);
+  const isFreeBotMatch = Boolean(input.yellowUser.isBot || input.stakeETB <= 0);
+  const economics = isFreeBotMatch
+    ? { stakeETB: 0, poolETB: 0, commissionRate: 0, commissionETB: 0, winnerPayoutETB: 0 }
+    : calculateMatchEconomics(input.stakeETB, input.commissionRate);
   const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
   const now = input.nowMs ?? Date.now();
 
@@ -70,7 +73,9 @@ export function createClientMatchState(input: {
         id: makeDocId('log'),
         color: 'red',
         playerName: input.redUser.displayName,
-        text: `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
+        text: isFreeBotMatch
+          ? 'Free practice match started vs Addis Club Bot (0 ETB)'
+          : `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
         timestamp: now,
       },
     ],
@@ -79,12 +84,16 @@ export function createClientMatchState(input: {
   };
 }
 
-export function createClientBotMatch(user: UserProfile, stakeETB: number, commissionRate: number): MatchState {
+export function createClientBotMatch(
+  user: UserProfile,
+  _stakeETB = 0,
+  _commissionRate = 0
+): MatchState {
   return createClientMatchState({
     redUser: { id: user.id, displayName: user.displayName },
     yellowUser: { id: 'addis_club_bot', displayName: 'Addis Club Bot', isBot: true },
-    stakeETB,
-    commissionRate,
+    stakeETB: 0,
+    commissionRate: 0,
   });
 }
 

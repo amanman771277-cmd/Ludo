@@ -1333,6 +1333,11 @@ export default function App() {
     const isYellow = activeMatch.players.yellow.userId === u.id;
     if (!isRed && !isYellow) return;
 
+    const isFreeBotMatch =
+      activeMatch.stakeETB <= 0 ||
+      Boolean(activeMatch.players.red.isBot || activeMatch.players.yellow.isBot);
+    if (isFreeBotMatch) return;
+
     const oppSeat = isRed ? activeMatch.players.yellow : activeMatch.players.red;
     const opponentName = oppSeat.displayName;
     const opponentUserId =
@@ -3270,25 +3275,18 @@ export default function App() {
                 }
               })();
             }}
-            onPlayBot={(stakeETB) => {
+            onPlayBot={() => {
               if (!user) {
                 openAuthModal('login');
                 return;
               }
-              if (sendWs('match:start_bot', { stakeETB })) return;
-
               if (activeMatch && activeMatch.phase !== 'FINISHED') {
                 navigate('arena');
                 return;
               }
-              if (user.balanceETB < stakeETB) {
-                showToast(
-                  `${copyRef.current.app.insufficientBalanceStakePrefix} ${stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
-                  'error'
-                );
-                return;
-              }
-              const botMatch = createClientBotMatch(user, stakeETB, config.commissionRate);
+              if (sendWs('match:start_bot', { stakeETB: 0 })) return;
+
+              const botMatch = createClientBotMatch(user, 0, 0);
               applyIncomingMatchState(botMatch);
             }}
             onOpenWalletDeposit={() => {

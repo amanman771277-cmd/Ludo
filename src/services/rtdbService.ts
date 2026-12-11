@@ -181,7 +181,6 @@ export async function completeGoogleProfileOnboardingRtdb(input: {
   const uid = input.firebaseUser.uid;
   const email = input.firebaseUser.email ?? `${uid}@google.user`;
   const handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28) || 'player'}`;
-  const ledId = makeDocId('led');
   const nowMs = Date.now();
 
   try {
@@ -214,7 +213,7 @@ export async function completeGoogleProfileOnboardingRtdb(input: {
         handle,
         phoneNumber: normalizedPhone,
         isAdmin: false,
-        balanceETB: 600,
+        balanceETB: 0,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
         lastDepositAtMs: null,
@@ -237,23 +236,12 @@ export async function completeGoogleProfileOnboardingRtdb(input: {
         createdAt: rtdbServerTimestamp(),
         updatedAt: rtdbServerTimestamp(),
       },
-      [`ledger/${ledId}`]: {
-        id: ledId,
-        userId: uid,
-        type: 'deposit',
-        amountETB: 600,
-        description: 'Welcome lounge starter balance',
-        status: 'Credited',
-        createdAtMs: nowMs,
-        createdAt: rtdbServerTimestamp(),
-        updatedAt: rtdbServerTimestamp(),
-      },
       [`lobbyPresence/${uid}`]: {
         userId: uid,
         displayName: cleanName,
         handle,
         currentTier: 100,
-        balanceETB: 600,
+        balanceETB: 0,
         wins: 0,
         isOnline: true,
         isAdmin: false,

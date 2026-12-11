@@ -83,6 +83,8 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
     'Finish or forfeit your current match first.': 'መጀመሪያ አሁን ያሉበትን ጨዋታ ይጨርሱ ወይም ይልቀቁ።',
     'You are already in an active match.': 'ቀድሞውኑ በንቁ ጨዋታ ውስጥ ነዎት።',
     'Welcome lounge starter balance': 'የእንኳን ደህና መጡ መጀመሪያ ቀሪ ሂሳብ',
+    'Free practice match started vs Addis Club Bot (0 ETB)':
+      'ነጻ ከAddis Club Bot ጋር ጨዋታ ተጀምሯል (0 ETB)',
     'Rolled three 6s in a row — passing turn': 'በተከታታይ ሶስት 6 ወጥቷል — ተራው ያልፋል',
     'Won by opponent disconnect timeout': 'ተቃዋሚው በ30 ሰከንድ ባለመመለሱ አሸንፏል',
     'Won by opponent forfeit': 'ተቃዋሚው ጨዋታውን በመልቀቁ አሸንፏል',

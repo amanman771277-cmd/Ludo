@@ -2415,7 +2415,6 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
   let createdNewUser = false;
 
   if (!userResData) {
-    const ledId = makeServerId('led');
     const starterPayoutSettings = {
       preferredMethod: 'Telebirr' as const,
       telebirr: {
@@ -2433,7 +2432,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       displayName: input.displayName,
       handle: input.handle,
       isAdmin: isTelegramAdmin,
-      balanceETB: 600,
+      balanceETB: 0,
       lockedStakeETB: 0,
       lockedWithdrawalETB: 0,
       lastDepositAtMs: null,
@@ -2490,7 +2489,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
         displayName: input.displayName,
         handle: input.handle,
         isAdmin: isTelegramAdmin,
-        balanceETB: 600,
+        balanceETB: 0,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
         lastDepositAt: null,
@@ -2507,17 +2506,6 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
       };
 
       const secondaryUpdates: Record<string, unknown> = {
-        [`ledger/${ledId}`]: {
-          id: ledId,
-          userId: uid,
-          type: 'deposit',
-          amountETB: 600,
-          description: 'Welcome lounge starter balance',
-          status: 'Credited',
-          createdAtMs: nowMs,
-          createdAt: nowMs,
-          updatedAt: nowMs,
-        },
         [`lobbyPresence/${uid}`]: {
           userId: uid,
           id: uid,
@@ -2527,7 +2515,7 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
           displayName: input.displayName,
           handle: input.handle,
           currentTier: 100,
-          balanceETB: 600,
+          balanceETB: 0,
           wins: 0,
           isOnline: !isTelegramAdmin,
           online: !isTelegramAdmin,
@@ -2613,18 +2601,6 @@ export async function upsertAndLoadTelegramUserInRtdb(input: {
     ledgerRes.ok && ledgerRes.data
       ? Object.entries(ledgerRes.data).map(([id, l]) => mapRtdbRecordToLedger(id, l))
       : [];
-
-  if (createdNewUser && ledger.length === 0) {
-    ledger.push({
-      id: 'led_starter',
-      userId: uid,
-      type: 'deposit',
-      amountETB: 600,
-      description: 'Welcome lounge starter balance',
-      status: 'Credited',
-      createdAt: nowMs,
-    });
-  }
 
   return {
     status: 'ok',

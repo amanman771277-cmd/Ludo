@@ -290,14 +290,12 @@ export async function completeGoogleProfileOnboarding(input: {
   const uid = input.firebaseUser.uid;
   const email = input.firebaseUser.email ?? `${uid}@google.user`;
   const handle = `@${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28) || 'player'}`;
-  const ledId = makeDocId('led');
   const nowMs = Date.now();
 
   try {
     await runTransaction(db, async (tx) => {
       const userRef = doc(db!, 'users', uid);
       const phoneRef = doc(db!, 'phoneIndex', normalizedPhone);
-      const ledgerRef = doc(db!, 'ledger', ledId);
 
       const [userSnap, phoneSnap] = await Promise.all([tx.get(userRef), tx.get(phoneRef)]);
 
@@ -325,7 +323,7 @@ export async function completeGoogleProfileOnboarding(input: {
         handle,
         phoneNumber: normalizedPhone,
         isAdmin: false,
-        balanceETB: 600,
+        balanceETB: 0,
         lockedStakeETB: 0,
         lockedWithdrawalETB: 0,
         lastDepositAtMs: null,
@@ -348,24 +346,12 @@ export async function completeGoogleProfileOnboarding(input: {
         updatedAt: serverTimestamp(),
       });
 
-      tx.set(ledgerRef, {
-        id: ledId,
-        userId: uid,
-        type: 'deposit',
-        amountETB: 600,
-        description: 'Welcome lounge starter balance',
-        status: 'Credited',
-        createdAtMs: nowMs,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
       tx.set(doc(db!, 'lobbyPresence', uid), {
         userId: uid,
         displayName: cleanName,
         handle,
         currentTier: 100,
-        balanceETB: 600,
+        balanceETB: 0,
         wins: 0,
         isOnline: true,
         isAdmin: false,
