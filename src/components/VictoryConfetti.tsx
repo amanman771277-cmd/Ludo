@@ -30,8 +30,14 @@ function buildPalette(winnerColor?: PlayerSeatColor | null): string[] {
   if (winnerColor === 'red') {
     return ['#D4AF37', '#F3D778', '#EF4444', '#FCA5A5', '#10B981', '#F8FAFC'];
   }
+  if (winnerColor === 'green') {
+    return ['#D4AF37', '#F3D778', '#00A651', '#4ADE80', '#10B981', '#F8FAFC'];
+  }
   if (winnerColor === 'yellow') {
     return ['#D4AF37', '#F3D778', '#FACC15', '#FDE047', '#10B981', '#F8FAFC'];
+  }
+  if (winnerColor === 'blue') {
+    return ['#D4AF37', '#F3D778', '#0077E6', '#60A5FA', '#10B981', '#F8FAFC'];
   }
   return BASE_COLORS;
 }

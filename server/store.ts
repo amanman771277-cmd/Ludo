@@ -9,6 +9,10 @@ import {
 } from '../src/shared/smsParser.ts';
 import { calculateMatchEconomics, getMatchCommissionPercent } from '../src/shared/feeCalculator.ts';
 import {
+  ALL_SEAT_COLORS,
+  getActiveSeatOrder,
+} from '../src/shared/ludoEngine.ts';
+import {
   mergeMatchHistories,
   normalizeFavoriteEntries,
   reconcileUserProfileProgress,
@@ -20,10 +24,13 @@ import type {
   DepositRecord,
   FavoritePlayerEntry,
   LedgerEntry,
+  LudoTableRoom,
   MatchState,
+  PlayerCountOption,
   PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
+  TableInvite,
   UserMatchRecord,
   UserMatchStats,
   UserProfile,
@@ -69,6 +76,8 @@ export class ClubStore {
   smsLogs: SmsLogRecord[] = [];
   depositAuditLogs: DepositAuditLogEntry[] = [];
   challenges = new Map<string, ChallengeInvite>();
+  tables = new Map<string, LudoTableRoom>();
+  tableInvites = new Map<string, TableInvite>();
   matches = new Map<string, MatchState>();
   recentMatches: AdminDashboardPayload['recentMatches'] = [];
   private lockedMatchUserKeys = new Set<string>();
@@ -905,14 +914,48 @@ export class ClubStore {
 
   getActiveMatchForUser(userId: string): MatchState | null {
     for (const match of this.matches.values()) {
-      if (
-        match.phase !== 'FINISHED' &&
-        (match.players.red.userId === userId || match.players.yellow.userId === userId)
-      ) {
-        return match;
+      if (match.phase === 'FINISHED') continue;
+      for (const color of ALL_SEAT_COLORS) {
+        const seat = match.players[color];
+        if (seat && seat.userId === userId && !seat.eliminated) {
+          return match;
+        }
       }
     }
     return null;
+  }
+
+  getActiveTableForUser(userId: string): LudoTableRoom | null {
+    for (const table of this.tables.values()) {
+      if (
+        table.status === 'waiting' &&
+        table.seats.some((s) => s.userId === userId)
+      ) {
+        return table;
+      }
+    }
+    return null;
+  }
+
+  getPublicWaitingTables(stakeTier?: number): LudoTableRoom[] {
+    return Array.from(this.tables.values())
+      .filter(
+        (t) =>
+          t.status === 'waiting' &&
+          t.mode === 'quick_join' &&
+          (stakeTier === undefined || t.stakeETB === stakeTier)
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  getPendingTableInvitesForUser(userId: string): TableInvite[] {
+    return Array.from(this.tableInvites.values())
+      .filter((inv) => {
+        if (inv.toUserId !== userId || inv.status !== 'pending') return false;
+        const tbl = this.tables.get(inv.tableId);
+        return Boolean(tbl && tbl.status === 'waiting');
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
   }
 
   // --- Admin Auth Helpers (Restricted strictly to configured admin phone) ---
@@ -1667,6 +1710,7 @@ export class ClubStore {
     userId: string;
     matchId: string;
     stakeETB: number;
+    playerCount?: PlayerCountOption;
     won: boolean;
     opponentName: string;
     winnerName: string;
@@ -1674,7 +1718,12 @@ export class ClubStore {
     finishReason?: 'home' | 'forfeit' | 'disconnect_timeout';
   }): { settled: boolean; duplicate: boolean; commissionETB: number; payoutETB: number } {
     const user = this.users.get(input.userId);
-    const economics = calculateMatchEconomics(input.stakeETB, this.config.commissionRate);
+    const playerCount = input.playerCount === 3 || input.playerCount === 4 ? input.playerCount : 2;
+    const economics = calculateMatchEconomics(
+      input.stakeETB,
+      this.config.commissionRate,
+      playerCount
+    );
     if (!user || user.isBot) {
       return {
         settled: false,
@@ -1741,7 +1790,7 @@ export class ClubStore {
         userId: user.id,
         type: 'match_win',
         amountETB: payoutETB,
-        description: `Won ${economics.stakeETB} ETB match vs ${input.opponentName} (${feePct}% fee: ${economics.commissionETB} ETB)`.slice(
+        description: `Won ${economics.stakeETB} ETB${playerCount > 2 ? ` (${playerCount}P)` : ''} match vs ${input.opponentName} (${feePct}% fee: ${economics.commissionETB} ETB)`.slice(
           0,
           240
         ),
@@ -1761,6 +1810,7 @@ export class ClubStore {
           matchId: input.matchId,
           stakeETB: economics.stakeETB,
           stake: economics.stakeETB,
+          playerCount,
           opponentName: input.opponentName,
           opponent: input.opponentName,
           result: input.won ? ('win' as const) : ('loss' as const),
@@ -1783,6 +1833,7 @@ export class ClubStore {
     if (!this.recentMatches.some((rm) => rm.id === input.matchId)) {
       this.recentMatches.unshift({
         id: input.matchId,
+        playerCount,
         stakeETB: economics.stakeETB,
         poolETB: economics.poolETB,
         commissionETB: economics.commissionETB,
@@ -1805,20 +1856,28 @@ export class ClubStore {
     winnerSettled: boolean;
     loserSettled: boolean;
   } {
-    if (
-      match.stakeETB <= 0 ||
-      match.players.red.isBot ||
-      match.players.yellow.isBot
-    ) {
+    const activeSeatOrder = getActiveSeatOrder(match);
+    const hasBot = activeSeatOrder.some((c) => Boolean(match.players[c]?.isBot));
+    if (match.stakeETB <= 0 || hasBot) {
       return { winnerSettled: false, loserSettled: false };
     }
     const winnerSeat = match.players[winnerColor];
-    const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
-    const loserSeat = match.players[loserColor];
+    if (!winnerSeat) {
+      return { winnerSettled: false, loserSettled: false };
+    }
+
+    const playerCount: PlayerCountOption =
+      activeSeatOrder.length === 4 ? 4 : activeSeatOrder.length === 3 ? 3 : 2;
+    const loserSeats = activeSeatOrder
+      .filter((c) => c !== winnerColor)
+      .map((c) => match.players[c])
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+    const winnerOpponentNames =
+      loserSeats.map((s) => s.displayName).join(', ') || 'Opponents';
+    const primaryOppSeat = loserSeats[0];
 
     const winnerUser = this.users.get(winnerSeat.userId);
-    const loserUser = this.users.get(loserSeat.userId);
-
     const feePct = getMatchCommissionPercent(match, this.config.commissionRate);
     const now = Date.now();
     let winnerSettled = false;
@@ -1839,11 +1898,15 @@ export class ClubStore {
             Math.round((winnerUser.lockedStakeETB - match.stakeETB) * 100) / 100
           );
         } else {
-          const shortfall = Math.max(0, Math.round((match.stakeETB - winnerUser.lockedStakeETB) * 100) / 100);
+          const shortfall = Math.max(
+            0,
+            Math.round((match.stakeETB - winnerUser.lockedStakeETB) * 100) / 100
+          );
           winnerUser.lockedStakeETB = 0;
           winnerUser.balanceETB = Math.max(
             0,
-            Math.round((winnerUser.balanceETB - Math.min(winnerUser.balanceETB, shortfall)) * 100) / 100
+            Math.round((winnerUser.balanceETB - Math.min(winnerUser.balanceETB, shortfall)) * 100) /
+              100
           );
         }
         winnerUser.balanceETB =
@@ -1862,9 +1925,12 @@ export class ClubStore {
               matchId: match.id,
               stakeETB: match.stakeETB,
               stake: match.stakeETB,
-              ...(loserSeat.userId && !loserSeat.isBot ? { opponentUserId: loserSeat.userId } : {}),
-              opponentName: loserSeat.displayName,
-              opponent: loserSeat.displayName,
+              playerCount,
+              ...(loserSeats.length === 1 && primaryOppSeat?.userId && !primaryOppSeat.isBot
+                ? { opponentUserId: primaryOppSeat.userId }
+                : {}),
+              opponentName: winnerOpponentNames,
+              opponent: winnerOpponentNames,
               result: 'win' as const,
               outcome: 'win' as const,
               payoutETB: match.winnerPayoutETB,
@@ -1883,66 +1949,78 @@ export class ClubStore {
           userId: winnerUser.id,
           type: 'match_win',
           amountETB: match.winnerPayoutETB,
-          description: `Won ${match.stakeETB} ETB match vs ${loserSeat.displayName} (${feePct}% fee: ${match.commissionETB} ETB)`,
+          description: `Won ${match.stakeETB} ETB${playerCount > 2 ? ` (${playerCount}P)` : ''} match vs ${winnerOpponentNames} (${feePct}% fee: ${match.commissionETB} ETB)`.slice(
+            0,
+            240
+          ),
           status: 'Credited',
           createdAt: now,
         });
       }
     }
 
-    if (loserUser && !loserUser.isBot) {
+    for (const loserSeat of loserSeats) {
+      const loserUser = this.users.get(loserSeat.userId);
+      if (!loserUser || loserUser.isBot) continue;
       const lKey = `${match.id}:${loserUser.id}`;
       const alreadyInLoserHistory = (loserUser.matchHistory ?? []).some(
         (m) => m.id === match.id || m.matchId === match.id
       );
-      if (!this.settledMatchUserKeys.has(lKey) && !alreadyInLoserHistory) {
-        this.settledMatchUserKeys.add(lKey);
-        this.lockedMatchUserKeys.delete(lKey);
-        loserSettled = true;
-        if (loserUser.lockedStakeETB >= match.stakeETB) {
-          loserUser.lockedStakeETB = Math.max(
-            0,
-            Math.round((loserUser.lockedStakeETB - match.stakeETB) * 100) / 100
-          );
-        } else {
-          const shortfall = Math.max(0, Math.round((match.stakeETB - loserUser.lockedStakeETB) * 100) / 100);
-          loserUser.lockedStakeETB = 0;
-          loserUser.balanceETB = Math.max(
-            0,
-            Math.round((loserUser.balanceETB - Math.min(loserUser.balanceETB, shortfall)) * 100) / 100
-          );
-        }
-        loserUser.losses += 1;
-        loserUser.matchesPlayed += 1;
-        loserUser.matchStats = this.computeMatchStats(
-          loserUser.matchesPlayed,
-          loserUser.wins,
-          loserUser.losses
+      if (this.settledMatchUserKeys.has(lKey) || alreadyInLoserHistory) continue;
+
+      this.settledMatchUserKeys.add(lKey);
+      this.lockedMatchUserKeys.delete(lKey);
+      loserSettled = true;
+      if (loserUser.lockedStakeETB >= match.stakeETB) {
+        loserUser.lockedStakeETB = Math.max(
+          0,
+          Math.round((loserUser.lockedStakeETB - match.stakeETB) * 100) / 100
         );
-        loserUser.matchHistory = mergeMatchHistories(
-          [
-            {
-              id: match.id,
-              matchId: match.id,
-              stakeETB: match.stakeETB,
-              stake: match.stakeETB,
-              ...(winnerSeat.userId && !winnerSeat.isBot ? { opponentUserId: winnerSeat.userId } : {}),
-              opponentName: winnerSeat.displayName,
-              opponent: winnerSeat.displayName,
-              result: 'loss' as const,
-              outcome: 'loss' as const,
-              payoutETB: 0,
-              payout: 0,
-              fee: match.commissionETB,
-              endedAt: now,
-              timestamp: now,
-              ...(match.finishReason ? { finishReason: match.finishReason } : {}),
-            },
-          ],
-          loserUser.matchHistory
+      } else {
+        const shortfall = Math.max(
+          0,
+          Math.round((match.stakeETB - loserUser.lockedStakeETB) * 100) / 100
         );
-        this.bumpUserRev(loserUser);
+        loserUser.lockedStakeETB = 0;
+        loserUser.balanceETB = Math.max(
+          0,
+          Math.round((loserUser.balanceETB - Math.min(loserUser.balanceETB, shortfall)) * 100) /
+            100
+        );
       }
+      loserUser.losses += 1;
+      loserUser.matchesPlayed += 1;
+      loserUser.matchStats = this.computeMatchStats(
+        loserUser.matchesPlayed,
+        loserUser.wins,
+        loserUser.losses
+      );
+      const oppLabelForLoser =
+        playerCount > 2 ? `${winnerSeat.displayName} (${playerCount}P)` : winnerSeat.displayName;
+      loserUser.matchHistory = mergeMatchHistories(
+        [
+          {
+            id: match.id,
+            matchId: match.id,
+            stakeETB: match.stakeETB,
+            stake: match.stakeETB,
+            playerCount,
+            ...(winnerSeat.userId && !winnerSeat.isBot ? { opponentUserId: winnerSeat.userId } : {}),
+            opponentName: oppLabelForLoser,
+            opponent: oppLabelForLoser,
+            result: 'loss' as const,
+            outcome: 'loss' as const,
+            payoutETB: 0,
+            payout: 0,
+            fee: match.commissionETB,
+            endedAt: now,
+            timestamp: now,
+            ...(match.finishReason ? { finishReason: match.finishReason } : {}),
+          },
+        ],
+        loserUser.matchHistory
+      );
+      this.bumpUserRev(loserUser);
     }
 
     if (!this.recentMatches.some((rm) => rm.id === match.id)) {
@@ -1951,6 +2029,7 @@ export class ClubStore {
       this.completedMatchesCount += 1;
       this.recentMatches.unshift({
         id: match.id,
+        playerCount,
         stakeETB: match.stakeETB,
         poolETB: match.poolETB,
         commissionETB: match.commissionETB,

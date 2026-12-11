@@ -3139,6 +3139,8 @@ export async function settleMatchAtomicallyInRtdb(input: {
   uid: string;
   matchId: string;
   stakeETB: number;
+  playerCount?: 2 | 3 | 4;
+  poolETB?: number;
   won: boolean;
   payoutETB: number;
   commissionETB: number;
@@ -3170,8 +3172,13 @@ export async function settleMatchAtomicallyInRtdb(input: {
   const nowMs = Date.now();
   const ledId = makeServerId('led');
   const rmId = `rm_${input.matchId}`;
+  const playerCount = input.playerCount === 3 || input.playerCount === 4 ? input.playerCount : 2;
+  const resolvedPoolETB =
+    typeof input.poolETB === 'number' && Number.isFinite(input.poolETB) && input.poolETB > 0
+      ? input.poolETB
+      : Math.round(input.stakeETB * playerCount * 100) / 100;
   const feePct = getMatchCommissionPercent({
-    poolETB: input.stakeETB * 2,
+    poolETB: resolvedPoolETB,
     commissionETB: input.commissionETB,
     commissionRate: input.commissionRate,
   });
@@ -3348,8 +3355,9 @@ export async function settleMatchAtomicallyInRtdb(input: {
       updates[`recentMatches/${rmId}`] = {
         id: rmId,
         matchId: input.matchId,
+        playerCount,
         stakeETB: input.stakeETB,
-        poolETB: input.stakeETB * 2,
+        poolETB: resolvedPoolETB,
         commissionETB: input.commissionETB,
         winnerName: input.winnerName.slice(0, 60),
         winnerColor: input.winnerColor,
@@ -3488,6 +3496,12 @@ export async function searchPlayersInRtdbServer(
 
     const displayName = String(raw.displayName ?? 'Player');
     const handle = String(raw.handle ?? '@player');
+    const telegramId =
+      typeof raw.telegramId === 'string' && raw.telegramId.trim().length > 0
+        ? raw.telegramId.trim()
+        : /^\d{4,20}$/.test(uid)
+          ? uid
+          : '';
     const telegramUsername =
       typeof raw.telegramUsername === 'string' && raw.telegramUsername.trim().length > 0
         ? raw.telegramUsername.trim().replace(/^@+/, '')
@@ -3495,7 +3509,8 @@ export async function searchPlayersInRtdbServer(
     const matches =
       displayName.toLowerCase().includes(normalized) ||
       handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
-      (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false);
+      (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false) ||
+      (telegramId ? telegramId.toLowerCase().includes(normalized) : false);
     if (!matches) continue;
 
     results.push({

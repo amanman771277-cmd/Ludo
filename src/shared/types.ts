@@ -1,4 +1,6 @@
-export type PlayerSeatColor = 'red' | 'yellow';
+export type PlayerSeatColor = 'red' | 'green' | 'yellow' | 'blue';
+
+export type PlayerCountOption = 2 | 3 | 4;
 
 export type UserStatus = 'active' | 'suspended';
 
@@ -10,6 +12,7 @@ export interface UserMatchRecord {
   opponentUserId?: string;
   opponentName: string;
   opponent?: string;
+  playerCount?: PlayerCountOption;
   result: 'win' | 'loss';
   outcome?: 'win' | 'loss';
   payoutETB: number;
@@ -184,6 +187,47 @@ export interface ChallengeInvite {
   createdAt: number;
 }
 
+export type TableMode = 'quick_join' | 'private_table';
+
+export interface TableRoomSeat {
+  color: PlayerSeatColor;
+  userId: string | null;
+  displayName: string | null;
+  handle?: string | null;
+  telegramId?: string | null;
+  joinedAt?: number | null;
+}
+
+export interface LudoTableRoom {
+  id: string;
+  mode: TableMode;
+  playerCount: PlayerCountOption;
+  stakeETB: number;
+  hostUserId: string;
+  hostUserName: string;
+  status: 'waiting' | 'started' | 'cancelled';
+  seatOrder: PlayerSeatColor[];
+  seats: TableRoomSeat[];
+  invitedUserIds: string[];
+  matchId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TableInvite {
+  id: string;
+  tableId: string;
+  fromUserId: string;
+  fromUserName: string;
+  toUserId: string;
+  toUserName: string;
+  stakeETB: number;
+  playerCount: PlayerCountOption;
+  mode: TableMode;
+  status: 'pending' | 'accepted' | 'declined' | 'expired';
+  createdAt: number;
+}
+
 export interface MatchPlayerSeat {
   userId: string;
   displayName: string;
@@ -191,6 +235,7 @@ export interface MatchPlayerSeat {
   connected: boolean;
   disconnectedAt: number | null;
   isBot?: boolean;
+  eliminated?: boolean;
 }
 
 export type MatchPhase = 'ROLL' | 'MOVE' | 'FINISHED';
@@ -203,15 +248,33 @@ export interface MatchMoveLogItem {
   timestamp: number;
 }
 
+export interface MatchTokensMap {
+  red: [number, number, number, number];
+  yellow: [number, number, number, number];
+  green?: [number, number, number, number];
+  blue?: [number, number, number, number];
+}
+
+export interface MatchPlayersMap {
+  red: MatchPlayerSeat;
+  yellow: MatchPlayerSeat;
+  green?: MatchPlayerSeat;
+  blue?: MatchPlayerSeat;
+}
+
 export interface MatchState {
   id: string;
+  playerCount?: PlayerCountOption;
+  activeSeatOrder?: PlayerSeatColor[];
+  tableId?: string;
+  tableMode?: 'direct' | 'quick_join' | 'private_table';
   stakeETB: number;
   poolETB: number;
   commissionRate?: number;
   commissionETB: number;
   winnerPayoutETB: number;
-  players: Record<PlayerSeatColor, MatchPlayerSeat>;
-  tokens: Record<PlayerSeatColor, [number, number, number, number]>;
+  players: MatchPlayersMap;
+  tokens: MatchTokensMap;
   currentTurn: PlayerSeatColor;
   diceValue: number | null;
   consecutiveSixes: number;
@@ -260,6 +323,7 @@ export interface AdminDashboardPayload {
   depositAuditLogs?: DepositAuditLogEntry[];
   recentMatches: Array<{
     id: string;
+    playerCount?: PlayerCountOption;
     stakeETB: number;
     poolETB: number;
     commissionETB: number;

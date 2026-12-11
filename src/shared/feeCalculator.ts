@@ -20,10 +20,12 @@ export function getCommissionPercent(rate: unknown, fallback = 0.05): number {
 
 export function calculateMatchEconomics(
   stakeETB: number,
-  commissionRate: unknown
+  commissionRate: unknown,
+  playerCount: 2 | 3 | 4 = 2
 ): MatchEconomics {
   const safeStake = Math.max(0, Math.round((Number(stakeETB) || 0) * 100) / 100);
-  const poolETB = Math.round(safeStake * 2 * 100) / 100;
+  const safePlayers = playerCount === 3 || playerCount === 4 ? playerCount : 2;
+  const poolETB = Math.round(safeStake * safePlayers * 100) / 100;
   const rate = sanitizeCommissionRate(commissionRate);
   const commissionPercent = Math.round(rate * 10000) / 100;
   const commissionETB = Math.round(poolETB * rate * 100) / 100;

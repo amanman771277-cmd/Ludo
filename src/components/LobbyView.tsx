@@ -10,11 +10,18 @@ import {
   Swords,
   UserCheck,
   UserPlus,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
-import type { FavoritePlayerEntry, SystemConfig, UserProfile } from '../shared/types';
+import type {
+  FavoritePlayerEntry,
+  LudoTableRoom,
+  PlayerCountOption,
+  SystemConfig,
+  UserProfile,
+} from '../shared/types';
 import type { AuthModalMode } from './AuthModal';
 import { toSafeArray } from '../services/dbMappers';
 import { calculateMatchEconomics, getCommissionPercent } from '../shared/feeCalculator';
@@ -29,16 +36,24 @@ export interface FavoritePlayerTarget {
 interface LobbyViewProps {
   user: UserProfile | null;
   publicTier: number;
+  selectedPlayerCount: PlayerCountOption;
   config: SystemConfig;
   onlineInTier: UserProfile[];
   allOnlinePlayers?: UserProfile[];
   tierCounts: Record<number, number>;
   sentChallengeIds: Set<string>;
   favoriteIds?: Set<string>;
+  activeTable?: LudoTableRoom | null;
+  publicTables?: LudoTableRoom[];
   onSelectTier: (tier: number) => void;
+  onSelectPlayerCount: (count: PlayerCountOption) => void;
   onOpenAuth: (mode?: AuthModalMode) => void;
   onSendChallenge: (toUserId: string, stakeETB: number) => void;
-  onPlayBot: (stakeETB: number) => void;
+  onPlayBot: (stakeETB: number, playerCount: PlayerCountOption) => void;
+  onQuickJoinTable: (playerCount: PlayerCountOption, stakeETB: number) => void;
+  onCreatePrivateTable: (playerCount: PlayerCountOption, stakeETB: number) => void;
+  onInviteToTable: (tableId: string, targetUserId: string) => void;
+  onLeaveTable: (tableId: string) => void;
   onOpenWalletDeposit: () => void;
   onToggleFavorite?: (target: FavoritePlayerTarget) => void;
   onSearchPlayers?: (query: string) => Promise<UserProfile[]>;
@@ -64,16 +79,24 @@ function isRealActiveHuman(p: UserProfile | null | undefined, currentUserId?: st
 export function LobbyView({
   user,
   publicTier,
+  selectedPlayerCount,
   config,
   onlineInTier,
   allOnlinePlayers = [],
   tierCounts,
   sentChallengeIds,
   favoriteIds,
+  activeTable = null,
+  publicTables = [],
   onSelectTier,
+  onSelectPlayerCount,
   onOpenAuth,
   onSendChallenge,
   onPlayBot,
+  onQuickJoinTable,
+  onCreatePrivateTable,
+  onInviteToTable,
+  onLeaveTable,
   onOpenWalletDeposit,
   onToggleFavorite,
   onSearchPlayers,
@@ -137,7 +160,8 @@ export function LobbyView({
       (p) =>
         p.displayName.toLowerCase().includes(norm) ||
         p.handle.replace(/^@+/, '').toLowerCase().includes(norm) ||
-        (p.telegramUsername ? p.telegramUsername.toLowerCase().includes(norm) : false)
+        (p.telegramUsername ? p.telegramUsername.toLowerCase().includes(norm) : false) ||
+        (p.telegramId ? p.telegramId.toLowerCase().includes(norm) : false)
     );
     setSearchResults(immediateLocal);
 
@@ -188,7 +212,11 @@ export function LobbyView({
     sentChallengeIds instanceof Set ? sentChallengeIds : new Set<string>();
 
   const activeTier = user ? user.currentTier : publicTier;
-  const activeEconomics = calculateMatchEconomics(activeTier, config?.commissionRate);
+  const activeEconomics = calculateMatchEconomics(
+    activeTier,
+    config?.commissionRate,
+    selectedPlayerCount
+  );
   const { poolETB, commissionETB, winnerPayoutETB, commissionPercent } = activeEconomics;
   const canAffordTier = user ? user.balanceETB >= activeTier : true;
   const insufficientBalance = Boolean(user && !canAffordTier);
@@ -197,6 +225,23 @@ export function LobbyView({
     : 0;
 
   const isSearchActive = searchQuery.trim().length > 0;
+  const safePublicTables = useMemo(
+    () =>
+      toSafeArray<LudoTableRoom>(publicTables).filter(
+        (t) =>
+          t &&
+          t.status === 'waiting' &&
+          (!activeTable || t.id !== activeTable.id)
+      ),
+    [publicTables, activeTable]
+  );
+  const isHostingOpenTable = Boolean(
+    user &&
+      activeTable &&
+      activeTable.status === 'waiting' &&
+      activeTable.hostUserId === user.id &&
+      activeTable.seats.some((s) => s.userId === null)
+  );
 
   const formatSecondaryHandle = (handle: string, telegramUsername?: string) => {
     const cleanHandle = handle?.trim() || '@player';
@@ -279,9 +324,41 @@ export function LobbyView({
 
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
-            {copy.lobby.stakeTiersTitle}
-          </h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="font-display text-lg font-semibold text-[#F3F6F4]">
+              {copy.lobby.stakeTiersTitle}
+            </h2>
+            <div
+              role="group"
+              aria-label={copy.lobby.playerCountTitle}
+              className="inline-flex items-center rounded-xl border border-white/10 bg-[#0E1814] p-1"
+            >
+              {([2, 3, 4] as const).map((count) => {
+                const active = selectedPlayerCount === count;
+                const label =
+                  count === 2
+                    ? copy.lobby.players2
+                    : count === 3
+                      ? copy.lobby.players3
+                      : copy.lobby.players4;
+                return (
+                  <button
+                    key={count}
+                    type="button"
+                    data-testid={`player-count-${count}`}
+                    onClick={() => onSelectPlayerCount(count)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[#D4AF37] text-[#0A110E]'
+                        : 'text-[#A3B3AA] hover:text-[#F3F6F4]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-[#A3B3AA] tabular-nums">
             <span>
               {copy.lobby.poolLabel}: <strong className="text-[#F3F6F4]">{poolETB} ETB</strong>
@@ -302,7 +379,11 @@ export function LobbyView({
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-5">
           {safeStakeTiers.map((tier) => {
             const isSelected = activeTier === tier;
-            const tierWin = calculateMatchEconomics(tier, config?.commissionRate).winnerPayoutETB;
+            const tierWin = calculateMatchEconomics(
+              tier,
+              config?.commissionRate,
+              selectedPlayerCount
+            ).winnerPayoutETB;
             const onlineCount = safeTierCounts[tier] ?? 0;
             const tierAffordable = !user || user.balanceETB >= tier;
 
@@ -343,6 +424,222 @@ export function LobbyView({
           })}
         </div>
       </div>
+
+      {/* Active Waiting Table Room OR 3 & 4-Player Quick Join / Private Table Panel */}
+      {(activeTable || selectedPlayerCount >= 3 || safePublicTables.length > 0) && (
+        <div
+          data-testid="lobby-multiplayer-tables"
+          className="rounded-2xl border border-[#D4AF37]/30 bg-[#13201A] p-4 sm:p-6 space-y-4"
+        >
+          {activeTable ? (
+            <div data-testid="active-waiting-table" className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-lg font-bold text-[#F3F6F4]">
+                      {copy.lobby.waitingTableTitle}
+                    </h2>
+                    <span className="rounded-md border border-[#D4AF37]/40 bg-[#D4AF37]/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#D4AF37]">
+                      {activeTable.mode === 'private_table'
+                        ? copy.lobby.privateTableBadge
+                        : copy.lobby.publicTableBadge}
+                    </span>
+                    <span className="rounded-md border border-white/10 bg-[#0E1814] px-2 py-0.5 font-mono text-[11px] text-[#CBD5CF]">
+                      {activeTable.playerCount} {copy.lobby.playersWord} ·{' '}
+                      {activeTable.stakeETB.toLocaleString()} ETB
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-[#A3B3AA]">
+                    {copy.lobby.waitingForPlayersHint}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="leave-table-btn"
+                  onClick={() => onLeaveTable(activeTable.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/15 px-3.5 py-2 text-xs font-semibold text-[#FCA5A5] hover:bg-[#DC2626]/25 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {copy.lobby.leaveTableBtn}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {activeTable.seats.map((seat) => {
+                  const dotColor =
+                    seat.color === 'red'
+                      ? 'bg-[#EF233C]'
+                      : seat.color === 'green'
+                        ? 'bg-[#00A651]'
+                        : seat.color === 'yellow'
+                          ? 'bg-[#F5B700]'
+                          : 'bg-[#0077E6]';
+                  const seatLabel =
+                    seat.color === 'red'
+                      ? copy.arena.redLabel
+                      : seat.color === 'green'
+                        ? copy.arena.greenLabel
+                        : seat.color === 'yellow'
+                          ? copy.arena.yellowLabel
+                          : copy.arena.blueLabel;
+
+                  return (
+                    <div
+                      key={seat.color}
+                      className={`rounded-xl border p-3.5 ${
+                        seat.userId
+                          ? 'border-[#4ADE80]/30 bg-[#0E1814]'
+                          : 'border-dashed border-white/15 bg-[#0E1814]/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-[#CBD5CF]">
+                          <span className={`h-2.5 w-2.5 rounded-full ${dotColor}`} />
+                          {seatLabel}
+                        </span>
+                        <span className="font-mono text-[10px] text-[#8E9F96]">
+                          {seat.userId ? copy.lobby.onlineBadge : copy.lobby.openSeatLabel}
+                        </span>
+                      </div>
+                      <p className="mt-2 truncate font-display text-sm font-semibold text-[#F3F6F4]">
+                        {seat.displayName ?? copy.lobby.openSeatLabel}
+                      </p>
+                      {seat.handle && (
+                        <p className="truncate font-mono text-[11px] text-[#8E9F96]">
+                          {seat.handle}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {isHostingOpenTable && (
+                <p className="text-xs text-[#D4AF37]">
+                  {copy.lobby.searchInviteHint}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#F3F6F4] flex items-center gap-2">
+                    <Users className="h-5 w-5 text-[#D4AF37]" />
+                    {copy.lobby.tablesPanelTitle}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#A3B3AA]">
+                    {copy.lobby.tablesPanelSubtitle}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    data-testid="quick-join-table-btn"
+                    onClick={() => {
+                      if (!user) {
+                        onOpenAuth('login');
+                        return;
+                      }
+                      if (insufficientBalance) {
+                        setDepositPromptTarget({
+                          displayName: `${selectedPlayerCount} ${copy.lobby.playersWord} · ${copy.lobby.quickJoinBtn}`,
+                          stakeETB: activeTier,
+                        });
+                        return;
+                      }
+                      onQuickJoinTable(selectedPlayerCount, activeTier);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    {copy.lobby.quickJoinBtn} ({selectedPlayerCount}P · {activeTier.toLocaleString()} ETB)
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="create-private-table-btn"
+                    onClick={() => {
+                      if (!user) {
+                        onOpenAuth('login');
+                        return;
+                      }
+                      if (insufficientBalance) {
+                        setDepositPromptTarget({
+                          displayName: `${selectedPlayerCount} ${copy.lobby.playersWord} · ${copy.lobby.privateTableBadge}`,
+                          stakeETB: activeTier,
+                        });
+                        return;
+                      }
+                      onCreatePrivateTable(selectedPlayerCount, activeTier);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/45 bg-[#182922] px-4 py-2 text-xs font-semibold text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    {copy.lobby.createPrivateTableBtn} ({selectedPlayerCount}P)
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 border-t border-white/10 pt-3.5">
+                <p className="font-mono text-xs font-semibold text-[#CBD5CF]">
+                  {copy.lobby.publicTablesTitle} ({safePublicTables.length})
+                </p>
+                {safePublicTables.length === 0 ? (
+                  <p className="text-xs text-[#8E9F96]">{copy.lobby.noPublicTables}</p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                    {safePublicTables.map((tbl) => {
+                      const filled = tbl.seats.filter((s) => Boolean(s.userId)).length;
+                      const tblAffordable = !user || user.balanceETB >= tbl.stakeETB;
+                      return (
+                        <div
+                          key={tbl.id}
+                          className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0E1814] p-3.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-display text-sm font-semibold text-[#F3F6F4]">
+                              {tbl.playerCount} {copy.lobby.playersWord} · {tbl.stakeETB.toLocaleString()} ETB
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-[#A3B3AA] tabular-nums">
+                              {filled}/{tbl.playerCount} {copy.lobby.seatsFilledSuffix} ·{' '}
+                              {tbl.seats
+                                .filter((s) => s.displayName)
+                                .map((s) => s.displayName)
+                                .join(', ')}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!user) {
+                                onOpenAuth('login');
+                                return;
+                              }
+                              if (!tblAffordable) {
+                                setDepositPromptTarget({
+                                  displayName: `${tbl.playerCount} ${copy.lobby.playersWord}`,
+                                  stakeETB: tbl.stakeETB,
+                                });
+                                return;
+                              }
+                              onQuickJoinTable(tbl.playerCount, tbl.stakeETB);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1C3328] px-3 py-2 text-xs font-semibold text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            {copy.lobby.joinSeatBtn}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {user && (
         <div
@@ -417,55 +714,73 @@ export function LobbyView({
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {isOnline && (
-                        <button
-                          type="button"
-                          disabled={challengeDisabled}
-                          title={
-                            insufficientBalance
-                              ? `${copy.lobby.insufficientBalance} (${user.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
-                              : !oppCanAfford
-                                ? copy.lobby.opponentBelowTier
-                                : undefined
-                          }
-                          onClick={() => {
-                            if (insufficientBalance) {
-                              setDepositPromptTarget({
-                                displayName: livePlayer?.displayName ?? fav.displayName,
-                                stakeETB: activeTier,
-                              });
-                              return;
+                      {isOnline && (() => {
+                        const tableInvited = Boolean(
+                          isHostingOpenTable && activeTable?.invitedUserIds.includes(fav.userId)
+                        );
+                        const tableAlreadySeated = Boolean(
+                          isHostingOpenTable && activeTable?.seats.some((s) => s.userId === fav.userId)
+                        );
+                        const isInviteAction = isHostingOpenTable && activeTable;
+                        const btnSent = isInviteAction ? (tableInvited || tableAlreadySeated) : alreadySent;
+                        const btnDisabled = isInviteAction
+                          ? !isOnline || btnSent || (livePlayer ? livePlayer.balanceETB < activeTable.stakeETB : false)
+                          : challengeDisabled;
+
+                        return (
+                          <button
+                            type="button"
+                            disabled={btnDisabled}
+                            title={
+                              insufficientBalance
+                                ? `${copy.lobby.insufficientBalance} (${user.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
+                                : !oppCanAfford
+                                  ? copy.lobby.opponentBelowTier
+                                  : undefined
                             }
-                            onSendChallenge(fav.userId, activeTier);
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                            alreadySent
-                              ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
-                              : challengeDisabled
-                                ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                                : insufficientBalance
-                                  ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
-                                  : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
-                          }`}
-                        >
-                          {alreadySent ? (
-                            <>
-                              <Send className="h-3.5 w-3.5" />
-                              {copy.lobby.requestSent}
-                            </>
-                          ) : insufficientBalance ? (
-                            <>
-                              <Lock className="h-3.5 w-3.5" />
-                              {copy.lobby.playRequest}
-                            </>
-                          ) : (
-                            <>
-                              <Swords className="h-3.5 w-3.5" />
-                              {copy.lobby.playRequest}
-                            </>
-                          )}
-                        </button>
-                      )}
+                            onClick={() => {
+                              if (isInviteAction && activeTable) {
+                                onInviteToTable(activeTable.id, fav.userId);
+                                return;
+                              }
+                              if (insufficientBalance) {
+                                setDepositPromptTarget({
+                                  displayName: livePlayer?.displayName ?? fav.displayName,
+                                  stakeETB: activeTier,
+                                });
+                                return;
+                              }
+                              onSendChallenge(fav.userId, activeTier);
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                              btnSent
+                                ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                                : btnDisabled
+                                  ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                                  : insufficientBalance
+                                    ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                                    : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                            }`}
+                          >
+                            {btnSent ? (
+                              <>
+                                <Send className="h-3.5 w-3.5" />
+                                {isInviteAction ? copy.lobby.tableInviteSentBadge : copy.lobby.requestSent}
+                              </>
+                            ) : insufficientBalance && !isInviteAction ? (
+                              <>
+                                <Lock className="h-3.5 w-3.5" />
+                                {copy.lobby.playRequest}
+                              </>
+                            ) : (
+                              <>
+                                <Swords className="h-3.5 w-3.5" />
+                                {isInviteAction ? copy.lobby.inviteToTableBtn : copy.lobby.playRequest}
+                              </>
+                            )}
+                          </button>
+                        );
+                      })()}
 
                       {onToggleFavorite && (
                         <button
@@ -519,11 +834,15 @@ export function LobbyView({
             <button
               type="button"
               data-testid="lobby-play-bot-button"
-              onClick={() => (user ? onPlayBot(0) : onOpenAuth('login'))}
+              onClick={() => (user ? onPlayBot(0, selectedPlayerCount) : onOpenAuth('login'))}
               className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Bot className="h-4 w-4" />
-              {user ? copy.lobby.playBot : copy.lobby.loginToPlay}
+              {user
+                ? selectedPlayerCount >= 3
+                  ? `${selectedPlayerCount}P · ${copy.lobby.playBotsFreeMulti}`
+                  : copy.lobby.playBot
+                : copy.lobby.loginToPlay}
             </button>
           </div>
         </div>
@@ -652,59 +971,77 @@ export function LobbyView({
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        {isOnline && (
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            title={
-                              insufficientBalance
-                                ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
-                                : !oppCanAfford
-                                  ? copy.lobby.opponentBelowTier
-                                  : undefined
-                            }
-                            onClick={() => {
-                              if (!user) {
-                                onOpenAuth('login');
-                                return;
+                        {isOnline && (() => {
+                          const tableInvited = Boolean(
+                            isHostingOpenTable && activeTable?.invitedUserIds.includes(player.id)
+                          );
+                          const tableSeated = Boolean(
+                            isHostingOpenTable && activeTable?.seats.some((s) => s.userId === player.id)
+                          );
+                          const isInviteAction = isHostingOpenTable && activeTable;
+                          const btnSent = isInviteAction ? (tableInvited || tableSeated) : alreadySent;
+                          const btnDisabled = isInviteAction
+                            ? !isOnline || btnSent || player.balanceETB < activeTable.stakeETB
+                            : disabled;
+
+                          return (
+                            <button
+                              type="button"
+                              disabled={btnDisabled}
+                              title={
+                                insufficientBalance
+                                  ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
+                                  : !oppCanAfford
+                                    ? copy.lobby.opponentBelowTier
+                                    : undefined
                               }
-                              if (insufficientBalance) {
-                                setDepositPromptTarget({
-                                  displayName: player.displayName,
-                                  stakeETB: activeTier,
-                                });
-                                return;
-                              }
-                              onSendChallenge(player.id, activeTier);
-                            }}
-                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                              alreadySent
-                                ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
-                                : disabled
-                                  ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                                  : insufficientBalance
-                                    ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
-                                    : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
-                            }`}
-                          >
-                            {alreadySent ? (
-                              <>
-                                <Send className="h-3.5 w-3.5" />
-                                {copy.lobby.requestSent}
-                              </>
-                            ) : insufficientBalance ? (
-                              <>
-                                <Lock className="h-3.5 w-3.5" />
-                                {copy.lobby.playRequest}
-                              </>
-                            ) : (
-                              <>
-                                <Swords className="h-3.5 w-3.5" />
-                                {copy.lobby.playRequest}
-                              </>
-                            )}
-                          </button>
-                        )}
+                              onClick={() => {
+                                if (!user) {
+                                  onOpenAuth('login');
+                                  return;
+                                }
+                                if (isInviteAction && activeTable) {
+                                  onInviteToTable(activeTable.id, player.id);
+                                  return;
+                                }
+                                if (insufficientBalance) {
+                                  setDepositPromptTarget({
+                                    displayName: player.displayName,
+                                    stakeETB: activeTier,
+                                  });
+                                  return;
+                                }
+                                onSendChallenge(player.id, activeTier);
+                              }}
+                              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                                btnSent
+                                  ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                                  : btnDisabled
+                                    ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                                    : insufficientBalance && !isInviteAction
+                                      ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                                      : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                              }`}
+                            >
+                              {btnSent ? (
+                                <>
+                                  <Send className="h-3.5 w-3.5" />
+                                  {isInviteAction ? copy.lobby.tableInviteSentBadge : copy.lobby.requestSent}
+                                </>
+                              ) : insufficientBalance && !isInviteAction ? (
+                                <>
+                                  <Lock className="h-3.5 w-3.5" />
+                                  {copy.lobby.playRequest}
+                                </>
+                              ) : (
+                                <>
+                                  <Swords className="h-3.5 w-3.5" />
+                                  {isInviteAction ? copy.lobby.inviteToTableBtn : copy.lobby.playRequest}
+                                </>
+                              )}
+                            </button>
+                          );
+                        })()}
 
                         {onToggleFavorite && (
                           <button
@@ -809,57 +1146,77 @@ export function LobbyView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      title={
-                        insufficientBalance
-                          ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
-                          : !oppCanAfford
-                            ? copy.lobby.opponentBelowTier
-                            : undefined
-                      }
-                      onClick={() => {
-                        if (!user) {
-                          onOpenAuth('login');
-                          return;
-                        }
-                        if (insufficientBalance) {
-                          setDepositPromptTarget({
-                            displayName: opponent.displayName,
-                            stakeETB: activeTier,
-                          });
-                          return;
-                        }
-                        onSendChallenge(opponent.id, activeTier);
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                        alreadySent
-                          ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
-                          : disabled
-                            ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
-                            : insufficientBalance
-                              ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
-                              : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
-                      }`}
-                    >
-                      {alreadySent ? (
-                        <>
-                          <Send className="h-3.5 w-3.5" />
-                          {copy.lobby.requestSent}
-                        </>
-                      ) : insufficientBalance ? (
-                        <>
-                          <Lock className="h-3.5 w-3.5" />
-                          {copy.lobby.playRequest}
-                        </>
-                      ) : (
-                        <>
-                          <Swords className="h-3.5 w-3.5" />
-                          {copy.lobby.playRequest}
-                        </>
-                      )}
-                    </button>
+                    {(() => {
+                      const tableInvited = Boolean(
+                        isHostingOpenTable && activeTable?.invitedUserIds.includes(opponent.id)
+                      );
+                      const tableSeated = Boolean(
+                        isHostingOpenTable && activeTable?.seats.some((s) => s.userId === opponent.id)
+                      );
+                      const isInviteAction = isHostingOpenTable && activeTable;
+                      const btnSent = isInviteAction ? (tableInvited || tableSeated) : alreadySent;
+                      const btnDisabled = isInviteAction
+                        ? btnSent || opponent.balanceETB < activeTable.stakeETB
+                        : disabled;
+
+                      return (
+                        <button
+                          type="button"
+                          disabled={btnDisabled}
+                          title={
+                            insufficientBalance
+                              ? `${copy.lobby.insufficientBalance} (${user?.balanceETB.toLocaleString()} ETB / ${activeTier.toLocaleString()} ETB)`
+                              : !oppCanAfford
+                                ? copy.lobby.opponentBelowTier
+                                : undefined
+                          }
+                          onClick={() => {
+                            if (!user) {
+                              onOpenAuth('login');
+                              return;
+                            }
+                            if (isInviteAction && activeTable) {
+                              onInviteToTable(activeTable.id, opponent.id);
+                              return;
+                            }
+                            if (insufficientBalance) {
+                              setDepositPromptTarget({
+                                displayName: opponent.displayName,
+                                stakeETB: activeTier,
+                              });
+                              return;
+                            }
+                            onSendChallenge(opponent.id, activeTier);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                            btnSent
+                              ? 'border border-[#D4AF37]/40 bg-[#D4AF37]/10 text-[#D4AF37] cursor-default'
+                              : btnDisabled
+                                ? 'border border-white/10 bg-white/5 text-[#73857C] cursor-not-allowed'
+                                : insufficientBalance && !isInviteAction
+                                  ? 'border border-[#F59E0B]/45 bg-[#F59E0B]/10 text-[#FDE68A] hover:bg-[#F59E0B]/20 cursor-pointer'
+                                  : 'bg-[#1C3328] text-[#F3F6F4] hover:bg-[#D4AF37] hover:text-[#0A110E] cursor-pointer'
+                          }`}
+                        >
+                          {btnSent ? (
+                            <>
+                              <Send className="h-3.5 w-3.5" />
+                              {isInviteAction ? copy.lobby.tableInviteSentBadge : copy.lobby.requestSent}
+                            </>
+                          ) : insufficientBalance && !isInviteAction ? (
+                            <>
+                              <Lock className="h-3.5 w-3.5" />
+                              {copy.lobby.playRequest}
+                            </>
+                          ) : (
+                            <>
+                              <Swords className="h-3.5 w-3.5" />
+                              {isInviteAction ? copy.lobby.inviteToTableBtn : copy.lobby.playRequest}
+                            </>
+                          )}
+                        </button>
+                      );
+                    })()}
 
                     {insufficientBalance && !alreadySent && (
                       <button
@@ -960,7 +1317,7 @@ export function LobbyView({
                 data-testid="lobby-deposit-prompt-play-bot"
                 onClick={() => {
                   setDepositPromptTarget(null);
-                  onPlayBot(0);
+                  onPlayBot(0, selectedPlayerCount);
                 }}
                 className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#13201A] px-4 py-2.5 text-xs font-semibold text-[#F3F6F4] hover:border-[#D4AF37]/50 hover:text-[#D4AF37] transition-colors cursor-pointer"
               >

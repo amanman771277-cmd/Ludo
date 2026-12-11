@@ -8,6 +8,7 @@ import { VictoryConfetti } from './VictoryConfetti';
 import { soundFX } from '../utils/sound';
 import { normalizeTokenTuple, toSafeArray } from '../services/dbMappers';
 import { getMatchCommissionPercent } from '../shared/feeCalculator';
+import { ALL_SEAT_COLORS, getActiveSeatOrder } from '../shared/ludoEngine';
 
 interface MatchArenaProps {
   match: MatchState | null;
@@ -110,8 +111,7 @@ export function MatchArena({
   presentedMatchRef.current = presentedMatch;
 
   const match = propMatch ? presentedMatch ?? propMatch : null;
-  const safeRedTokens = normalizeTokenTuple(match?.tokens?.red);
-  const safeYellowTokens = normalizeTokenTuple(match?.tokens?.yellow);
+  const activeSeatOrder = match ? getActiveSeatOrder(match) : (['red', 'yellow'] as PlayerSeatColor[]);
   const safeLegalTokenIndices = toSafeArray<number>(match?.legalTokenIndices);
   const safeMoveLog = toSafeArray<MatchMoveLogItem>(match?.moveLog);
 
@@ -248,11 +248,10 @@ export function MatchArena({
   }, [match?.diceValue, match?.updatedAt]);
 
   const myColor: PlayerSeatColor | null =
-    match?.players?.red?.userId === currentUserId
-      ? 'red'
-      : match?.players?.yellow?.userId === currentUserId
-        ? 'yellow'
-        : null;
+    match
+      ? ALL_SEAT_COLORS.find((color) => match.players?.[color]?.userId === currentUserId) ?? null
+      : null;
+  const isMySeatEliminated = Boolean(myColor && match?.players?.[myColor]?.eliminated);
 
   const isWinnerMe = Boolean(match?.phase === 'FINISHED' && match.winner && match.winner === myColor);
   const isDefeatMe = Boolean(
@@ -297,23 +296,30 @@ export function MatchArena({
   const effectiveNow = Math.max(now, serverSyncedNow);
   const turnClockNow = isRtdbMatch ? now + (serverSyncedNow - Date.now()) : now;
 
-  const isMyTurn = myColor !== null && match.currentTurn === myColor;
+  const isMyTurn = !isMySeatEliminated && myColor !== null && match.currentTurn === myColor;
   const canRoll = isMyTurn && match.phase === 'ROLL' && !actionBusy && !isPawnAnimating;
   const secondsLeft = Math.max(0, Math.min(20, Math.ceil((match.turnDeadline - turnClockNow) / 1000)));
   const timerPct = Math.min(100, (secondsLeft / 20) * 100);
 
-  const redHomeCount = safeRedTokens.filter((p) => p === 56).length;
-  const yellowHomeCount = safeYellowTokens.filter((p) => p === 56).length;
-
-  const opponentColor: PlayerSeatColor | null =
-    myColor === 'red' ? 'yellow' : myColor === 'yellow' ? 'red' : null;
-  const opponentSeat = opponentColor ? match.players?.[opponentColor] : null;
   const isFreeBotMatch =
     match.stakeETB <= 0 ||
-    Boolean(match.players?.red?.isBot || match.players?.yellow?.isBot);
+    activeSeatOrder.some((color) => Boolean(match.players?.[color]?.isBot));
+  const disconnectedSeat = !isFreeBotMatch
+    ? activeSeatOrder
+        .map((color) => match.players?.[color])
+        .find(
+          (seat) =>
+            Boolean(seat) &&
+            seat!.userId !== currentUserId &&
+            !seat!.isBot &&
+            !seat!.eliminated &&
+            !seat!.connected &&
+            typeof seat!.disconnectedAt === 'number'
+        ) ?? null
+    : null;
   const disconnectSecondsLeft =
-    !isFreeBotMatch && opponentSeat && !opponentSeat.connected && opponentSeat.disconnectedAt
-      ? Math.max(0, Math.ceil((opponentSeat.disconnectedAt + 30_000 - effectiveNow) / 1000))
+    disconnectedSeat && disconnectedSeat.disconnectedAt
+      ? Math.max(0, Math.ceil((disconnectedSeat.disconnectedAt + 30_000 - effectiveNow) / 1000))
       : null;
 
   const handleToggleMute = () => {
@@ -363,7 +369,11 @@ export function MatchArena({
       <div className="mb-3 sm:mb-5 flex flex-wrap items-center justify-between gap-2 sm:gap-4 border-b border-white/10 pb-3 sm:pb-4">
         <div className="min-w-0">
           <h1 className="font-display text-lg sm:text-2xl font-bold text-[#F3F6F4]">
-            {copy.arena.liveMatchTitle}
+            {activeSeatOrder.length === 4
+              ? copy.arena.liveMatch4Title
+              : activeSeatOrder.length === 3
+                ? copy.arena.liveMatch3Title
+                : copy.arena.liveMatchTitle}
           </h1>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums">
             {isFreeBotMatch ? (
@@ -438,7 +448,7 @@ export function MatchArena({
       )}
 
       {/* Opponent Disconnect / 30s Auto-Win Countdown Notice */}
-      {disconnectSecondsLeft !== null && match.phase !== 'FINISHED' && (
+      {disconnectSecondsLeft !== null && disconnectedSeat && match.phase !== 'FINISHED' && (
         <div
           role="status"
           data-testid="arena-disconnect-countdown"
@@ -447,7 +457,7 @@ export function MatchArena({
           <div className="flex items-center gap-2.5 min-w-0">
             <WifiOff className="h-4 w-4 shrink-0" />
             <span>
-              {opponentSeat?.displayName} {copy.arena.oppDisconnectedPrefix}{' '}
+              {disconnectedSeat.displayName} {copy.arena.oppDisconnectedPrefix}{' '}
               {copy.arena.oppDisconnectedMid} {match.winnerPayoutETB} ETB{' '}
               {copy.arena.oppDisconnectedEnd}{' '}
               <strong className="font-mono tabular-nums">{disconnectSecondsLeft}s</strong>{' '}
@@ -613,23 +623,19 @@ export function MatchArena({
                 </div>
 
             {match.phase === 'FINISHED' && (() => {
-              const oppSeat =
-                match.players.red.userId === currentUserId
-                  ? match.players.yellow
-                  : match.players.yellow.userId === currentUserId
-                    ? match.players.red
-                    : null;
-              const canFavoriteOpp = Boolean(
-                onToggleFavorite &&
-                  oppSeat &&
-                  oppSeat.userId &&
-                  !oppSeat.isBot &&
-                  oppSeat.userId !== 'bot_club' &&
-                  oppSeat.userId !== currentUserId
-              );
-              const isOppFavorited = Boolean(
-                canFavoriteOpp && oppSeat && favoriteIds?.has(oppSeat.userId)
-              );
+              const humanOpponents = activeSeatOrder
+                .map((color) => match.players?.[color])
+                .filter(
+                  (seat): seat is NonNullable<typeof seat> =>
+                    Boolean(
+                      seat &&
+                        seat.userId &&
+                        !seat.isBot &&
+                        !seat.userId.startsWith('bot_') &&
+                        !seat.userId.startsWith('addis_club_bot') &&
+                        seat.userId !== currentUserId
+                    )
+                );
 
               return (
                 <div className="mt-3 flex flex-col gap-2">
@@ -641,31 +647,45 @@ export function MatchArena({
                     <ArrowLeft className="h-4 w-4" />
                     {copy.arena.playAgain}
                   </button>
-                  {canFavoriteOpp && oppSeat && onToggleFavorite && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onToggleFavorite({
-                          userId: oppSeat.userId,
-                          displayName: oppSeat.displayName,
-                          handle: `@${
-                            oppSeat.displayName
-                              .toLowerCase()
-                              .replace(/[^a-z0-9_]/g, '')
-                              .slice(0, 18) || oppSeat.userId.slice(-6)
-                          }`,
-                        })
-                      }
-                      className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                        isOppFavorited
-                          ? 'border-[#D4AF37]/50 bg-[#D4AF37]/15 text-[#D4AF37]'
-                          : 'border-white/15 bg-[#0E1814] text-[#E5ECE8] hover:border-[#D4AF37]/45 hover:text-[#D4AF37]'
-                      }`}
-                    >
-                      <Star className={`h-3.5 w-3.5 ${isOppFavorited ? 'fill-[#D4AF37]' : ''}`} />
-                      {isOppFavorited ? copy.lobby.favoritedLabel : copy.lobby.favoriteAdd}
-                    </button>
-                  )}
+                  {onToggleFavorite &&
+                    humanOpponents.map((oppSeat) => {
+                      const isOppFavorited = Boolean(favoriteIds?.has(oppSeat.userId));
+                      const label =
+                        humanOpponents.length > 1
+                          ? isOppFavorited
+                            ? `${copy.lobby.favoritedLabel} (${oppSeat.displayName})`
+                            : `${copy.arena.favoritePlayerPrefix} ${oppSeat.displayName}`
+                          : isOppFavorited
+                            ? copy.lobby.favoritedLabel
+                            : copy.lobby.favoriteAdd;
+
+                      return (
+                        <button
+                          key={oppSeat.userId}
+                          type="button"
+                          onClick={() =>
+                            onToggleFavorite({
+                              userId: oppSeat.userId,
+                              displayName: oppSeat.displayName,
+                              handle: `@${
+                                oppSeat.displayName
+                                  .toLowerCase()
+                                  .replace(/[^a-z0-9_]/g, '')
+                                  .slice(0, 18) || oppSeat.userId.slice(-6)
+                              }`,
+                            })
+                          }
+                          className={`flex w-full items-center justify-center gap-2 rounded-lg border px-4 py-2 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                            isOppFavorited
+                              ? 'border-[#D4AF37]/50 bg-[#D4AF37]/15 text-[#D4AF37]'
+                              : 'border-white/15 bg-[#0E1814] text-[#E5ECE8] hover:border-[#D4AF37]/45 hover:text-[#D4AF37]'
+                          }`}
+                        >
+                          <Star className={`h-3.5 w-3.5 ${isOppFavorited ? 'fill-[#D4AF37]' : ''}`} />
+                          <span className="truncate">{label}</span>
+                        </button>
+                      );
+                    })}
                 </div>
               );
             })()}
@@ -673,60 +693,98 @@ export function MatchArena({
 
           {/* Player Cards */}
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-1 lg:gap-3">
-            {(['red', 'yellow'] as const).map((seatColor) => {
+            {activeSeatOrder.map((seatColor) => {
               const seat = match.players?.[seatColor];
               if (!seat) return null;
               const isTurn = match.currentTurn === seatColor && match.phase !== 'FINISHED';
               const isSeatWinner = match.phase === 'FINISHED' && match.winner === seatColor;
-              const homeCount = seatColor === 'red' ? redHomeCount : yellowHomeCount;
+              const homeCount = normalizeTokenTuple(match.tokens?.[seatColor]).filter(
+                (p) => p === 56
+              ).length;
               const isMe = seat.userId === currentUserId;
+              const isEliminated = Boolean(seat.eliminated);
+              const colorLabel =
+                seatColor === 'red'
+                  ? copy.arena.redLabel
+                  : seatColor === 'green'
+                    ? copy.arena.greenLabel
+                    : seatColor === 'yellow'
+                      ? copy.arena.yellowLabel
+                      : copy.arena.blueLabel;
+
               const crestSrc =
                 seatColor === 'red'
                   ? '/src/assets/images/crest_player_red_1795462616628.jpg'
-                  : '/src/assets/images/crest_player_yellow_1795462616272.jpg';
-              const colorLabel =
-                seatColor === 'red' ? copy.arena.redLabel : copy.arena.yellowLabel;
+                  : seatColor === 'yellow'
+                    ? '/src/assets/images/crest_player_yellow_1795462616272.jpg'
+                    : null;
+
+              const badgeBgClass =
+                seatColor === 'green'
+                  ? 'border-[#00A651]/55 bg-[#00A651]/20 text-[#4ADE80]'
+                  : 'border-[#0077E6]/55 bg-[#0077E6]/20 text-[#60A5FA]';
 
               return (
                 <div
                   key={seatColor}
                   className={`flex items-center justify-between gap-2.5 sm:gap-4 rounded-xl border p-3 sm:p-3.5 transition-colors ${
-                    isTurn || isSeatWinner
-                      ? 'border-[#D4AF37] bg-[#182922]'
-                      : 'border-white/10 bg-[#13201A]'
+                    isEliminated
+                      ? 'border-white/5 bg-[#0E1814]/65 opacity-60'
+                      : isTurn || isSeatWinner
+                        ? 'border-[#D4AF37] bg-[#182922]'
+                        : 'border-white/10 bg-[#13201A]'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
-                    <div className="h-9 w-9 sm:h-11 sm:w-11 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0A110E]">
-                      <img
-                        src={crestSrc}
-                        alt={`${colorLabel} ${copy.arena.crestAltSuffix}`}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover"
-                      />
-                    </div>
+                    {crestSrc ? (
+                      <div className="h-9 w-9 sm:h-11 sm:w-11 shrink-0 overflow-hidden rounded-lg border border-white/15 bg-[#0A110E]">
+                        <img
+                          src={crestSrc}
+                          alt={`${colorLabel} ${copy.arena.crestAltSuffix}`}
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        aria-hidden="true"
+                        className={`flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-lg border font-display text-sm sm:text-base font-bold ${badgeBgClass}`}
+                      >
+                        {(seat.displayName || colorLabel).slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
                     <div className="min-w-0">
                       <p className="truncate font-display text-xs sm:text-base font-semibold text-[#F3F6F4]">
                         {seat.displayName} {isMe ? copy.arena.youTag : ''}
                       </p>
                       <p className="text-[11px] sm:text-xs text-[#A3B3AA] font-mono tabular-nums truncate">
                         {colorLabel} · {copy.arena.homeWord} {homeCount}/4
-                        {!seat.connected ? ` · ${copy.arena.offlineTag}` : ''}
+                        {isEliminated
+                          ? ` · ${copy.arena.eliminatedTag}`
+                          : !seat.connected
+                            ? ` · ${copy.arena.offlineTag}`
+                            : ''}
                       </p>
                     </div>
                   </div>
                   <div className="hidden sm:block text-right shrink-0">
                     <span
                       className={`inline-flex items-center gap-1 text-xs font-semibold whitespace-nowrap ${
-                        isTurn || isSeatWinner ? 'text-[#D4AF37]' : 'text-[#73857C]'
+                        isEliminated
+                          ? 'text-[#FCA5A5]'
+                          : isTurn || isSeatWinner
+                            ? 'text-[#D4AF37]'
+                            : 'text-[#73857C]'
                       }`}
                     >
                       {isSeatWinner && <Trophy className="h-3.5 w-3.5 shrink-0" />}
                       {isSeatWinner
                         ? copy.arena.winnerTag
-                        : isTurn
-                          ? copy.arena.activeTurn
-                          : copy.arena.waiting}
+                        : isEliminated
+                          ? copy.arena.eliminatedTag
+                          : isTurn
+                            ? copy.arena.activeTurn
+                            : copy.arena.waiting}
                     </span>
                   </div>
                 </div>
@@ -740,30 +798,37 @@ export function MatchArena({
               {copy.arena.matchFeedTitle}
             </h2>
             <div className="mt-3 max-h-52 space-y-2 overflow-y-auto pr-1">
-              {safeMoveLog.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="flex items-start justify-between gap-3 border-b border-white/5 pb-2 text-xs last:border-0"
-                >
-                  <div className="min-w-0">
-                    <span
-                      className={`font-semibold ${
-                        entry.color === 'red' ? 'text-[#FCA5A5]' : 'text-[#FDE047]'
-                      }`}
-                    >
-                      {entry.playerName}:
-                    </span>{' '}
-                    <span className="text-[#CBD5CF]">{tDynamic(entry.text)}</span>
+              {safeMoveLog.map((entry) => {
+                const entryColorClass =
+                  entry.color === 'red'
+                    ? 'text-[#FCA5A5]'
+                    : entry.color === 'green'
+                      ? 'text-[#4ADE80]'
+                      : entry.color === 'blue'
+                        ? 'text-[#60A5FA]'
+                        : 'text-[#FDE047]';
+
+                return (
+                  <div
+                    key={entry.id}
+                    className="flex items-start justify-between gap-3 border-b border-white/5 pb-2 text-xs last:border-0"
+                  >
+                    <div className="min-w-0">
+                      <span className={`font-semibold ${entryColorClass}`}>
+                        {entry.playerName}:
+                      </span>{' '}
+                      <span className="text-[#CBD5CF]">{tDynamic(entry.text)}</span>
+                    </div>
+                    <span className="font-mono text-[11px] text-[#73857C] tabular-nums shrink-0">
+                      {new Date(entry.timestamp).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })}
+                    </span>
                   </div>
-                  <span className="font-mono text-[11px] text-[#73857C] tabular-nums shrink-0">
-                    {new Date(entry.timestamp).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

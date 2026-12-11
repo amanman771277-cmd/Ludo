@@ -36,9 +36,14 @@ import {
 import { verifyTelegramWebAppAuth, type TelegramWebAppRawUser } from './telegramAuth.ts';
 import { store, WITHDRAWAL_REFUND_WINDOW_MS } from './store.ts';
 import {
+  ALL_SEAT_COLORS,
   applyTokenMove,
   chooseBotToken,
+  getActiveSeatOrder,
   getLegalTokenIndices,
+  getNextActiveSeatColor,
+  getSeatOrderForPlayerCount,
+  sanitizePlayerCount,
 } from '../src/shared/ludoEngine.ts';
 import {
   calculateMatchEconomics,
@@ -56,9 +61,15 @@ import type {
   DepositRecord,
   FavoritePlayerEntry,
   LedgerEntry,
+  LudoTableRoom,
+  MatchPlayersMap,
   MatchState,
+  MatchTokensMap,
+  PlayerCountOption,
   PlayerSeatColor,
   SmsLogRecord,
+  TableInvite,
+  TableRoomSeat,
   UserProfile,
   WithdrawalRequest,
 } from '../src/shared/types.ts';
@@ -131,8 +142,10 @@ export function createClubServer(): ClubServerInstance {
   };
 
   const getSeatColorForUser = (match: MatchState, userId: string): PlayerSeatColor | null => {
-    if (match.players.red.userId === userId) return 'red';
-    if (match.players.yellow.userId === userId) return 'yellow';
+    for (const color of ALL_SEAT_COLORS) {
+      const seat = match.players[color];
+      if (seat && seat.userId === userId) return color;
+    }
     return null;
   };
 
@@ -267,12 +280,54 @@ export function createClubServer(): ClubServerInstance {
     return true;
   };
 
+  const broadcastTablesState = () => {
+    const now = Date.now();
+    // Prune expired waiting tables (> 20 minutes)
+    for (const [tId, table] of store.tables.entries()) {
+      if (table.status === 'waiting' && now - table.updatedAt > 20 * 60_000) {
+        table.status = 'cancelled';
+        for (const inv of store.tableInvites.values()) {
+          if (inv.tableId === tId && inv.status === 'pending') {
+            inv.status = 'expired';
+          }
+        }
+      }
+    }
+
+    const allPublicWaiting = store.getPublicWaitingTables();
+    for (const client of clients) {
+      if (client.userId) {
+        const user = store.users.get(client.userId);
+        if (!user) continue;
+        const activeTable = store.getActiveTableForUser(user.id);
+        const publicTables = allPublicWaiting.filter((t) => t.stakeETB === user.currentTier);
+        const invites = store.getPendingTableInvitesForUser(user.id);
+        sendWs(client.ws, 'table:state', {
+          activeTable,
+          publicTables,
+          allPublicTables: allPublicWaiting,
+          invites,
+        });
+      } else {
+        const tier = client.publicTier ?? store.config.stakeTiers[0] ?? 100;
+        const publicTables = allPublicWaiting.filter((t) => t.stakeETB === tier);
+        sendWs(client.ws, 'table:state', {
+          activeTable: null,
+          publicTables,
+          allPublicTables: allPublicWaiting,
+          invites: [],
+        });
+      }
+    }
+  };
+
   const broadcastMatchState = (match: MatchState) => {
-    const redId = match.players.red.userId;
-    const yellowId = match.players.yellow.userId;
-    sendToUser(redId, 'match:state', match);
-    if (yellowId !== redId) {
-      sendToUser(yellowId, 'match:state', match);
+    const sent = new Set<string>();
+    for (const color of getActiveSeatOrder(match)) {
+      const seat = match.players[color];
+      if (!seat || seat.isBot || !seat.userId || sent.has(seat.userId)) continue;
+      sent.add(seat.userId);
+      sendToUser(seat.userId, 'match:state', match);
     }
   };
 
@@ -450,34 +505,45 @@ export function createClubServer(): ClubServerInstance {
     match: MatchState,
     winnerColor: PlayerSeatColor
   ) => {
-    if (
-      match.stakeETB <= 0 ||
-      match.players.red.isBot ||
-      match.players.yellow.isBot
-    ) {
+    const activeSeatOrder = getActiveSeatOrder(match);
+    const hasBot = activeSeatOrder.some((c) => Boolean(match.players[c]?.isBot));
+    if (match.stakeETB <= 0 || hasBot) {
       return;
     }
     const winnerSeat = match.players[winnerColor];
-    const loserColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
-    const loserSeat = match.players[loserColor];
+    if (!winnerSeat) return;
+
+    const playerCount: PlayerCountOption =
+      activeSeatOrder.length === 4 ? 4 : activeSeatOrder.length === 3 ? 3 : 2;
+    const loserSeats = activeSeatOrder
+      .filter((c) => c !== winnerColor)
+      .map((c) => match.players[c])
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+    const winnerOppNames = loserSeats.map((s) => s.displayName).join(', ') || 'Opponents';
+    const primaryOppSeat = loserSeats[0];
+
     const participants: Array<{
-      seat: typeof winnerSeat;
+      seat: NonNullable<typeof winnerSeat>;
       oppUserId?: string;
       oppName: string;
       won: boolean;
     }> = [
       {
         seat: winnerSeat,
-        oppUserId: loserSeat.userId && !loserSeat.isBot ? loserSeat.userId : undefined,
-        oppName: loserSeat.displayName,
+        oppUserId:
+          loserSeats.length === 1 && primaryOppSeat?.userId && !primaryOppSeat.isBot
+            ? primaryOppSeat.userId
+            : undefined,
+        oppName: winnerOppNames,
         won: true,
       },
-      {
+      ...loserSeats.map((loserSeat) => ({
         seat: loserSeat,
         oppUserId: winnerSeat.userId && !winnerSeat.isBot ? winnerSeat.userId : undefined,
-        oppName: winnerSeat.displayName,
+        oppName:
+          playerCount > 2 ? `${winnerSeat.displayName} (${playerCount}P)` : winnerSeat.displayName,
         won: false,
-      },
+      })),
     ];
 
     for (const p of participants) {
@@ -491,6 +557,8 @@ export function createClubServer(): ClubServerInstance {
               uid: u.id,
               matchId: match.id,
               stakeETB: match.stakeETB,
+              playerCount,
+              poolETB: match.poolETB,
               won: p.won,
               payoutETB: p.won ? match.winnerPayoutETB : 0,
               commissionETB: match.commissionETB,
@@ -531,7 +599,7 @@ export function createClubServer(): ClubServerInstance {
   const maybeScheduleBotAction = (match: MatchState) => {
     if (match.phase !== 'ROLL') return;
     const activeSeat = match.players[match.currentTurn];
-    if (!activeSeat.isBot) return;
+    if (!activeSeat || !activeSeat.isBot || activeSeat.eliminated) return;
 
     setTimeout(() => {
       if (match.phase === 'ROLL' && match.currentTurn === activeSeat.color) {
@@ -556,7 +624,8 @@ export function createClubServer(): ClubServerInstance {
 
   const scheduleNoMoveAutoPass = (match: MatchState, color: PlayerSeatColor) => {
     clearMatchAutoPassTimer(match.id);
-    const nextColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
+    const activeSeatOrder = getActiveSeatOrder(match);
+    const nextColor = getNextActiveSeatColor(activeSeatOrder, color, match.players);
     const timer = setTimeout(() => {
       matchAutoPassTimers.delete(match.id);
       if (
@@ -581,11 +650,14 @@ export function createClubServer(): ClubServerInstance {
     if (!Number.isInteger(tokenIndex) || !match.legalTokenIndices.includes(tokenIndex)) {
       return false;
     }
+    const seat = match.players[color];
+    if (!seat || seat.eliminated) return false;
     clearMatchAutoPassTimer(match.id);
 
+    const activeSeatOrder = getActiveSeatOrder(match);
+    const nonEliminatedColors = activeSeatOrder.filter((c) => !match.players[c]?.eliminated);
     const dice = match.diceValue;
-    const seat = match.players[color];
-    const outcome = applyTokenMove(match.tokens, color, tokenIndex, dice);
+    const outcome = applyTokenMove(match.tokens, color, tokenIndex, dice, nonEliminatedColors);
     match.tokens = outcome.tokens;
 
     let summary = '';
@@ -625,11 +697,9 @@ export function createClubServer(): ClubServerInstance {
     }
 
     const now = Date.now();
-    const nextColor: PlayerSeatColor = outcome.bonusRoll
+    const nextColor = outcome.bonusRoll
       ? color
-      : color === 'red'
-        ? 'yellow'
-        : 'red';
+      : getNextActiveSeatColor(activeSeatOrder, color, match.players);
 
     match.currentTurn = nextColor;
     match.diceValue = null;
@@ -648,10 +718,12 @@ export function createClubServer(): ClubServerInstance {
 
   const performServerRoll = (match: MatchState, color: PlayerSeatColor): boolean => {
     if (match.phase !== 'ROLL' || match.currentTurn !== color) return false;
+    const seat = match.players[color];
+    const colorTokens = match.tokens[color];
+    if (!seat || seat.eliminated || !colorTokens) return false;
     clearMatchAutoPassTimer(match.id);
 
     const roll = crypto.randomInt(1, 7);
-    const seat = match.players[color];
     match.diceValue = roll;
     match.updatedAt = Date.now();
 
@@ -674,7 +746,7 @@ export function createClubServer(): ClubServerInstance {
       return true;
     }
 
-    const legal = getLegalTokenIndices(match.tokens[color], roll);
+    const legal = getLegalTokenIndices(colorTokens, roll);
     match.legalTokenIndices = legal;
 
     if (legal.length === 0) {
@@ -725,10 +797,12 @@ export function createClubServer(): ClubServerInstance {
       }, seat.isBot ? 320 : 280);
       matchAutoPassTimers.set(match.id, timer);
     } else if (seat.isBot) {
+      const activeSeatOrder = getActiveSeatOrder(match);
+      const nonEliminatedColors = activeSeatOrder.filter((c) => !match.players[c]?.eliminated);
       const timer = setTimeout(() => {
         matchAutoPassTimers.delete(match.id);
         if (match.phase === 'MOVE' && match.currentTurn === color) {
-          const botToken = chooseBotToken(match.tokens, color, roll);
+          const botToken = chooseBotToken(match.tokens, color, roll, nonEliminatedColors);
           if (botToken >= 0) {
             performServerMove(match, color, botToken);
           }
@@ -747,7 +821,8 @@ export function createClubServer(): ClubServerInstance {
     if (match.phase === 'FINISHED') return;
     clearMatchAutoPassTimer(match.id);
     const now = Date.now();
-    const winnerName = match.players[winnerColor].displayName;
+    const winnerSeat = match.players[winnerColor];
+    const winnerName = winnerSeat?.displayName ?? 'Winner';
     const forfeitText =
       reason === 'disconnect_timeout'
         ? 'Won by opponent disconnect timeout'
@@ -771,49 +846,133 @@ export function createClubServer(): ClubServerInstance {
     broadcastAdminDashboard();
   };
 
-  const createAndStartMatch = (
-    redUser: UserProfile,
-    yellowUser: UserProfile,
-    stakeETB: number
-  ): MatchState => {
-    const isFreeBotMatch = Boolean(redUser.isBot || yellowUser.isBot || stakeETB <= 0);
-    const effectiveStakeETB = isFreeBotMatch ? 0 : stakeETB;
+  const handleSeatEliminationOrForfeit = (
+    match: MatchState,
+    forfeitingColor: PlayerSeatColor,
+    reason: 'forfeit' | 'disconnect_timeout'
+  ) => {
+    if (match.phase === 'FINISHED') return;
+    const seat = match.players[forfeitingColor];
+    if (!seat || seat.eliminated) return;
 
-    if (effectiveStakeETB > 0 && !redUser.isBot) {
-      redUser.balanceETB = Math.round((redUser.balanceETB - effectiveStakeETB) * 100) / 100;
-      redUser.lockedStakeETB = Math.round((redUser.lockedStakeETB + effectiveStakeETB) * 100) / 100;
-      store.bumpUserRev(redUser);
-      store.ledger.unshift({
-        id: `led_${crypto.randomBytes(4).toString('hex')}`,
-        userId: redUser.id,
-        type: 'stake_lock',
-        amountETB: -effectiveStakeETB,
-        description: `Escrowed stake for ${effectiveStakeETB} ETB match vs ${yellowUser.displayName}`,
-        status: 'Locked',
-        createdAt: Date.now(),
-      });
+    const activeSeatOrder = getActiveSeatOrder(match);
+    seat.eliminated = true;
+    seat.connected = false;
+
+    const survivors = activeSeatOrder.filter(
+      (c) => c !== forfeitingColor && !match.players[c]?.eliminated
+    );
+
+    if (survivors.length <= 1) {
+      const winnerColor = survivors[0] ?? (forfeitingColor === 'red' ? 'yellow' : 'red');
+      finishMatchByForfeit(match, winnerColor, reason);
+      return;
     }
-    if (effectiveStakeETB > 0 && !yellowUser.isBot) {
-      yellowUser.balanceETB = Math.round((yellowUser.balanceETB - effectiveStakeETB) * 100) / 100;
-      yellowUser.lockedStakeETB = Math.round((yellowUser.lockedStakeETB + effectiveStakeETB) * 100) / 100;
-      store.bumpUserRev(yellowUser);
-      store.ledger.unshift({
-        id: `led_${crypto.randomBytes(4).toString('hex')}`,
-        userId: yellowUser.id,
-        type: 'stake_lock',
-        amountETB: -effectiveStakeETB,
-        description: `Escrowed stake for ${effectiveStakeETB} ETB match vs ${redUser.displayName}`,
-        status: 'Locked',
-        createdAt: Date.now(),
-      });
+
+    const now = Date.now();
+    match.moveLog.unshift({
+      id: `log_${crypto.randomBytes(3).toString('hex')}`,
+      color: forfeitingColor,
+      playerName: seat.displayName,
+      text:
+        reason === 'disconnect_timeout'
+          ? `${seat.displayName} timed out and was eliminated`
+          : `${seat.displayName} forfeited and left the table`,
+      timestamp: now,
+    });
+    match.moveLog = match.moveLog.slice(0, 30);
+
+    // Notify the leaving player once with the snapshot where they are marked eliminated
+    if (!seat.isBot && seat.userId) {
+      sendToUser(seat.userId, 'match:state', match);
     }
+
+    if (match.currentTurn === forfeitingColor) {
+      const nextColor = getNextActiveSeatColor(activeSeatOrder, forfeitingColor, match.players);
+      advanceTurn(match, nextColor);
+    } else {
+      match.updatedAt = now;
+      broadcastMatchState(match);
+    }
+    broadcastLobbyState();
+  };
+
+  const createVirtualBotProfile = (id: string, displayName: string): UserProfile => {
+    const baseBot = store.users.get('bot_club');
+    return {
+      ...(baseBot ?? {
+        id,
+        displayName,
+        handle: `@${id}`,
+        balanceETB: 0,
+        lockedStakeETB: 0,
+        lockedWithdrawalETB: 0,
+        lastDepositAt: null,
+        online: false,
+        currentTier: 100,
+        status: 'active' as const,
+        wins: 0,
+        losses: 0,
+        matchesPlayed: 0,
+        matchStats: { totalGames: 0, wins: 0, losses: 0, winPercentage: 0 },
+      }),
+      id,
+      displayName,
+      handle: `@${id}`,
+      isBot: true,
+    };
+  };
+
+  const createAndStartMultiMatch = (
+    seatsInput: Array<{ color: PlayerSeatColor; user: UserProfile }>,
+    stakeETB: number,
+    options?: {
+      tableId?: string;
+      tableMode?: 'direct' | 'quick_join' | 'private_table';
+    }
+  ): MatchState => {
+    const orderedSeats = ALL_SEAT_COLORS.map((color) =>
+      seatsInput.find((s) => s.color === color)
+    ).filter((s): s is { color: PlayerSeatColor; user: UserProfile } => Boolean(s));
+
+    const playerCount = sanitizePlayerCount(orderedSeats.length);
+    const activeSeatOrder = orderedSeats.map((s) => s.color);
+    const hasBot = orderedSeats.some((s) => Boolean(s.user.isBot));
+    const isFreeBotMatch = Boolean(hasBot || stakeETB <= 0);
+    const effectiveStakeETB = isFreeBotMatch ? 0 : stakeETB;
+    const matchId = `match_${crypto.randomBytes(5).toString('hex')}`;
+    const now = Date.now();
+
     if (effectiveStakeETB > 0) {
+      for (const s of orderedSeats) {
+        if (s.user.isBot) continue;
+        const othersLabel = orderedSeats
+          .filter((o) => o.color !== s.color)
+          .map((o) => o.user.displayName)
+          .join(', ');
+        s.user.balanceETB = Math.round((s.user.balanceETB - effectiveStakeETB) * 100) / 100;
+        s.user.lockedStakeETB =
+          Math.round((s.user.lockedStakeETB + effectiveStakeETB) * 100) / 100;
+        store.bumpUserRev(s.user);
+        store.ledger.unshift({
+          id: `led_${crypto.randomBytes(4).toString('hex')}`,
+          userId: s.user.id,
+          type: 'stake_lock',
+          amountETB: -effectiveStakeETB,
+          description: `Escrowed stake for ${effectiveStakeETB} ETB${playerCount > 2 ? ` (${playerCount}P)` : ''} match vs ${othersLabel}`.slice(
+            0,
+            240
+          ),
+          status: 'Locked',
+          createdAt: now,
+        });
+      }
       store.scheduleSnapshotSave();
     }
 
     const economics =
       effectiveStakeETB > 0
-        ? calculateMatchEconomics(effectiveStakeETB, store.config.commissionRate)
+        ? calculateMatchEconomics(effectiveStakeETB, store.config.commissionRate, playerCount)
         : {
             stakeETB: 0,
             poolETB: 0,
@@ -823,74 +982,489 @@ export function createClubServer(): ClubServerInstance {
           };
     const { poolETB, commissionRate, commissionETB, winnerPayoutETB } = economics;
 
+    const redSeatInput = orderedSeats.find((s) => s.color === 'red') ?? orderedSeats[0];
+    const yellowSeatInput = orderedSeats.find((s) => s.color === 'yellow') ?? orderedSeats[1];
+
+    const players: MatchPlayersMap = {
+      red: {
+        userId: redSeatInput.user.id,
+        displayName: redSeatInput.user.displayName,
+        color: 'red',
+        connected: true,
+        disconnectedAt: null,
+        isBot: Boolean(redSeatInput.user.isBot),
+      },
+      yellow: {
+        userId: yellowSeatInput.user.id,
+        displayName: yellowSeatInput.user.displayName,
+        color: 'yellow',
+        connected: true,
+        disconnectedAt: null,
+        isBot: Boolean(yellowSeatInput.user.isBot),
+      },
+    };
+    const tokens: MatchTokensMap = {
+      red: [-1, -1, -1, -1],
+      yellow: [-1, -1, -1, -1],
+    };
+
+    for (const extraColor of ['green', 'blue'] as const) {
+      const found = orderedSeats.find((s) => s.color === extraColor);
+      if (found) {
+        players[extraColor] = {
+          userId: found.user.id,
+          displayName: found.user.displayName,
+          color: extraColor,
+          connected: true,
+          disconnectedAt: null,
+          isBot: Boolean(found.user.isBot),
+        };
+        tokens[extraColor] = [-1, -1, -1, -1];
+      }
+    }
+
     const match: MatchState = {
-      id: `match_${crypto.randomBytes(5).toString('hex')}`,
+      id: matchId,
+      playerCount,
+      activeSeatOrder,
+      ...(options?.tableId ? { tableId: options.tableId } : {}),
+      ...(options?.tableMode ? { tableMode: options.tableMode } : {}),
       stakeETB: economics.stakeETB,
       poolETB,
       commissionRate,
       commissionETB,
       winnerPayoutETB,
-      players: {
-        red: {
-          userId: redUser.id,
-          displayName: redUser.displayName,
-          color: 'red',
-          connected: true,
-          disconnectedAt: null,
-          isBot: redUser.isBot,
-        },
-        yellow: {
-          userId: yellowUser.id,
-          displayName: yellowUser.displayName,
-          color: 'yellow',
-          connected: true,
-          disconnectedAt: null,
-          isBot: Boolean(yellowUser.isBot),
-        },
-      },
-      tokens: {
-        red: [-1, -1, -1, -1],
-        yellow: [-1, -1, -1, -1],
-      },
-      currentTurn: 'red',
+      players,
+      tokens,
+      currentTurn: activeSeatOrder[0] ?? 'red',
       diceValue: null,
       consecutiveSixes: 0,
       phase: 'ROLL',
       legalTokenIndices: [],
-      turnDeadline: Date.now() + TURN_DURATION_MS,
+      turnDeadline: now + TURN_DURATION_MS,
       winner: null,
       moveLog: [
         {
           id: `log_${crypto.randomBytes(3).toString('hex')}`,
-          color: 'red',
-          playerName: redUser.displayName,
+          color: activeSeatOrder[0] ?? 'red',
+          playerName: redSeatInput.user.displayName,
           text: isFreeBotMatch
-            ? 'Free practice match started vs Addis Club Bot (0 ETB)'
-            : `Match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
-          timestamp: Date.now(),
+            ? `Free ${playerCount}-player practice match started vs Addis Club Bots (0 ETB)`
+            : `${playerCount}-player match started · Pool ${poolETB} ETB (Winner takes ${winnerPayoutETB} ETB)`,
+          timestamp: now,
         },
       ],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     store.matches.set(match.id, match);
-    if (effectiveStakeETB > 0 && !redUser.isBot) {
-      store.markMatchStakeLocked(match.id, redUser.id);
-      if (isRtdbTrackedUser(redUser)) {
-        persistServerMatchLockToRtdb(redUser, match.id, effectiveStakeETB, yellowUser.displayName);
+    if (effectiveStakeETB > 0) {
+      for (const s of orderedSeats) {
+        if (s.user.isBot) continue;
+        const othersLabel = orderedSeats
+          .filter((o) => o.color !== s.color)
+          .map((o) => o.user.displayName)
+          .join(', ');
+        store.markMatchStakeLocked(match.id, s.user.id);
+        if (isRtdbTrackedUser(s.user)) {
+          persistServerMatchLockToRtdb(s.user, match.id, effectiveStakeETB, othersLabel);
+        }
       }
     }
-    if (effectiveStakeETB > 0 && !yellowUser.isBot) {
-      store.markMatchStakeLocked(match.id, yellowUser.id);
-      if (isRtdbTrackedUser(yellowUser)) {
-        persistServerMatchLockToRtdb(yellowUser, match.id, effectiveStakeETB, redUser.displayName);
-      }
-    }
+
     broadcastMatchState(match);
     broadcastLobbyState();
     broadcastAdminDashboard();
+    maybeScheduleBotAction(match);
     return match;
+  };
+
+  const createAndStartMatch = (
+    redUser: UserProfile,
+    yellowUser: UserProfile,
+    stakeETB: number
+  ): MatchState => {
+    return createAndStartMultiMatch(
+      [
+        { color: 'red', user: redUser },
+        { color: 'yellow', user: yellowUser },
+      ],
+      stakeETB,
+      { tableMode: 'direct' }
+    );
+  };
+
+  const leaveWaitingTableForUser = (user: UserProfile, explicitTableId?: string): boolean => {
+    const table = explicitTableId
+      ? store.tables.get(explicitTableId) ?? null
+      : store.getActiveTableForUser(user.id);
+    if (!table || table.status !== 'waiting') return false;
+    const seatedIdx = table.seats.findIndex((s) => s.userId === user.id);
+    if (seatedIdx === -1) return false;
+
+    const now = Date.now();
+    if (table.hostUserId === user.id) {
+      table.status = 'cancelled';
+      table.updatedAt = now;
+      for (const inv of store.tableInvites.values()) {
+        if (inv.tableId === table.id && inv.status === 'pending') {
+          inv.status = 'expired';
+        }
+      }
+      for (const s of table.seats) {
+        if (s.userId && s.userId !== user.id) {
+          sendToUser(s.userId, 'table:cancelled', {
+            tableId: table.id,
+            message: `${user.displayName} closed the table.`,
+          });
+        }
+      }
+    } else {
+      table.seats[seatedIdx] = {
+        color: table.seats[seatedIdx].color,
+        userId: null,
+        displayName: null,
+        handle: null,
+        telegramId: null,
+        joinedAt: null,
+      };
+      table.updatedAt = now;
+    }
+    return true;
+  };
+
+  const tryStartFilledTable = (
+    table: LudoTableRoom
+  ): { started: boolean; match?: MatchState; reason?: string } => {
+    if (table.status !== 'waiting') return { started: false };
+    const filledSeats = table.seats.filter((s) => Boolean(s.userId));
+    if (filledSeats.length < table.playerCount) {
+      return { started: false };
+    }
+
+    const resolvedSeats: Array<{ color: PlayerSeatColor; user: UserProfile }> = [];
+    for (const s of table.seats) {
+      if (!s.userId) continue;
+      const u = store.users.get(s.userId);
+      if (
+        !u ||
+        u.status !== 'active' ||
+        u.balanceETB < table.stakeETB ||
+        store.getActiveMatchForUser(u.id)
+      ) {
+        // Evict invalid/insufficient seat and keep table waiting
+        sendToUser(s.userId, 'toast:error', {
+          message:
+            !u || u.balanceETB < table.stakeETB
+              ? `Insufficient balance for ${table.stakeETB} ETB table.`
+              : 'Cannot join table while already in another active match.',
+        });
+        s.userId = null;
+        s.displayName = null;
+        s.handle = null;
+        s.telegramId = null;
+        s.joinedAt = null;
+        table.updatedAt = Date.now();
+        return { started: false, reason: 'A player lacked balance or was busy.' };
+      }
+      resolvedSeats.push({ color: s.color, user: u });
+    }
+
+    if (resolvedSeats.length < table.playerCount) {
+      return { started: false };
+    }
+
+    table.status = 'started';
+    table.updatedAt = Date.now();
+    for (const inv of store.tableInvites.values()) {
+      if (inv.tableId === table.id && inv.status === 'pending') {
+        inv.status = 'expired';
+      }
+    }
+
+    const match = createAndStartMultiMatch(resolvedSeats, table.stakeETB, {
+      tableId: table.id,
+      tableMode: table.mode,
+    });
+    table.matchId = match.id;
+    return { started: true, match };
+  };
+
+  const buildTableRoom = (
+    hostUser: UserProfile,
+    mode: 'quick_join' | 'private_table',
+    playerCount: PlayerCountOption,
+    stakeETB: number
+  ): LudoTableRoom => {
+    const now = Date.now();
+    const seatOrder = getSeatOrderForPlayerCount(playerCount);
+    const seats: TableRoomSeat[] = seatOrder.map((color, idx) =>
+      idx === 0
+        ? {
+            color,
+            userId: hostUser.id,
+            displayName: hostUser.displayName,
+            handle: hostUser.handle,
+            telegramId: hostUser.telegramId ?? null,
+            joinedAt: now,
+          }
+        : {
+            color,
+            userId: null,
+            displayName: null,
+            handle: null,
+            telegramId: null,
+            joinedAt: null,
+          }
+    );
+    const table: LudoTableRoom = {
+      id: `tbl_${crypto.randomBytes(5).toString('hex')}`,
+      mode,
+      playerCount,
+      stakeETB,
+      hostUserId: hostUser.id,
+      hostUserName: hostUser.displayName,
+      status: 'waiting',
+      seatOrder,
+      seats,
+      invitedUserIds: [],
+      matchId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.tables.set(table.id, table);
+    return table;
+  };
+
+  const handleQuickJoinTable = (
+    user: UserProfile,
+    playerCountRaw: unknown,
+    stakeRaw: unknown
+  ): { ok: boolean; error?: string; table?: LudoTableRoom | null; match?: MatchState } => {
+    const playerCount = sanitizePlayerCount(playerCountRaw);
+    const stakeETB = Number(stakeRaw);
+    if (!store.config.stakeTiers.includes(stakeETB)) {
+      return { ok: false, error: 'Invalid stake tier.' };
+    }
+    if (store.getActiveMatchForUser(user.id)) {
+      return { ok: false, error: 'Finish or forfeit your current match first.' };
+    }
+    if (user.balanceETB < stakeETB) {
+      return {
+        ok: false,
+        error: `You need at least ${stakeETB.toLocaleString()} ETB available balance to join this table.`,
+      };
+    }
+
+    const existingOwn = store.getActiveTableForUser(user.id);
+    if (existingOwn) {
+      if (
+        existingOwn.mode === 'quick_join' &&
+        existingOwn.playerCount === playerCount &&
+        existingOwn.stakeETB === stakeETB
+      ) {
+        return { ok: true, table: existingOwn };
+      }
+      leaveWaitingTableForUser(user, existingOwn.id);
+    }
+
+    const candidates = store
+      .getPublicWaitingTables(stakeETB)
+      .filter(
+        (t) =>
+          t.playerCount === playerCount &&
+          t.seats.some((s) => s.userId === null) &&
+          !t.seats.some((s) => s.userId === user.id)
+      )
+      .sort((a, b) => {
+        const filledA = a.seats.filter((s) => Boolean(s.userId)).length;
+        const filledB = b.seats.filter((s) => Boolean(s.userId)).length;
+        return filledB - filledA || a.createdAt - b.createdAt;
+      });
+
+    const targetTable = candidates[0];
+    if (targetTable) {
+      const openSeat = targetTable.seats.find((s) => s.userId === null);
+      if (openSeat) {
+        const now = Date.now();
+        openSeat.userId = user.id;
+        openSeat.displayName = user.displayName;
+        openSeat.handle = user.handle;
+        openSeat.telegramId = user.telegramId ?? null;
+        openSeat.joinedAt = now;
+        targetTable.updatedAt = now;
+
+        const startAttempt = tryStartFilledTable(targetTable);
+        broadcastTablesState();
+        if (startAttempt.started && startAttempt.match) {
+          return { ok: true, table: null, match: startAttempt.match };
+        }
+        return { ok: true, table: targetTable };
+      }
+    }
+
+    const newTable = buildTableRoom(user, 'quick_join', playerCount, stakeETB);
+    broadcastTablesState();
+    return { ok: true, table: newTable };
+  };
+
+  const handleCreatePrivateTable = (
+    user: UserProfile,
+    playerCountRaw: unknown,
+    stakeRaw: unknown
+  ): { ok: boolean; error?: string; table?: LudoTableRoom } => {
+    const playerCount = sanitizePlayerCount(playerCountRaw);
+    const stakeETB = Number(stakeRaw);
+    if (!store.config.stakeTiers.includes(stakeETB)) {
+      return { ok: false, error: 'Invalid stake tier.' };
+    }
+    if (store.getActiveMatchForUser(user.id)) {
+      return { ok: false, error: 'Finish or forfeit your current match first.' };
+    }
+    if (user.balanceETB < stakeETB) {
+      return {
+        ok: false,
+        error: `You need at least ${stakeETB.toLocaleString()} ETB available balance to host this table.`,
+      };
+    }
+
+    leaveWaitingTableForUser(user);
+    const newTable = buildTableRoom(user, 'private_table', playerCount, stakeETB);
+    broadcastTablesState();
+    return { ok: true, table: newTable };
+  };
+
+  const handleInvitePlayerToTable = (
+    hostUser: UserProfile,
+    tableId: string,
+    targetUserId: string
+  ): { ok: boolean; error?: string; invite?: TableInvite; table?: LudoTableRoom } => {
+    const table = store.tables.get(tableId);
+    if (!table || table.status !== 'waiting') {
+      return { ok: false, error: 'Table is no longer open.' };
+    }
+    if (table.hostUserId !== hostUser.id) {
+      return { ok: false, error: 'Only the table host can invite players.' };
+    }
+    if (!table.seats.some((s) => s.userId === null)) {
+      return { ok: false, error: 'All seats on this table are already filled.' };
+    }
+    const target = store.users.get(targetUserId);
+    if (!target || target.isBot || target.isAdmin || target.status !== 'active') {
+      return { ok: false, error: 'Selected player was not found or is unavailable.' };
+    }
+    if (target.id === hostUser.id || table.seats.some((s) => s.userId === target.id)) {
+      return { ok: false, error: `${target.displayName} is already seated at this table.` };
+    }
+    if (store.getActiveMatchForUser(target.id)) {
+      return { ok: false, error: `${target.displayName} is currently in another active match.` };
+    }
+    if (!store.isUserActivelyOnline(target, hasActiveUserSocket) && !hasActiveUserSocket(target.id)) {
+      return { ok: false, error: `${target.displayName} is currently offline.` };
+    }
+    if (target.balanceETB < table.stakeETB) {
+      return {
+        ok: false,
+        error: `${target.displayName} needs at least ${table.stakeETB.toLocaleString()} ETB to join.`,
+      };
+    }
+
+    const existingPending = Array.from(store.tableInvites.values()).find(
+      (inv) =>
+        inv.tableId === table.id &&
+        inv.toUserId === target.id &&
+        inv.status === 'pending'
+    );
+    if (existingPending) {
+      sendToUser(target.id, 'table:invite_incoming', existingPending);
+      return { ok: true, invite: existingPending, table };
+    }
+
+    const invite: TableInvite = {
+      id: `tinv_${crypto.randomBytes(4).toString('hex')}`,
+      tableId: table.id,
+      fromUserId: hostUser.id,
+      fromUserName: hostUser.displayName,
+      toUserId: target.id,
+      toUserName: target.displayName,
+      stakeETB: table.stakeETB,
+      playerCount: table.playerCount,
+      mode: table.mode,
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    store.tableInvites.set(invite.id, invite);
+    if (!table.invitedUserIds.includes(target.id)) {
+      table.invitedUserIds.push(target.id);
+    }
+    table.updatedAt = Date.now();
+
+    sendToUser(target.id, 'table:invite_incoming', invite);
+    broadcastTablesState();
+    return { ok: true, invite, table };
+  };
+
+  const handleRespondToTableInvite = (
+    user: UserProfile,
+    inviteId: string,
+    accept: boolean
+  ): { ok: boolean; error?: string; table?: LudoTableRoom | null; match?: MatchState } => {
+    const invite = store.tableInvites.get(inviteId);
+    if (!invite || invite.toUserId !== user.id || invite.status !== 'pending') {
+      return { ok: false, error: 'Table invitation has expired.' };
+    }
+    const table = store.tables.get(invite.tableId);
+    if (!table || table.status !== 'waiting') {
+      invite.status = 'expired';
+      broadcastTablesState();
+      return { ok: false, error: 'This table is no longer waiting for players.' };
+    }
+
+    if (!accept) {
+      invite.status = 'declined';
+      table.invitedUserIds = table.invitedUserIds.filter((id) => id !== user.id);
+      table.updatedAt = Date.now();
+      sendToUser(invite.fromUserId, 'table:invite_declined', invite);
+      broadcastTablesState();
+      return { ok: true, table: null };
+    }
+
+    if (store.getActiveMatchForUser(user.id)) {
+      return { ok: false, error: 'Finish or forfeit your current match first.' };
+    }
+    if (user.balanceETB < table.stakeETB) {
+      return {
+        ok: false,
+        error: `You need at least ${table.stakeETB.toLocaleString()} ETB to join this table.`,
+      };
+    }
+
+    const openSeat = table.seats.find((s) => s.userId === null);
+    if (!openSeat) {
+      invite.status = 'expired';
+      broadcastTablesState();
+      return { ok: false, error: 'All seats on this table are already filled.' };
+    }
+
+    leaveWaitingTableForUser(user);
+
+    const now = Date.now();
+    invite.status = 'accepted';
+    table.invitedUserIds = table.invitedUserIds.filter((id) => id !== user.id);
+    openSeat.userId = user.id;
+    openSeat.displayName = user.displayName;
+    openSeat.handle = user.handle;
+    openSeat.telegramId = user.telegramId ?? null;
+    openSeat.joinedAt = now;
+    table.updatedAt = now;
+
+    const startAttempt = tryStartFilledTable(table);
+    broadcastTablesState();
+    if (startAttempt.started && startAttempt.match) {
+      return { ok: true, table: null, match: startAttempt.match };
+    }
+    return { ok: true, table };
   };
 
   const extractBearerToken = (req: Request): string | undefined => {
@@ -1940,7 +2514,8 @@ export function createClubServer(): ClubServerInstance {
       const matches =
         u.displayName.toLowerCase().includes(normalized) ||
         u.handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
-        (u.telegramUsername ? u.telegramUsername.toLowerCase().includes(normalized) : false);
+        (u.telegramUsername ? u.telegramUsername.toLowerCase().includes(normalized) : false) ||
+        (u.telegramId ? u.telegramId.toLowerCase().includes(normalized) : false);
       if (!matches) continue;
       const prev = merged.get(u.id);
       merged.set(u.id, {
@@ -1996,11 +2571,9 @@ export function createClubServer(): ClubServerInstance {
         res.status(403).json({ error: 'Not a participant in this match.' });
         return;
       }
-      if (
-        serverMatch.stakeETB <= 0 ||
-        serverMatch.players.red.isBot ||
-        serverMatch.players.yellow.isBot
-      ) {
+      const serverSeatOrder = getActiveSeatOrder(serverMatch);
+      const serverHasBot = serverSeatOrder.some((c) => Boolean(serverMatch.players[c]?.isBot));
+      if (serverMatch.stakeETB <= 0 || serverHasBot) {
         const finalUser = store.users.get(user.id) ?? user;
         const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
         res.json({
@@ -2079,9 +2652,10 @@ export function createClubServer(): ClubServerInstance {
           string,
           { userId?: string } | undefined
         >;
-        const redUid = String(players.red?.userId ?? '');
-        const yellowUid = String(players.yellow?.userId ?? '');
-        if (redUid !== user.id && yellowUid !== user.id) {
+        const isParticipant = ALL_SEAT_COLORS.some(
+          (c) => String(players[c]?.userId ?? '') === user.id
+        );
+        if (!isParticipant) {
           res.status(403).json({ error: 'Not a participant in this match.' });
           return;
         }
@@ -2199,11 +2773,18 @@ export function createClubServer(): ClubServerInstance {
 
     let stakeETB = Number(body.stakeETB);
     let won = Boolean(body.won);
+    let playerCount: PlayerCountOption = 2;
     let opponentName =
       typeof body.opponentName === 'string' && body.opponentName.trim().length > 0
         ? body.opponentName.trim().slice(0, 60)
         : 'Addis Club Bot';
-    let winnerColor: PlayerSeatColor = body.winnerColor === 'yellow' ? 'yellow' : 'red';
+    let winnerColor: PlayerSeatColor =
+      body.winnerColor === 'red' ||
+      body.winnerColor === 'green' ||
+      body.winnerColor === 'yellow' ||
+      body.winnerColor === 'blue'
+        ? body.winnerColor
+        : 'red';
     let finishReason: 'home' | 'forfeit' | 'disconnect_timeout' | undefined =
       body.finishReason === 'home' ||
       body.finishReason === 'forfeit' ||
@@ -2225,11 +2806,9 @@ export function createClubServer(): ClubServerInstance {
         res.status(400).json({ error: 'Match is not finished yet.' });
         return;
       }
-      if (
-        serverMatch.stakeETB <= 0 ||
-        serverMatch.players.red.isBot ||
-        serverMatch.players.yellow.isBot
-      ) {
+      const seatOrder = getActiveSeatOrder(serverMatch);
+      const hasBot = seatOrder.some((c) => Boolean(serverMatch.players[c]?.isBot));
+      if (serverMatch.stakeETB <= 0 || hasBot) {
         const finalUser = store.users.get(user.id) ?? user;
         const walletCheckpoint = attachCheckpointHeader(res, finalUser.id);
         res.json({
@@ -2241,16 +2820,20 @@ export function createClubServer(): ClubServerInstance {
         });
         return;
       }
-      const oppColor: PlayerSeatColor = seatColor === 'red' ? 'yellow' : 'red';
+      playerCount = seatOrder.length === 4 ? 4 : seatOrder.length === 3 ? 3 : 2;
+      const otherSeats = seatOrder
+        .filter((c) => c !== seatColor)
+        .map((c) => serverMatch.players[c])
+        .filter((s): s is NonNullable<typeof s> => Boolean(s));
       stakeETB = serverMatch.stakeETB;
       winnerColor = serverMatch.winner;
       won = serverMatch.winner === seatColor;
+      const oppSeat = otherSeats[0];
       opponentUserId =
-        serverMatch.players[oppColor].userId && !serverMatch.players[oppColor].isBot
-          ? serverMatch.players[oppColor].userId
-          : undefined;
-      opponentName = serverMatch.players[oppColor].displayName;
-      winnerName = serverMatch.players[serverMatch.winner].displayName;
+        otherSeats.length === 1 && oppSeat?.userId && !oppSeat.isBot ? oppSeat.userId : undefined;
+      opponentName =
+        otherSeats.map((s) => s.displayName).join(', ') || opponentName;
+      winnerName = serverMatch.players[serverMatch.winner]?.displayName ?? winnerName;
       finishReason = serverMatch.finishReason;
     } else if (isRtdbBridgeReady()) {
       const rtdbMatch = await fetchRtdbMatchRawServer(matchId);
@@ -2259,29 +2842,41 @@ export function createClubServer(): ClubServerInstance {
           string,
           { userId?: string; displayName?: string; isBot?: boolean } | undefined
         >;
-        const redUid = String(players.red?.userId ?? '');
-        const yellowUid = String(players.yellow?.userId ?? '');
-        const seatColor: PlayerSeatColor | null =
-          redUid === user.id ? 'red' : yellowUid === user.id ? 'yellow' : null;
+        const presentColors = ALL_SEAT_COLORS.filter((c) => Boolean(players[c]?.userId));
+        const seatColor =
+          presentColors.find((c) => String(players[c]?.userId ?? '') === user.id) ?? null;
         if (!seatColor) {
           res.status(403).json({ error: 'Not a participant in this match.' });
           return;
         }
-        const rtdbWinner =
-          rtdbMatch.winner === 'red' || rtdbMatch.winner === 'yellow' ? rtdbMatch.winner : null;
+        const rawRtdbWinner = rtdbMatch.winner;
+        const rtdbWinner: PlayerSeatColor | null =
+          rawRtdbWinner === 'red' ||
+          rawRtdbWinner === 'green' ||
+          rawRtdbWinner === 'yellow' ||
+          rawRtdbWinner === 'blue'
+            ? rawRtdbWinner
+            : null;
         if (rtdbMatch.phase !== 'FINISHED' || !rtdbWinner) {
           res.status(400).json({ error: 'Match is not finished yet.' });
           return;
         }
-        const oppColor: PlayerSeatColor = seatColor === 'red' ? 'yellow' : 'red';
+        playerCount = presentColors.length === 4 ? 4 : presentColors.length === 3 ? 3 : 2;
+        const otherColors = presentColors.filter((c) => c !== seatColor);
+        const primaryOppColor = otherColors[0] ?? (seatColor === 'red' ? 'yellow' : 'red');
         stakeETB = Number(rtdbMatch.stakeETB ?? stakeETB);
         winnerColor = rtdbWinner;
         won = rtdbWinner === seatColor;
-        const oppUidRaw = String(players[oppColor]?.userId ?? '');
-        if (oppUidRaw && !players[oppColor]?.isBot && oppUidRaw !== 'bot_club') {
+        const oppUidRaw = String(players[primaryOppColor]?.userId ?? '');
+        if (otherColors.length === 1 && oppUidRaw && !players[primaryOppColor]?.isBot && oppUidRaw !== 'bot_club') {
           opponentUserId = oppUidRaw;
         }
-        opponentName = String(players[oppColor]?.displayName ?? opponentName).slice(0, 60);
+        opponentName =
+          otherColors
+            .map((c) => String(players[c]?.displayName ?? '').trim())
+            .filter(Boolean)
+            .join(', ')
+            .slice(0, 60) || opponentName;
         winnerName = String(players[rtdbWinner]?.displayName ?? winnerName).slice(0, 60);
         finishReason =
           rtdbMatch.finishReason === 'home' ||
@@ -2298,7 +2893,7 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
 
-    const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate);
+    const economics = calculateMatchEconomics(stakeETB, store.config.commissionRate, playerCount);
 
     if (user.authProvider === 'telegram' && shouldRequireRtdbForTelegram() && !isRtdbBridgeReady()) {
       res.status(503).json({
@@ -2317,6 +2912,8 @@ export function createClubServer(): ClubServerInstance {
             uid: user.id,
             matchId,
             stakeETB: economics.stakeETB,
+            playerCount,
+            poolETB: economics.poolETB,
             won,
             payoutETB: won ? economics.winnerPayoutETB : 0,
             commissionETB: economics.commissionETB,
@@ -2359,6 +2956,7 @@ export function createClubServer(): ClubServerInstance {
           if (!store.recentMatches.some((rm) => rm.id === matchId)) {
             store.recentMatches.unshift({
               id: matchId,
+              playerCount,
               stakeETB: economics.stakeETB,
               poolETB: economics.poolETB,
               commissionETB: economics.commissionETB,
@@ -2393,6 +2991,7 @@ export function createClubServer(): ClubServerInstance {
           userId: user.id,
           matchId,
           stakeETB: economics.stakeETB,
+          playerCount,
           won,
           opponentName,
           winnerName,
@@ -2495,8 +3094,7 @@ export function createClubServer(): ClubServerInstance {
       return;
     }
     if (match.phase !== 'FINISHED') {
-      const oppColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
-      finishMatchByForfeit(match, oppColor, 'forfeit');
+      handleSeatEliminationOrForfeit(match, color, 'forfeit');
     }
     await awaitPendingUserRtdbOps(user.id);
     const finalUser = store.users.get(user.id) ?? user;
@@ -2506,6 +3104,105 @@ export function createClubServer(): ClubServerInstance {
       user: finalUser,
       ...(walletCheckpoint ? { walletCheckpoint } : {}),
       ledger: store.getUserLedger(user.id),
+    });
+  });
+
+  // --- 3-Player & 4-Player Tables (Quick Join & Private Search/Invite) ---
+  app.get('/api/tables/state', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    const activeTable = store.getActiveTableForUser(user.id);
+    const allPublic = store.getPublicWaitingTables();
+    const publicTables = allPublic.filter((t) => t.stakeETB === user.currentTier);
+    const invites = store.getPendingTableInvitesForUser(user.id);
+    res.json({
+      activeTable,
+      publicTables,
+      allPublicTables: allPublic,
+      invites,
+    });
+  });
+
+  app.post('/api/tables/quick-join', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    await syncServerConfigFromFirebase(true);
+    const body = (req.body ?? {}) as { playerCount?: number; stakeETB?: number };
+    const outcome = handleQuickJoinTable(user, body.playerCount, body.stakeETB);
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error || 'Could not join table.' });
+      return;
+    }
+    res.json({
+      activeTable: outcome.table ?? null,
+      match: outcome.match ?? null,
+      publicTables: store.getPublicWaitingTables(user.currentTier),
+      allPublicTables: store.getPublicWaitingTables(),
+    });
+  });
+
+  app.post('/api/tables/private', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    await syncServerConfigFromFirebase(true);
+    const body = (req.body ?? {}) as { playerCount?: number; stakeETB?: number };
+    const outcome = handleCreatePrivateTable(user, body.playerCount, body.stakeETB);
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error || 'Could not create private table.' });
+      return;
+    }
+    res.json({
+      activeTable: outcome.table ?? null,
+    });
+  });
+
+  app.post('/api/tables/:tableId/invite', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    const body = (req.body ?? {}) as { targetUserId?: string };
+    const targetUserId = typeof body.targetUserId === 'string' ? body.targetUserId.trim() : '';
+    if (!targetUserId) {
+      res.status(400).json({ error: 'targetUserId is required.' });
+      return;
+    }
+    const outcome = handleInvitePlayerToTable(user, req.params.tableId, targetUserId);
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error || 'Could not invite player.' });
+      return;
+    }
+    res.json({
+      invite: outcome.invite,
+      activeTable: outcome.table ?? store.getActiveTableForUser(user.id),
+    });
+  });
+
+  app.post('/api/tables/invites/:inviteId/respond', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    const body = (req.body ?? {}) as { accept?: boolean };
+    const outcome = handleRespondToTableInvite(user, req.params.inviteId, Boolean(body.accept));
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.error || 'Could not respond to table invitation.' });
+      return;
+    }
+    res.json({
+      activeTable: outcome.table ?? null,
+      match: outcome.match ?? null,
+      invites: store.getPendingTableInvitesForUser(user.id),
+    });
+  });
+
+  app.post('/api/tables/:tableId/leave', async (req, res) => {
+    const user = await resolveSessionUser(req, res);
+    if (!user) return;
+    const left = leaveWaitingTableForUser(user, req.params.tableId);
+    if (left) {
+      broadcastTablesState();
+    }
+    res.json({
+      left,
+      activeTable: store.getActiveTableForUser(user.id),
+      publicTables: store.getPublicWaitingTables(user.currentTier),
     });
   });
 
@@ -4164,10 +4861,11 @@ export function createClubServer(): ClubServerInstance {
 
               const activeMatch = store.getActiveMatchForUser(user.id);
               if (activeMatch) {
-                const seatColor: PlayerSeatColor =
-                  activeMatch.players.red.userId === user.id ? 'red' : 'yellow';
-                activeMatch.players[seatColor].connected = true;
-                activeMatch.players[seatColor].disconnectedAt = null;
+                const seatColor = getSeatColorForUser(activeMatch, user.id);
+                if (seatColor && activeMatch.players[seatColor]) {
+                  activeMatch.players[seatColor]!.connected = true;
+                  activeMatch.players[seatColor]!.disconnectedAt = null;
+                }
                 const nowMs = Date.now();
                 if (activeMatch.turnDeadline <= nowMs + 2000) {
                   activeMatch.turnDeadline = nowMs + TURN_DURATION_MS;
@@ -4175,6 +4873,13 @@ export function createClubServer(): ClubServerInstance {
                 activeMatch.updatedAt = nowMs;
                 broadcastMatchState(activeMatch);
               }
+
+              sendWs(ws, 'table:state', {
+                activeTable: store.getActiveTableForUser(user.id),
+                publicTables: store.getPublicWaitingTables(user.currentTier),
+                allPublicTables: store.getPublicWaitingTables(),
+                invites: store.getPendingTableInvitesForUser(user.id),
+              });
 
               broadcastLobbyState();
               broadcastAdminDashboard();
@@ -4234,6 +4939,7 @@ export function createClubServer(): ClubServerInstance {
                     );
                   }
                   broadcastLobbyState();
+                  broadcastTablesState();
                 }
               } else {
                 meta.publicTier = tier;
@@ -4255,6 +4961,7 @@ export function createClubServer(): ClubServerInstance {
           if (!sender) return;
 
           if (msg.type === 'match:start_bot') {
+            const botPlayerCount = sanitizePlayerCount(payload.playerCount);
             void (async () => {
               await syncServerConfigFromFirebase(true);
               if (!meta.userId || meta.userId !== sender.id) return;
@@ -4262,9 +4969,92 @@ export function createClubServer(): ClubServerInstance {
                 sendWs(ws, 'toast:error', { message: 'Finish or forfeit your current match first.' });
                 return;
               }
-              const bot = store.users.get('bot_club')!;
-              createAndStartMatch(sender, bot, 0);
+              const yellowBot =
+                botPlayerCount === 2
+                  ? store.users.get('bot_club') ?? createVirtualBotProfile('bot_club', 'Addis Club Bot')
+                  : createVirtualBotProfile('bot_club', 'Bot Yellow');
+              const seats: Array<{ color: PlayerSeatColor; user: UserProfile }> = [
+                { color: 'red', user: sender },
+                ...(botPlayerCount >= 3
+                  ? [
+                      {
+                        color: 'green' as const,
+                        user: createVirtualBotProfile('addis_club_bot_green', 'Bot Green'),
+                      },
+                    ]
+                  : []),
+                { color: 'yellow', user: yellowBot },
+                ...(botPlayerCount >= 4
+                  ? [
+                      {
+                        color: 'blue' as const,
+                        user: createVirtualBotProfile('addis_club_bot_blue', 'Bot Blue'),
+                      },
+                    ]
+                  : []),
+              ];
+              createAndStartMultiMatch(seats, 0, { tableMode: 'direct' });
             })();
+            return;
+          }
+
+          if (msg.type === 'table:quick_join') {
+            const playerCount = payload.playerCount;
+            const stakeETB = payload.stakeETB;
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id) return;
+              const outcome = handleQuickJoinTable(sender, playerCount, stakeETB);
+              if (!outcome.ok && outcome.error) {
+                sendWs(ws, 'toast:error', { message: outcome.error });
+              }
+            })();
+            return;
+          }
+
+          if (msg.type === 'table:create_private') {
+            const playerCount = payload.playerCount;
+            const stakeETB = payload.stakeETB;
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id) return;
+              const outcome = handleCreatePrivateTable(sender, playerCount, stakeETB);
+              if (!outcome.ok && outcome.error) {
+                sendWs(ws, 'toast:error', { message: outcome.error });
+              }
+            })();
+            return;
+          }
+
+          if (msg.type === 'table:invite') {
+            const tableId = typeof payload.tableId === 'string' ? payload.tableId : '';
+            const targetUserId = typeof payload.targetUserId === 'string' ? payload.targetUserId : '';
+            const outcome = handleInvitePlayerToTable(sender, tableId, targetUserId);
+            if (!outcome.ok && outcome.error) {
+              sendWs(ws, 'toast:error', { message: outcome.error });
+            }
+            return;
+          }
+
+          if (msg.type === 'table:invite_respond') {
+            const inviteId = typeof payload.inviteId === 'string' ? payload.inviteId : '';
+            const accept = Boolean(payload.accept);
+            void (async () => {
+              await syncServerConfigFromFirebase(true);
+              if (!meta.userId || meta.userId !== sender.id) return;
+              const outcome = handleRespondToTableInvite(sender, inviteId, accept);
+              if (!outcome.ok && outcome.error) {
+                sendWs(ws, 'toast:error', { message: outcome.error });
+              }
+            })();
+            return;
+          }
+
+          if (msg.type === 'table:leave') {
+            const tableId = typeof payload.tableId === 'string' ? payload.tableId : undefined;
+            if (leaveWaitingTableForUser(sender, tableId)) {
+              broadcastTablesState();
+            }
             return;
           }
 
@@ -4374,12 +5164,7 @@ export function createClubServer(): ClubServerInstance {
             const matchId = typeof payload.matchId === 'string' ? payload.matchId : '';
             const match = store.matches.get(matchId);
             if (!match) return;
-            const color: PlayerSeatColor | null =
-              match.players.red.userId === sender.id
-                ? 'red'
-                : match.players.yellow.userId === sender.id
-                  ? 'yellow'
-                  : null;
+            const color = getSeatColorForUser(match, sender.id);
             if (!color) return;
             performServerRoll(match, color);
             return;
@@ -4390,12 +5175,7 @@ export function createClubServer(): ClubServerInstance {
             const tokenIndex = Number(payload.tokenIndex);
             const match = store.matches.get(matchId);
             if (!match) return;
-            const color: PlayerSeatColor | null =
-              match.players.red.userId === sender.id
-                ? 'red'
-                : match.players.yellow.userId === sender.id
-                  ? 'yellow'
-                  : null;
+            const color = getSeatColorForUser(match, sender.id);
             if (!color) return;
             performServerMove(match, color, tokenIndex);
             return;
@@ -4405,15 +5185,9 @@ export function createClubServer(): ClubServerInstance {
             const matchId = typeof payload.matchId === 'string' ? payload.matchId : '';
             const match = store.matches.get(matchId);
             if (!match || match.phase === 'FINISHED') return;
-            const color: PlayerSeatColor | null =
-              match.players.red.userId === sender.id
-                ? 'red'
-                : match.players.yellow.userId === sender.id
-                  ? 'yellow'
-                  : null;
+            const color = getSeatColorForUser(match, sender.id);
             if (!color) return;
-            const oppColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
-            finishMatchByForfeit(match, oppColor, 'forfeit');
+            handleSeatEliminationOrForfeit(match, color, 'forfeit');
           }
         } catch (err) {
           console.error('WebSocket message error:', err);
@@ -4436,11 +5210,12 @@ export function createClubServer(): ClubServerInstance {
             }
             const activeMatch = store.getActiveMatchForUser(meta.userId);
             if (activeMatch) {
-              const seatColor: PlayerSeatColor =
-                activeMatch.players.red.userId === meta.userId ? 'red' : 'yellow';
-              activeMatch.players[seatColor].connected = false;
-              activeMatch.players[seatColor].disconnectedAt = Date.now();
-              broadcastMatchState(activeMatch);
+              const seatColor = getSeatColorForUser(activeMatch, meta.userId);
+              if (seatColor && activeMatch.players[seatColor]) {
+                activeMatch.players[seatColor]!.connected = false;
+                activeMatch.players[seatColor]!.disconnectedAt = Date.now();
+                broadcastMatchState(activeMatch);
+              }
             }
             broadcastLobbyState();
             broadcastAdminDashboard();
@@ -4478,30 +5253,28 @@ export function createClubServer(): ClubServerInstance {
       for (const match of store.matches.values()) {
         if (match.phase === 'FINISHED') continue;
 
-        let forfeited = false;
-        for (const color of ['red', 'yellow'] as const) {
+        const activeSeatOrder = getActiveSeatOrder(match);
+        for (const color of activeSeatOrder) {
           const seat = match.players[color];
-          if (!seat.isBot && !seat.connected && seat.disconnectedAt) {
+          if (seat && !seat.eliminated && !seat.isBot && !seat.connected && seat.disconnectedAt) {
             if (now - seat.disconnectedAt >= DISCONNECT_GRACE_MS) {
-              const winnerColor: PlayerSeatColor = color === 'red' ? 'yellow' : 'red';
-              finishMatchByForfeit(match, winnerColor, 'disconnect_timeout');
-              forfeited = true;
-              break;
+              handleSeatEliminationOrForfeit(match, color, 'disconnect_timeout');
+              if ((match.phase as string) === 'FINISHED') break;
             }
           }
         }
 
-        if (forfeited) continue;
+        if ((match.phase as string) === 'FINISHED') continue;
 
         const activeTurnSeat = match.players[match.currentTurn];
-        if (activeTurnSeat && !activeTurnSeat.isBot && !activeTurnSeat.connected) {
+        if (activeTurnSeat && !activeTurnSeat.eliminated && !activeTurnSeat.isBot && !activeTurnSeat.connected) {
           match.turnDeadline = Math.max(match.turnDeadline, now + 2_000);
           continue;
         }
 
         if (now >= match.turnDeadline) {
           const timedOutColor = match.currentTurn;
-          const nextColor: PlayerSeatColor = timedOutColor === 'red' ? 'yellow' : 'red';
+          const nextColor = getNextActiveSeatColor(activeSeatOrder, timedOutColor, match.players);
           const timedOutSeat = match.players[timedOutColor];
           if (timedOutSeat) {
             match.moveLog.unshift({

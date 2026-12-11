@@ -5,8 +5,11 @@ import type {
   MatchMoveLogItem,
   MatchPhase,
   MatchPlayerSeat,
+  MatchPlayersMap,
   MatchState,
+  MatchTokensMap,
   PayoutAccountSettings,
+  PlayerCountOption,
   PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
@@ -15,6 +18,7 @@ import type {
   UserProfile,
   WithdrawalRequest,
 } from '../shared/types';
+import { getSeatOrderForPlayerCount } from '../shared/ludoEngine';
 import {
   activeFirebaseConfigInfo,
   BOOTSTRAP_ADMIN_EMAIL,
@@ -76,15 +80,28 @@ export function normalizeTokenTuple(val: unknown): [number, number, number, numb
   return [-1, -1, -1, -1];
 }
 
+function normalizeSeatColor(val: unknown, fallback: PlayerSeatColor = 'red'): PlayerSeatColor {
+  return val === 'red' || val === 'green' || val === 'yellow' || val === 'blue' ? val : fallback;
+}
+
 function normalizeMatchSeat(val: unknown, color: PlayerSeatColor): MatchPlayerSeat {
   const rec = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+  const defaultLabel =
+    color === 'red'
+      ? 'Player 1'
+      : color === 'green'
+        ? 'Player 2'
+        : color === 'yellow'
+          ? 'Player 3'
+          : 'Player 4';
   return {
     userId: String(rec.userId ?? ''),
-    displayName: String(rec.displayName ?? (color === 'red' ? 'Player 1' : 'Player 2')),
+    displayName: String(rec.displayName ?? defaultLabel),
     color,
     connected: typeof rec.connected === 'boolean' ? rec.connected : true,
     disconnectedAt: typeof rec.disconnectedAt === 'number' ? rec.disconnectedAt : null,
     isBot: Boolean(rec.isBot),
+    ...(rec.eliminated === true ? { eliminated: true } : {}),
   };
 }
 
@@ -125,6 +142,10 @@ export function normalizeUserMatchRecord(raw: unknown, fallbackIndex = 0): UserM
       ? d.opponentUserId.trim()
       : undefined;
 
+  const playerCountRaw = Number(d.playerCount);
+  const playerCount: PlayerCountOption | undefined =
+    playerCountRaw === 2 || playerCountRaw === 3 || playerCountRaw === 4 ? playerCountRaw : undefined;
+
   return {
     id,
     matchId: id,
@@ -133,6 +154,7 @@ export function normalizeUserMatchRecord(raw: unknown, fallbackIndex = 0): UserM
     ...(opponentUserId ? { opponentUserId } : {}),
     opponentName: opponentNameRaw,
     opponent: opponentNameRaw,
+    ...(playerCount ? { playerCount } : {}),
     result,
     outcome: result,
     payoutETB,
@@ -155,11 +177,54 @@ export function normalizeMatchState(raw: unknown): MatchState | null {
   const rawTokens =
     d.tokens && typeof d.tokens === 'object' ? (d.tokens as Record<string, unknown>) : {};
 
+  const players: MatchPlayersMap = {
+    red: normalizeMatchSeat(rawPlayers.red, 'red'),
+    yellow: normalizeMatchSeat(rawPlayers.yellow, 'yellow'),
+  };
+  if (rawPlayers.green && typeof rawPlayers.green === 'object') {
+    players.green = normalizeMatchSeat(rawPlayers.green, 'green');
+  }
+  if (rawPlayers.blue && typeof rawPlayers.blue === 'object') {
+    players.blue = normalizeMatchSeat(rawPlayers.blue, 'blue');
+  }
+
+  const tokens: MatchTokensMap = {
+    red: normalizeTokenTuple(rawTokens.red),
+    yellow: normalizeTokenTuple(rawTokens.yellow),
+  };
+  if (players.green || rawTokens.green) {
+    tokens.green = normalizeTokenTuple(rawTokens.green);
+  }
+  if (players.blue || rawTokens.blue) {
+    tokens.blue = normalizeTokenTuple(rawTokens.blue);
+  }
+
+  const derivedSeatOrder: PlayerSeatColor[] = (['red', 'green', 'yellow', 'blue'] as const).filter(
+    (c) => Boolean(players[c])
+  );
+  const rawSeatOrder = toSafeArray<unknown>(d.activeSeatOrder)
+    .map((c) => normalizeSeatColor(c, 'red'))
+    .filter((c, i, arr) => Boolean(players[c]) && arr.indexOf(c) === i);
+  const activeSeatOrder: PlayerSeatColor[] =
+    rawSeatOrder.length >= 2
+      ? rawSeatOrder
+      : derivedSeatOrder.length >= 2
+        ? derivedSeatOrder
+        : getSeatOrderForPlayerCount(Number(d.playerCount ?? 2));
+  const playerCount: PlayerCountOption =
+    activeSeatOrder.length === 4 ? 4 : activeSeatOrder.length === 3 ? 3 : 2;
+
   const phase: MatchPhase =
     d.phase === 'MOVE' || d.phase === 'FINISHED' ? d.phase : 'ROLL';
-  const currentTurn: PlayerSeatColor = d.currentTurn === 'yellow' ? 'yellow' : 'red';
+  const currentTurnCandidate = normalizeSeatColor(d.currentTurn, activeSeatOrder[0] ?? 'red');
+  const currentTurn: PlayerSeatColor = activeSeatOrder.includes(currentTurnCandidate)
+    ? currentTurnCandidate
+    : activeSeatOrder[0] ?? 'red';
+  const winnerRaw = d.winner;
   const winner: PlayerSeatColor | null =
-    d.winner === 'red' || d.winner === 'yellow' ? d.winner : null;
+    winnerRaw === 'red' || winnerRaw === 'green' || winnerRaw === 'yellow' || winnerRaw === 'blue'
+      ? winnerRaw
+      : null;
   const finishReason =
     d.finishReason === 'home' ||
     d.finishReason === 'forfeit' ||
@@ -175,14 +240,14 @@ export function normalizeMatchState(raw: unknown): MatchState | null {
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item, idx) => ({
       id: String(item.id ?? `log_${idx}`),
-      color: item.color === 'yellow' ? 'yellow' : 'red',
+      color: normalizeSeatColor(item.color, 'red'),
       playerName: String(item.playerName ?? 'Player'),
       text: String(item.text ?? ''),
       timestamp: Number(item.timestamp ?? Date.now()),
     }));
 
   const stakeETB = Number(d.stakeETB ?? 0);
-  const poolETB = Math.round(Number(d.poolETB ?? stakeETB * 2) * 100) / 100;
+  const poolETB = Math.round(Number(d.poolETB ?? stakeETB * playerCount) * 100) / 100;
   const commissionETB = Math.round(Number(d.commissionETB ?? 0) * 100) / 100;
   const winnerPayoutETB =
     Math.round(Number(d.winnerPayoutETB ?? Math.max(0, poolETB - commissionETB)) * 100) / 100;
@@ -193,21 +258,25 @@ export function normalizeMatchState(raw: unknown): MatchState | null {
         ? Math.round((commissionETB / poolETB) * 10000) / 10000
         : undefined;
 
+  const tableId = typeof d.tableId === 'string' && d.tableId.trim() ? d.tableId.trim() : undefined;
+  const tableMode =
+    d.tableMode === 'quick_join' || d.tableMode === 'private_table' || d.tableMode === 'direct'
+      ? d.tableMode
+      : undefined;
+
   return {
     id,
+    playerCount,
+    activeSeatOrder,
+    ...(tableId ? { tableId } : {}),
+    ...(tableMode ? { tableMode } : {}),
     stakeETB,
     poolETB,
     ...(rawCommissionRate !== undefined ? { commissionRate: rawCommissionRate } : {}),
     commissionETB,
     winnerPayoutETB,
-    players: {
-      red: normalizeMatchSeat(rawPlayers.red, 'red'),
-      yellow: normalizeMatchSeat(rawPlayers.yellow, 'yellow'),
-    },
-    tokens: {
-      red: normalizeTokenTuple(rawTokens.red),
-      yellow: normalizeTokenTuple(rawTokens.yellow),
-    },
+    players,
+    tokens,
     currentTurn,
     diceValue: typeof d.diceValue === 'number' && Number.isFinite(d.diceValue) ? d.diceValue : null,
     consecutiveSixes: Number(d.consecutiveSixes ?? 0),

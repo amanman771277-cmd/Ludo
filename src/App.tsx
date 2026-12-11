@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { Check, Swords, X } from 'lucide-react';
+import { Check, Swords, Users, X } from 'lucide-react';
 import { Header, type AppView } from './components/Header';
 import { LobbyView, type FavoritePlayerTarget } from './components/LobbyView';
 import { MatchArena } from './components/MatchArena';
@@ -81,20 +81,68 @@ import {
   reconcileUserProfileProgress,
 } from './shared/matchHistory';
 import { getClubAuthHeaders, safeJson, setClubWalletCheckpoint } from './utils/safeFetch';
+import {
+  ALL_SEAT_COLORS,
+  getActiveSeatOrder,
+} from './shared/ludoEngine';
 import type {
   AdminDashboardPayload,
   AuthResponse,
   ChallengeInvite,
   DepositRecord,
   LedgerEntry,
+  LudoTableRoom,
   MatchState,
+  PlayerCountOption,
   PlayerSeatColor,
   SmsLogRecord,
   SystemConfig,
+  TableInvite,
   UserProfile,
   WithdrawalRequest,
 } from './shared/types';
 import { compactTransactionRef } from './shared/smsParser';
+
+function findMySeatColor(
+  match: MatchState | null | undefined,
+  userId?: string | null
+): PlayerSeatColor | null {
+  if (!match || !userId) return null;
+  for (const color of ALL_SEAT_COLORS) {
+    if (match.players[color]?.userId === userId) {
+      return color;
+    }
+  }
+  return null;
+}
+
+function isMatchFreeOrBot(match: MatchState | null | undefined): boolean {
+  if (!match) return false;
+  if (match.stakeETB <= 0) return true;
+  return getActiveSeatOrder(match).some((c) => Boolean(match.players[c]?.isBot));
+}
+
+function getOpponentSummary(
+  match: MatchState,
+  myColor: PlayerSeatColor
+): { opponentName: string; opponentUserId?: string } {
+  const otherSeats = getActiveSeatOrder(match)
+    .filter((c) => c !== myColor)
+    .map((c) => match.players[c])
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+  const firstOpp = otherSeats[0];
+  const opponentName =
+    otherSeats.map((s) => s.displayName).filter(Boolean).join(', ') || 'Opponent';
+  const opponentUserId =
+    otherSeats.length === 1 &&
+    firstOpp?.userId &&
+    !firstOpp.isBot &&
+    firstOpp.userId !== 'bot_club' &&
+    firstOpp.userId !== 'addis_club_bot'
+      ? firstOpp.userId
+      : undefined;
+  return { opponentName, opponentUserId };
+}
 
 function safePushPath(targetPath: string): void {
   try {
@@ -179,6 +227,10 @@ export default function App() {
 
   const [activeMatch, setActiveMatch] = useState<MatchState | null>(null);
   const [rtdbActiveMatchId, setRtdbActiveMatchId] = useState<string | null>(null);
+  const [selectedPlayerCount, setSelectedPlayerCount] = useState<PlayerCountOption>(2);
+  const [activeTable, setActiveTable] = useState<LudoTableRoom | null>(null);
+  const [publicTables, setPublicTables] = useState<LudoTableRoom[]>([]);
+  const [tableInvites, setTableInvites] = useState<TableInvite[]>([]);
   const [incomingChallenges, setIncomingChallenges] = useState<ChallengeInvite[]>([]);
   const [sentChallengeIds, setSentChallengeIds] = useState<Set<string>>(() => new Set());
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
@@ -259,6 +311,12 @@ export default function App() {
   const applyIncomingMatchState = useCallback((incoming: MatchState) => {
     const normalized = normalizeMatchState(incoming);
     if (!normalized) return;
+    if (normalized.tableId) {
+      setActiveTable((prev) => (prev && prev.id === normalized.tableId ? null : prev));
+      setTableInvites((prev) =>
+        toSafeArray<TableInvite>(prev).filter((inv) => inv.tableId !== normalized.tableId)
+      );
+    }
     setActiveMatch((prev) => {
       if (!prev || prev.id !== normalized.id) {
         return normalized;
@@ -1329,24 +1387,19 @@ export default function App() {
     const u = userRef.current;
     if (!activeMatch || !u) return;
 
-    const isRed = activeMatch.players.red.userId === u.id;
-    const isYellow = activeMatch.players.yellow.userId === u.id;
-    if (!isRed && !isYellow) return;
+    const myColor = findMySeatColor(activeMatch, u.id);
+    if (!myColor) return;
 
-    const isFreeBotMatch =
-      activeMatch.stakeETB <= 0 ||
-      Boolean(activeMatch.players.red.isBot || activeMatch.players.yellow.isBot);
-    if (isFreeBotMatch) return;
+    if (isMatchFreeOrBot(activeMatch)) return;
 
-    const oppSeat = isRed ? activeMatch.players.yellow : activeMatch.players.red;
-    const opponentName = oppSeat.displayName;
-    const opponentUserId =
-      oppSeat.userId &&
-      !oppSeat.isBot &&
-      oppSeat.userId !== 'bot_club' &&
-      oppSeat.userId !== 'addis_club_bot'
-        ? oppSeat.userId
-        : undefined;
+    const { opponentName, opponentUserId } = getOpponentSummary(activeMatch, myColor);
+    const matchPlayerCount: PlayerCountOption =
+      activeMatch.playerCount ??
+      (getActiveSeatOrder(activeMatch).length === 4
+        ? 4
+        : getActiveSeatOrder(activeMatch).length === 3
+          ? 3
+          : 2);
 
     if (
       activeMatch.phase !== 'FINISHED' &&
@@ -1446,12 +1499,11 @@ export default function App() {
       const stakeETB = activeMatch.stakeETB;
       const winnerColor = activeMatch.winner;
       const finishReason = activeMatch.finishReason;
-      const won =
-        (isRed && winnerColor === 'red') ||
-        (isYellow && winnerColor === 'yellow');
+      const won = winnerColor === myColor;
       const winnerSeat = activeMatch.players[winnerColor];
       const payoutETB = won ? activeMatch.winnerPayoutETB : 0;
       const commissionETB = activeMatch.commissionETB;
+      const poolETB = activeMatch.poolETB;
       const commissionRate = activeMatch.commissionRate ?? config.commissionRate;
       const targetUserId = u.id;
       const targetAuthProvider = u.authProvider;
@@ -1469,13 +1521,15 @@ export default function App() {
               uid: targetUserId,
               matchId,
               stakeETB,
+              playerCount: matchPlayerCount,
+              poolETB,
               won,
               payoutETB,
               commissionETB,
               commissionRate,
               opponentName,
               ...(opponentUserId ? { opponentUserId } : {}),
-              winnerName: winnerSeat.displayName,
+              winnerName: winnerSeat?.displayName ?? 'Winner',
               winnerColor,
               finishReason,
             });
@@ -1664,17 +1718,12 @@ export default function App() {
   // RTDB live seat presence & onDisconnect tracking for 30s auto-win on RTDB matches
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
-    if (activeMatch.players.yellow.isBot || !user?.id) return;
+    if (isMatchFreeOrBot(activeMatch) || !user?.id) return;
     const isRtdbMatch =
       rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id);
     if (!isRtdbMatch && wsRef.current?.readyState === WebSocket.OPEN) return;
 
-    const myColor: PlayerSeatColor | null =
-      activeMatch.players.red.userId === user.id
-        ? 'red'
-        : activeMatch.players.yellow.userId === user.id
-          ? 'yellow'
-          : null;
+    const myColor = findMySeatColor(activeMatch, user.id);
     if (!myColor) return;
 
     const unbind = bindRealtimeMatchSeatPresence(activeMatch.id, myColor);
@@ -1689,7 +1738,7 @@ export default function App() {
   }, [
     activeMatch?.id,
     activeMatch?.phase,
-    activeMatch?.players?.yellow?.isBot,
+    activeMatch?.stakeETB,
     user?.id,
     rtdbActiveMatchId,
   ]);
@@ -1697,27 +1746,32 @@ export default function App() {
   // RTDB 30-second disconnect timeout claim for waiting online player on RTDB matches
   useEffect(() => {
     if (databaseBackend !== 'rtdb' || !activeMatch || activeMatch.phase === 'FINISHED') return;
-    if (activeMatch.players.yellow.isBot || !user?.id) return;
+    if (isMatchFreeOrBot(activeMatch) || !user?.id) return;
     const isRtdbMatch =
       rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id);
     if (!isRtdbMatch && wsRef.current?.readyState === WebSocket.OPEN) return;
 
-    const myColor: PlayerSeatColor | null =
-      activeMatch.players.red.userId === user.id
-        ? 'red'
-        : activeMatch.players.yellow.userId === user.id
-          ? 'yellow'
-          : null;
+    const myColor = findMySeatColor(activeMatch, user.id);
     if (!myColor) return;
 
-    const opponentColor: PlayerSeatColor = myColor === 'red' ? 'yellow' : 'red';
-    const opponentSeat = activeMatch.players[opponentColor];
-    if (!opponentSeat || opponentSeat.connected || !opponentSeat.disconnectedAt) return;
+    const seatOrder = getActiveSeatOrder(activeMatch);
+    const disconnectedSeat = seatOrder
+      .filter((c) => c !== myColor)
+      .map((c) => activeMatch.players[c])
+      .find(
+        (seat) =>
+          seat &&
+          !seat.isBot &&
+          !seat.eliminated &&
+          !seat.connected &&
+          Boolean(seat.disconnectedAt)
+      );
+    if (!disconnectedSeat?.disconnectedAt) return;
 
     let claiming = false;
     const checkAndClaim = async () => {
-      if (claiming || !opponentSeat.disconnectedAt) return;
-      if (getRealtimeServerNow() - opponentSeat.disconnectedAt < 30_000) return;
+      if (claiming || !disconnectedSeat.disconnectedAt) return;
+      if (getRealtimeServerNow() - disconnectedSeat.disconnectedAt < 30_000) return;
       claiming = true;
       try {
         const settled = await claimRealtimeDisconnectTimeoutWin(activeMatch.id, myColor);
@@ -1740,11 +1794,7 @@ export default function App() {
   }, [
     activeMatch?.id,
     activeMatch?.phase,
-    activeMatch?.players?.red?.connected,
-    activeMatch?.players?.red?.disconnectedAt,
-    activeMatch?.players?.yellow?.connected,
-    activeMatch?.players?.yellow?.disconnectedAt,
-    activeMatch?.players?.yellow?.isBot,
+    activeMatch?.updatedAt,
     user?.id,
     rtdbActiveMatchId,
     applyIncomingMatchState,
@@ -1755,12 +1805,15 @@ export default function App() {
   useEffect(() => {
     if (!activeMatch || activeMatch.phase === 'FINISHED') return;
 
+    const hasBotSeat = getActiveSeatOrder(activeMatch).some((c) =>
+      Boolean(activeMatch.players[c]?.isBot)
+    );
     const isRtdbMatch =
       databaseBackend === 'rtdb' &&
-      !activeMatch.players.yellow.isBot &&
+      !hasBotSeat &&
       (rtdbActiveMatchId === activeMatch.id || rtdbMatchIdsRef.current.has(activeMatch.id));
     const isLocalBotMatch =
-      Boolean(activeMatch.players.yellow.isBot) &&
+      hasBotSeat &&
       !isRtdbMatch &&
       wsRef.current?.readyState !== WebSocket.OPEN;
 
@@ -1769,12 +1822,7 @@ export default function App() {
     const currentSeat = activeMatch.players[activeMatch.currentTurn];
     const legalIndices = toSafeArray<number>(activeMatch.legalTokenIndices);
     const currentUid = user?.id ?? '';
-    const myColor: PlayerSeatColor | null =
-      activeMatch.players.red.userId === currentUid
-        ? 'red'
-        : activeMatch.players.yellow.userId === currentUid
-          ? 'yellow'
-          : null;
+    const myColor = findMySeatColor(activeMatch, currentUid);
     const isMyTurn = myColor !== null && activeMatch.currentTurn === myColor;
 
     if (isRtdbMatch) {
@@ -2191,6 +2239,47 @@ export default function App() {
               next.delete(invite.toUserId);
               return next;
             });
+          } else if (msg.type === 'table:state') {
+            const p = msg.payload as {
+              activeTable?: LudoTableRoom | null;
+              publicTables?: LudoTableRoom[];
+              allPublicTables?: LudoTableRoom[];
+              invites?: TableInvite[];
+            };
+            if ('activeTable' in p) {
+              setActiveTable(p.activeTable ?? null);
+            }
+            const nextTier = userRef.current?.currentTier ?? publicTier;
+            if (Array.isArray(p.allPublicTables)) {
+              setPublicTables(
+                toSafeArray<LudoTableRoom>(p.allPublicTables).filter(
+                  (t) => t.stakeETB === nextTier
+                )
+              );
+            } else if (Array.isArray(p.publicTables)) {
+              setPublicTables(toSafeArray<LudoTableRoom>(p.publicTables));
+            }
+            if (Array.isArray(p.invites)) {
+              setTableInvites(toSafeArray<TableInvite>(p.invites));
+            }
+          } else if (msg.type === 'table:invite_incoming') {
+            const inv = msg.payload as TableInvite;
+            setTableInvites((prev) =>
+              prev.some((x) => x.id === inv.id) ? prev : [inv, ...prev]
+            );
+            showToast(
+              `${inv.fromUserName} ${copyRef.current.app.tableInviteIncomingToast} ${inv.playerCount}-${copyRef.current.lobby.playersWord} (${inv.stakeETB} ETB)`
+            );
+          } else if (msg.type === 'table:invite_declined') {
+            const inv = msg.payload as TableInvite;
+            showToast(
+              `${inv.toUserName} ${copyRef.current.app.tableInviteDeclinedToast}`,
+              'error'
+            );
+          } else if (msg.type === 'table:cancelled') {
+            const p = msg.payload as { tableId?: string; reason?: string };
+            setActiveTable((prev) => (prev && prev.id === p.tableId ? null : prev));
+            showToast(p.reason || copyRef.current.app.tableCancelledToast, 'error');
           } else if (msg.type === 'match:state') {
             const match = msg.payload as MatchState;
             applyIncomingMatchState(match);
@@ -2392,6 +2481,9 @@ export default function App() {
     commitServerUserProfile(null);
     setActiveMatch(null);
     autoOpenedMatchIdRef.current = null;
+    setActiveTable(null);
+    setPublicTables([]);
+    setTableInvites([]);
     setLedger([]);
     setDeposits([]);
     setWithdrawals([]);
@@ -2425,12 +2517,7 @@ export default function App() {
 
       const executeRtdbRoll = async () => {
         if (!activeMatch || activeMatch.id !== matchId) return;
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         try {
           const committed = await performRealtimeMatchRoll(matchId, myColor);
@@ -2451,8 +2538,11 @@ export default function App() {
 
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+      const hasBotSeat = Boolean(
+        activeMatch && getActiveSeatOrder(activeMatch).some((c) => Boolean(activeMatch.players[c]?.isBot))
+      );
 
-      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
+      if (token && wsOpen && !hasBotSeat) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/roll`, {
             method: 'POST',
@@ -2484,22 +2574,17 @@ export default function App() {
         } catch {
           if (sendWs('match:roll', { matchId })) return;
         }
-      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
+      } else if (token && wsOpen && hasBotSeat) {
         if (sendWs('match:roll', { matchId })) return;
       }
 
       if (activeMatch && activeMatch.id === matchId) {
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         const next = applyClientRoll(activeMatch, myColor);
         if (next) {
           setActiveMatch(next);
-          if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+          if (!isMatchFreeOrBot(next) && databaseBackend === 'rtdb') {
             rtdbMatchIdsRef.current.add(matchId);
             await executeRtdbRoll();
           }
@@ -2519,12 +2604,7 @@ export default function App() {
 
       const executeRtdbMove = async () => {
         if (!activeMatch || activeMatch.id !== matchId) return;
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         try {
           const committed = await performRealtimeMatchMove(matchId, myColor, tokenIndex);
@@ -2545,8 +2625,11 @@ export default function App() {
 
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
+      const hasBotSeat = Boolean(
+        activeMatch && getActiveSeatOrder(activeMatch).some((c) => Boolean(activeMatch.players[c]?.isBot))
+      );
 
-      if (token && wsOpen && !activeMatch?.players?.yellow?.isBot) {
+      if (token && wsOpen && !hasBotSeat) {
         try {
           const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/move`, {
             method: 'POST',
@@ -2581,22 +2664,17 @@ export default function App() {
         } catch {
           if (sendWs('match:move', { matchId, tokenIndex })) return;
         }
-      } else if (token && wsOpen && activeMatch?.players?.yellow?.isBot) {
+      } else if (token && wsOpen && hasBotSeat) {
         if (sendWs('match:move', { matchId, tokenIndex })) return;
       }
 
       if (activeMatch && activeMatch.id === matchId) {
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         const next = applyClientMove(activeMatch, myColor, tokenIndex);
         if (next) {
           setActiveMatch(next);
-          if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+          if (!isMatchFreeOrBot(next) && databaseBackend === 'rtdb') {
             rtdbMatchIdsRef.current.add(matchId);
             await executeRtdbMove();
           }
@@ -2621,12 +2699,7 @@ export default function App() {
 
       const executeRtdbForfeit = async () => {
         if (!activeMatch || activeMatch.id !== matchId) return;
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         try {
           const committed = await forfeitRealtimeMatch(matchId, myColor);
@@ -2648,8 +2721,11 @@ export default function App() {
       const token = authTokenRef.current;
       const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
       const isLocalClientMatch = activeMatch?.id.startsWith('match_local_') ?? false;
+      const hasBotSeat = Boolean(
+        activeMatch && getActiveSeatOrder(activeMatch).some((c) => Boolean(activeMatch.players[c]?.isBot))
+      );
 
-      if (token && wsOpen && activeMatch?.players?.yellow?.isBot && !isLocalClientMatch) {
+      if (token && wsOpen && hasBotSeat && !isLocalClientMatch) {
         if (sendWs('match:forfeit', { matchId })) return;
       }
 
@@ -2703,16 +2779,11 @@ export default function App() {
       }
 
       if (activeMatch && activeMatch.id === matchId) {
-        const myColor: PlayerSeatColor | null =
-          activeMatch.players.red.userId === currentUser.id
-            ? 'red'
-            : activeMatch.players.yellow.userId === currentUser.id
-              ? 'yellow'
-              : null;
+        const myColor = findMySeatColor(activeMatch, currentUser.id);
         if (!myColor) return;
         const next = applyClientForfeit(activeMatch, myColor);
         setActiveMatch(next);
-        if (!next.players.yellow.isBot && databaseBackend === 'rtdb') {
+        if (!isMatchFreeOrBot(next) && databaseBackend === 'rtdb') {
           rtdbMatchIdsRef.current.add(matchId);
           await executeRtdbForfeit();
         }
@@ -3010,6 +3081,349 @@ export default function App() {
     })();
   };
 
+  const fetchTablesState = useCallback(async () => {
+    const token = authTokenRef.current;
+    const callerId = userRef.current?.id;
+    if (!token || !callerId) return;
+    try {
+      const res = await fetch('/api/tables/state', {
+        headers: getClubAuthHeaders(token, undefined, callerId),
+      });
+      if (!res.ok || !mountedRef.current) return;
+      const data = await safeJson<{
+        activeTable?: LudoTableRoom | null;
+        publicTables?: LudoTableRoom[];
+        allPublicTables?: LudoTableRoom[];
+        invites?: TableInvite[];
+      }>(res);
+      if (!data || !mountedRef.current) return;
+      if ('activeTable' in data) {
+        setActiveTable(data.activeTable ?? null);
+      }
+      const nextTier = userRef.current?.currentTier ?? publicTier;
+      if (Array.isArray(data.allPublicTables)) {
+        setPublicTables(
+          toSafeArray<LudoTableRoom>(data.allPublicTables).filter(
+            (t) => t.stakeETB === nextTier
+          )
+        );
+      } else if (Array.isArray(data.publicTables)) {
+        setPublicTables(toSafeArray<LudoTableRoom>(data.publicTables));
+      }
+      if (Array.isArray(data.invites)) {
+        setTableInvites(toSafeArray<TableInvite>(data.invites));
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [publicTier]);
+
+  useEffect(() => {
+    if (!user?.id || !authToken) return;
+    void fetchTablesState();
+  }, [user?.id, authToken, activeLobbyTier, fetchTablesState]);
+
+  useEffect(() => {
+    if (!activeTable || !authToken) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    const timer = setInterval(() => {
+      void fetchTablesState();
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [activeTable?.id, authToken, fetchTablesState]);
+
+  const handleQuickJoinTable = useCallback(
+    async (playerCount: PlayerCountOption, stakeETB: number) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+      if (activeMatch && activeMatch.phase !== 'FINISHED') {
+        navigate('arena');
+        return;
+      }
+      if (currentUser.balanceETB < stakeETB) {
+        showToast(
+          `${copyRef.current.app.insufficientBalanceStakePrefix} ${stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+          'error'
+        );
+        return;
+      }
+      let token = authTokenRef.current;
+      if (!token && currentUser.authProvider === 'telegram') {
+        await performTelegramSignInRef.current(false);
+        token = authTokenRef.current;
+      }
+      if (token) {
+        try {
+          const res = await fetch('/api/tables/quick-join', {
+            method: 'POST',
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
+            body: JSON.stringify({ playerCount, stakeETB }),
+          });
+          const data = await safeJson<{
+            activeTable?: LudoTableRoom | null;
+            match?: MatchState | null;
+            publicTables?: LudoTableRoom[];
+            allPublicTables?: LudoTableRoom[];
+            error?: string;
+          }>(res);
+          if (!res.ok) {
+            showToast(data?.error || 'Could not join table.', 'error');
+            return;
+          }
+          if (Array.isArray(data?.allPublicTables)) {
+            setPublicTables(
+              toSafeArray<LudoTableRoom>(data.allPublicTables).filter(
+                (t) => t.stakeETB === stakeETB
+              )
+            );
+          } else if (Array.isArray(data?.publicTables)) {
+            setPublicTables(toSafeArray<LudoTableRoom>(data.publicTables));
+          }
+          if (data?.match) {
+            setActiveTable(null);
+            applyIncomingMatchState(data.match);
+            navigate('arena');
+            return;
+          }
+          setActiveTable(data?.activeTable ?? null);
+          showToast(
+            data?.activeTable &&
+              data.activeTable.seats.filter((s) => Boolean(s.userId)).length > 1
+              ? copyRef.current.app.tableJoinedToast
+              : copyRef.current.app.tableCreatedToast
+          );
+          return;
+        } catch {
+          // Fallback to WebSocket
+        }
+      }
+      if (!sendWs('table:quick_join', { playerCount, stakeETB })) {
+        showToast(copyRef.current.app.wsDisconnectedBot, 'error');
+      }
+    },
+    [activeMatch, applyIncomingMatchState, navigate, openAuthModal, sendWs, showToast]
+  );
+
+  const handleCreatePrivateTable = useCallback(
+    async (playerCount: PlayerCountOption, stakeETB: number) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+      if (activeMatch && activeMatch.phase !== 'FINISHED') {
+        navigate('arena');
+        return;
+      }
+      if (currentUser.balanceETB < stakeETB) {
+        showToast(
+          `${copyRef.current.app.insufficientBalanceStakePrefix} ${stakeETB} ${copyRef.current.app.insufficientBalanceStakeSuffix}`,
+          'error'
+        );
+        return;
+      }
+      let token = authTokenRef.current;
+      if (!token && currentUser.authProvider === 'telegram') {
+        await performTelegramSignInRef.current(false);
+        token = authTokenRef.current;
+      }
+      if (token) {
+        try {
+          const res = await fetch('/api/tables/private', {
+            method: 'POST',
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
+            body: JSON.stringify({ playerCount, stakeETB }),
+          });
+          const data = await safeJson<{
+            activeTable?: LudoTableRoom | null;
+            error?: string;
+          }>(res);
+          if (!res.ok) {
+            showToast(data?.error || 'Could not create private table.', 'error');
+            return;
+          }
+          setActiveTable(data?.activeTable ?? null);
+          showToast(copyRef.current.app.tableCreatedToast);
+          return;
+        } catch {
+          // Fallback to WebSocket
+        }
+      }
+      if (!sendWs('table:create_private', { playerCount, stakeETB })) {
+        showToast(copyRef.current.app.wsDisconnectedBot, 'error');
+      }
+    },
+    [activeMatch, navigate, openAuthModal, sendWs, showToast]
+  );
+
+  const handleInviteToTable = useCallback(
+    async (tableId: string, targetUserId: string) => {
+      const currentUser = userRef.current;
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+      let token = authTokenRef.current;
+      if (!token && currentUser.authProvider === 'telegram') {
+        await performTelegramSignInRef.current(false);
+        token = authTokenRef.current;
+      }
+      if (token) {
+        try {
+          const res = await fetch(`/api/tables/${encodeURIComponent(tableId)}/invite`, {
+            method: 'POST',
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
+            body: JSON.stringify({ targetUserId }),
+          });
+          const data = await safeJson<{
+            activeTable?: LudoTableRoom | null;
+            error?: string;
+          }>(res);
+          if (!res.ok) {
+            showToast(data?.error || 'Could not invite player.', 'error');
+            return;
+          }
+          if (data?.activeTable) {
+            setActiveTable(data.activeTable);
+          }
+          showToast(copyRef.current.app.tableInviteSentToast);
+          return;
+        } catch {
+          // Fallback to WebSocket
+        }
+      }
+      if (!sendWs('table:invite', { tableId, targetUserId })) {
+        showToast(copyRef.current.app.wsDisconnectedBot, 'error');
+      }
+    },
+    [openAuthModal, sendWs, showToast]
+  );
+
+  const handleRespondTableInvite = useCallback(
+    async (inviteId: string, accept: boolean) => {
+      const currentUser = userRef.current;
+      setTableInvites((prev) => toSafeArray<TableInvite>(prev).filter((i) => i.id !== inviteId));
+      if (!currentUser) {
+        openAuthModal('login');
+        return;
+      }
+      if (accept && activeMatch && activeMatch.phase !== 'FINISHED') {
+        showToast('Finish your current match before joining a table.', 'error');
+        return;
+      }
+      let token = authTokenRef.current;
+      if (!token && currentUser.authProvider === 'telegram') {
+        await performTelegramSignInRef.current(false);
+        token = authTokenRef.current;
+      }
+      if (token) {
+        try {
+          const res = await fetch(
+            `/api/tables/invites/${encodeURIComponent(inviteId)}/respond`,
+            {
+              method: 'POST',
+              headers: getClubAuthHeaders(
+                token,
+                { 'Content-Type': 'application/json' },
+                currentUser.id
+              ),
+              body: JSON.stringify({ accept }),
+            }
+          );
+          const data = await safeJson<{
+            activeTable?: LudoTableRoom | null;
+            match?: MatchState | null;
+            invites?: TableInvite[];
+            error?: string;
+          }>(res);
+          if (!res.ok) {
+            showToast(data?.error || 'Could not respond to table invitation.', 'error');
+            return;
+          }
+          if (Array.isArray(data?.invites)) {
+            setTableInvites(toSafeArray<TableInvite>(data.invites));
+          }
+          if (data?.match) {
+            setActiveTable(null);
+            applyIncomingMatchState(data.match);
+            navigate('arena');
+            return;
+          }
+          if (accept) {
+            setActiveTable(data?.activeTable ?? null);
+            showToast(copyRef.current.app.tableJoinedToast);
+          }
+          return;
+        } catch {
+          // Fallback to WebSocket
+        }
+      }
+      if (!sendWs('table:invite_respond', { inviteId, accept })) {
+        showToast(copyRef.current.app.wsDisconnectedBot, 'error');
+      }
+    },
+    [activeMatch, applyIncomingMatchState, navigate, openAuthModal, sendWs, showToast]
+  );
+
+  const handleLeaveTable = useCallback(
+    async (tableId: string) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+      let token = authTokenRef.current;
+      if (!token && currentUser.authProvider === 'telegram') {
+        await performTelegramSignInRef.current(false);
+        token = authTokenRef.current;
+      }
+      if (token) {
+        try {
+          const res = await fetch(`/api/tables/${encodeURIComponent(tableId)}/leave`, {
+            method: 'POST',
+            headers: getClubAuthHeaders(
+              token,
+              { 'Content-Type': 'application/json' },
+              currentUser.id
+            ),
+            body: JSON.stringify({}),
+          });
+          const data = await safeJson<{
+            activeTable?: LudoTableRoom | null;
+            publicTables?: LudoTableRoom[];
+          }>(res);
+          if (res.ok) {
+            setActiveTable(data?.activeTable ?? null);
+            if (Array.isArray(data?.publicTables)) {
+              setPublicTables(toSafeArray<LudoTableRoom>(data.publicTables));
+            }
+            showToast(copyRef.current.app.tableLeftToast);
+            return;
+          }
+        } catch {
+          // Fallback to WebSocket
+        }
+      }
+      if (sendWs('table:leave', { tableId })) {
+        setActiveTable(null);
+        showToast(copyRef.current.app.tableLeftToast);
+      }
+    },
+    [sendWs, showToast]
+  );
+
   if (!bootstrapReady) {
     return (
       <div className="flex min-h-[var(--tg-viewport-stable-height,100dvh)] items-center justify-center bg-[#0A110E] text-sm text-[#A3B3AA]">
@@ -3022,6 +3436,11 @@ export default function App() {
     activeView === 'arena' && activeMatch && activeMatch.phase !== 'FINISHED'
       ? []
       : toSafeArray<ChallengeInvite>(incomingChallenges);
+
+  const visibleTableInvites =
+    activeView === 'arena' && activeMatch && activeMatch.phase !== 'FINISHED'
+      ? []
+      : toSafeArray<TableInvite>(tableInvites);
 
   return (
     <div className="min-h-[var(--tg-viewport-stable-height,100dvh)] bg-[#0A110E] text-[#F3F6F4] pb-[env(safe-area-inset-bottom)]">
@@ -3045,7 +3464,7 @@ export default function App() {
           }}
         />
 
-        {visibleIncomingChallenges.length > 0 && (
+        {(visibleIncomingChallenges.length > 0 || visibleTableInvites.length > 0) && (
           <div
             role="region"
             aria-live="polite"
@@ -3096,6 +3515,56 @@ export default function App() {
                   </div>
                 );
               })}
+
+              {visibleTableInvites.map((inv) => {
+                const invEconomics = calculateMatchEconomics(
+                  inv.stakeETB,
+                  config?.commissionRate,
+                  inv.playerCount
+                );
+                return (
+                  <div
+                    key={inv.id}
+                    data-testid={`incoming-table-invite-${inv.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 py-2 sm:py-2.5"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#34D399]/50 bg-[#10B981]/15 text-[#6EE7B7]">
+                        <Users className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-display text-xs sm:text-sm font-bold text-[#F3F6F4] truncate">
+                          {copy.lobby.incomingTableInviteTitle} ({inv.playerCount}{' '}
+                          {copy.lobby.playersWord}): {inv.fromUserName}
+                        </p>
+                        <p className="font-mono text-[11px] sm:text-xs text-[#D4AF37] tabular-nums truncate">
+                          {copy.lobby.stakeWord} {invEconomics.stakeETB} ETB · {copy.lobby.poolWord}{' '}
+                          {invEconomics.poolETB} ETB · {copy.lobby.payoutLabel}{' '}
+                          {invEconomics.winnerPayoutETB} ETB
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleRespondTableInvite(inv.id, false)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#E5ECE8] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        {copy.lobby.decline}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRespondTableInvite(inv.id, true)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-[#D4AF37] px-3.5 py-1.5 text-xs font-semibold text-[#0A110E] hover:bg-[#E5C158] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        {copy.lobby.joinTableAccept}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -3128,16 +3597,34 @@ export default function App() {
           <LobbyView
             user={user}
             publicTier={publicTier}
+            selectedPlayerCount={selectedPlayerCount}
             config={config}
             onlineInTier={effectiveOnlineInTier}
             allOnlinePlayers={allOnlinePlayers}
             tierCounts={effectiveTierCounts}
             sentChallengeIds={sentChallengeIds}
             favoriteIds={favoriteIds}
+            activeTable={activeTable}
+            publicTables={publicTables}
             onToggleFavorite={(target) => {
               void handleToggleFavorite(target);
             }}
             onSearchPlayers={handleSearchPlayers}
+            onSelectPlayerCount={(count) => {
+              setSelectedPlayerCount(count);
+            }}
+            onQuickJoinTable={(count, stake) => {
+              void handleQuickJoinTable(count, stake);
+            }}
+            onCreatePrivateTable={(count, stake) => {
+              void handleCreatePrivateTable(count, stake);
+            }}
+            onInviteToTable={(tableId, targetUserId) => {
+              void handleInviteToTable(tableId, targetUserId);
+            }}
+            onLeaveTable={(tableId) => {
+              void handleLeaveTable(tableId);
+            }}
             onSelectTier={(tier) => {
               setPublicTier(tier);
               setUser((prev) => (prev ? { ...prev, currentTier: tier } : prev));
@@ -3267,7 +3754,7 @@ export default function App() {
                 }
               })();
             }}
-            onPlayBot={() => {
+            onPlayBot={(_stakeETB, playerCount) => {
               if (!user) {
                 openAuthModal('login');
                 return;
@@ -3276,9 +3763,11 @@ export default function App() {
                 navigate('arena');
                 return;
               }
-              if (sendWs('match:start_bot', { stakeETB: 0 })) return;
+              const count: PlayerCountOption =
+                playerCount === 3 || playerCount === 4 ? playerCount : 2;
+              if (sendWs('match:start_bot', { stakeETB: 0, playerCount: count })) return;
 
-              const botMatch = createClientBotMatch(user, 0, 0);
+              const botMatch = createClientBotMatch(user, 0, 0, count);
               applyIncomingMatchState(botMatch);
             }}
             onOpenWalletDeposit={() => {

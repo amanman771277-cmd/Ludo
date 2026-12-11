@@ -97,14 +97,29 @@
     },
     "matches": {
       "$matchId": {
-        ".read": "auth != null && (data.child('players/red/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid)",
-        ".write": "auth != null && ((!data.exists() && (newData.child('players/red/userId').val() == auth.uid || newData.child('players/yellow/userId').val() == auth.uid)) || data.child('players/red/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid)"
+        ".read": "auth != null && (data.child('players/red/userId').val() == auth.uid || data.child('players/green/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid || data.child('players/blue/userId').val() == auth.uid)",
+        ".write": "auth != null && ((!data.exists() && (newData.child('players/red/userId').val() == auth.uid || newData.child('players/green/userId').val() == auth.uid || newData.child('players/yellow/userId').val() == auth.uid || newData.child('players/blue/userId').val() == auth.uid)) || data.child('players/red/userId').val() == auth.uid || data.child('players/green/userId').val() == auth.uid || data.child('players/yellow/userId').val() == auth.uid || data.child('players/blue/userId').val() == auth.uid)"
       }
     },
     "userActiveMatches": {
       "$uid": {
         ".read": "auth != null && auth.uid == $uid",
-        ".write": "auth != null && (auth.uid == $uid || (newData.exists() && newData.isString() && (root.child('matches').child(newData.val()).child('players/red/userId').val() == auth.uid || root.child('matches').child(newData.val()).child('players/yellow/userId').val() == auth.uid)))"
+        ".write": "auth != null && (auth.uid == $uid || (newData.exists() && newData.isString() && (root.child('matches').child(newData.val()).child('players/red/userId').val() == auth.uid || root.child('matches').child(newData.val()).child('players/green/userId').val() == auth.uid || root.child('matches').child(newData.val()).child('players/yellow/userId').val() == auth.uid || root.child('matches').child(newData.val()).child('players/blue/userId').val() == auth.uid)))"
+      }
+    },
+    "tables": {
+      ".read": "auth != null",
+      "$tableId": {
+        ".write": "auth != null && ((!data.exists() && newData.child('hostUserId').val() == auth.uid) || data.exists())"
+      }
+    },
+    "tableInvites": {
+      "$toUid": {
+        ".read": "auth != null && auth.uid == $toUid",
+        "$inviteId": {
+          ".read": "auth != null && (auth.uid == $toUid || data.child('fromUserId').val() == auth.uid)",
+          ".write": "auth != null && (auth.uid == $toUid || (!data.exists() && newData.child('fromUserId').val() == auth.uid))"
+        }
       }
     }
   }

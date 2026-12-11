@@ -85,6 +85,12 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
     'Welcome lounge starter balance': 'የእንኳን ደህና መጡ መጀመሪያ ቀሪ ሂሳብ',
     'Free practice match started vs Addis Club Bot (0 ETB)':
       'ነጻ ከAddis Club Bot ጋር ጨዋታ ተጀምሯል (0 ETB)',
+    'Free 2-player practice match started vs Addis Club Bots (0 ETB)':
+      'ነጻ የ2-ተጫዋቾች ከAddis Club Bots ጋር ጨዋታ ተጀምሯል (0 ETB)',
+    'Free 3-player practice match started vs Addis Club Bots (0 ETB)':
+      'ነጻ የ3-ተጫዋቾች ከAddis Club Bots ጋር ጨዋታ ተጀምሯል (0 ETB)',
+    'Free 4-player practice match started vs Addis Club Bots (0 ETB)':
+      'ነጻ የ4-ተጫዋቾች ከAddis Club Bots ጋር ጨዋታ ተጀምሯል (0 ETB)',
     'Rolled three 6s in a row — passing turn': 'በተከታታይ ሶስት 6 ወጥቷል — ተራው ያልፋል',
     'Turn timed out (20s) — passing turn': 'የ20 ሰከንድ ጊዜ አልቋል — ተራው ወደ ቀጣዩ ተጫዋች አልፏል',
     'Won by opponent disconnect timeout': 'ተቃዋሚው በ30 ሰከንድ ባለመመለሱ አሸንፏል',
@@ -103,8 +109,29 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
   if (exactMap[trimmed]) return exactMap[trimmed];
 
   // Match moveLog patterns
-  let m = trimmed.match(/^Match started · Pool ([\d,]+) ETB \(Winner takes ([\d,.]+) ETB\)$/);
-  if (m) return `ጨዋታው ተጀምሯል · ጠቅላላ ${m[1]} ETB (አሸናፊ ${m[2]} ETB)`;
+  let m = trimmed.match(/^(?:(\d+)-player match started|Match started) · Pool ([\d,]+) ETB \(Winner takes ([\d,.]+) ETB\)$/);
+  if (m) {
+    const pPrefix = m[1] ? `የ${m[1]}-ተጫዋቾች ` : '';
+    return `${pPrefix}ጨዋታ ተጀምሯል · ጠቅላላ ${m[2]} ETB (አሸናፊ ${m[3]} ETB)`;
+  }
+
+  m = trimmed.match(/^Free (\d+)-player practice match started vs Addis Club Bots \(0 ETB\)$/);
+  if (m) return `ነጻ የ${m[1]}-ተጫዋቾች ከAddis Club Bots ጋር ጨዋታ ተጀምሯል (0 ETB)`;
+
+  m = trimmed.match(/^(.+) forfeited and left the table$/);
+  if (m) return `${m[1]} ጨዋታውን ለቆ ከጠረጴዛው ወጥቷል`;
+
+  m = trimmed.match(/^(.+) left the match$/);
+  if (m) return `${m[1]} ከጨዋታው ወጥቷል`;
+
+  m = trimmed.match(/^(.+) forfeited — (.+) wins the table!$/);
+  if (m) return `${m[1]} ጨዋታውን ለቋል — ${m[2]} ጠረጴዛውን አሸነፈ!`;
+
+  m = trimmed.match(/^(.+) timed out and was eliminated$/);
+  if (m) return `${m[1]} በ30 ሰከንድ ባለመመለሱ ከጠረጴዛው ወጥቷል`;
+
+  m = trimmed.match(/^(.+) timed out and left the table$/);
+  if (m) return `${m[1]} ጊዜው አልቆ ከጠረጴዛው ወጥቷል`;
 
   m = trimmed.match(/^Rolled (\d+) · No valid moves — passing turn$/);
   if (m) return `${m[1]} ወጥቷል · የሚንቀሳቀስ ጠጠር የለም — ተራው ያልፋል`;

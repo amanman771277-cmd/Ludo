@@ -1193,6 +1193,8 @@ export async function syncMatchSettlementInFirestore(input: {
   uid: string;
   matchId: string;
   stakeETB: number;
+  playerCount?: 2 | 3 | 4;
+  poolETB?: number;
   won: boolean;
   payoutETB: number;
   commissionETB: number;
@@ -1208,8 +1210,13 @@ export async function syncMatchSettlementInFirestore(input: {
   const nowMs = Date.now();
   const ledId = makeDocId('led');
   const rmId = `rm_${input.matchId}`;
+  const playerCount = input.playerCount === 3 || input.playerCount === 4 ? input.playerCount : 2;
+  const resolvedPoolETB =
+    typeof input.poolETB === 'number' && Number.isFinite(input.poolETB) && input.poolETB > 0
+      ? input.poolETB
+      : Math.round(input.stakeETB * playerCount * 100) / 100;
   const feePct = getMatchCommissionPercent({
-    poolETB: input.stakeETB * 2,
+    poolETB: resolvedPoolETB,
     commissionETB: input.commissionETB,
     commissionRate: input.commissionRate,
   });
@@ -1337,8 +1344,9 @@ export async function syncMatchSettlementInFirestore(input: {
       if (!recentSnap.exists()) {
         tx.set(recentRef, {
           id: rmId,
+          playerCount,
           stakeETB: input.stakeETB,
-          poolETB: input.stakeETB * 2,
+          poolETB: resolvedPoolETB,
           commissionETB: input.commissionETB,
           winnerName: input.winnerName.slice(0, 60),
           winnerColor: input.winnerColor,
@@ -1430,13 +1438,18 @@ export function subscribeAdminDashboardCollections(callbacks: {
       (snap) => {
         const list = snap.docs.map((d) => {
           const data = d.data() as Record<string, unknown>;
+          const wc = data.winnerColor;
+          const winnerColor: PlayerSeatColor =
+            wc === 'red' || wc === 'green' || wc === 'yellow' || wc === 'blue' ? wc : 'red';
+          const pc = Number(data.playerCount);
           return {
             id: d.id,
+            ...(pc === 2 || pc === 3 || pc === 4 ? { playerCount: pc as 2 | 3 | 4 } : {}),
             stakeETB: Number(data.stakeETB ?? 0),
             poolETB: Number(data.poolETB ?? 0),
             commissionETB: Number(data.commissionETB ?? 0),
             winnerName: String(data.winnerName ?? 'Winner'),
-            winnerColor: (data.winnerColor === 'yellow' ? 'yellow' : 'red') as PlayerSeatColor,
+            winnerColor,
             endedAt: Number(data.endedAtMs ?? Date.now()),
           };
         });

@@ -1,6 +1,8 @@
 import { memo, useEffect, useId, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Star } from 'lucide-react';
 import {
+  ALL_SEAT_COLORS,
+  getActiveSeatOrder,
   getTokenCoord,
   OUTER_TRACK,
   STAR_OUTER_INDICES,
@@ -281,20 +283,25 @@ const ActiveBaseCornerMarkers = ({ seat }: { seat: PlayerSeatColor }) => (
 const StaticLudoGrid = memo(function StaticLudoGrid({
   currentTurn,
   isFinished,
+  activeSeatOrder,
   redName,
   yellowName,
-  greenLabel,
-  blueLabel,
+  greenName,
+  blueName,
   homeLabel,
 }: {
   currentTurn: PlayerSeatColor;
   isFinished: boolean;
+  activeSeatOrder: PlayerSeatColor[];
   redName: string;
   yellowName: string;
-  greenLabel: string;
-  blueLabel: string;
+  greenName: string;
+  blueName: string;
   homeLabel: string;
 }) {
+  const greenActive = activeSeatOrder.includes('green');
+  const blueActive = activeSeatOrder.includes('blue');
+
   return (
     <>
       <div
@@ -310,17 +317,20 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
           className="relative bg-[#00A651] p-[16.6667%] shadow-[inset_0_0_0_1px_#166534]"
         >
           <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(20,83,45,0.28)]">
+            {greenActive && currentTurn === 'green' && !isFinished && (
+              <ActiveBaseCornerMarkers seat="green" />
+            )}
             <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
             <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
             <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
             <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#00A651]/15 shadow-[inset_0_0_0_2px_#00A651]" />
           </div>
-          <span className="pointer-events-none absolute bottom-1 left-2 text-[10px] font-bold text-white/85">
-            {greenLabel}
+          <span className="pointer-events-none absolute top-1 left-2 right-2 truncate text-[10px] font-bold text-white/95">
+            {greenName}
           </span>
         </div>
 
-        {/* Top-Right Quadrant: YELLOW (Player 2 Active) */}
+        {/* Top-Right Quadrant: YELLOW */}
         <div
           style={{ gridColumn: '10 / span 6', gridRow: '1 / span 6' }}
           className="relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309]"
@@ -339,7 +349,7 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
           </span>
         </div>
 
-        {/* Bottom-Left Quadrant: RED (Player 1 Active) */}
+        {/* Bottom-Left Quadrant: RED */}
         <div
           style={{ gridColumn: '1 / span 6', gridRow: '10 / span 6' }}
           className="relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B]"
@@ -364,13 +374,16 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
           className="relative bg-[#0077E6] p-[16.6667%] shadow-[inset_0_0_0_1px_#1E40AF]"
         >
           <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(30,58,138,0.28)]">
+            {blueActive && currentTurn === 'blue' && !isFinished && (
+              <ActiveBaseCornerMarkers seat="blue" />
+            )}
             <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
             <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
             <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
             <div className="absolute left-[68.75%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#0077E6]/15 shadow-[inset_0_0_0_2px_#0077E6]" />
           </div>
-          <span className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-bold text-white/85">
-            {blueLabel}
+          <span className="pointer-events-none absolute bottom-1 right-2 left-2 truncate text-right text-[10px] font-bold text-white/95">
+            {blueName}
           </span>
         </div>
 
@@ -433,9 +446,9 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
         })}
       </div>
 
-      {/* Classic Decorative Idle Green & Blue Pawns Centered in Their Slots */}
+      {/* Classic Decorative Idle Pawns for Unoccupied Seats */}
       <div className="pointer-events-none absolute inset-0 overflow-visible">
-        {IDLE_YARD_PINS.map((idle, idx) => (
+        {IDLE_YARD_PINS.filter((idle) => !activeSeatOrder.includes(idle.color)).map((idle, idx) => (
           <div
             key={`idle-${idle.color}-${idx}`}
             style={{
@@ -458,6 +471,26 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
 const STEP_INTERVAL_MS = 135;
 const LANDING_SETTLE_MS = 160;
 
+type FourColorTupleMap = Record<PlayerSeatColor, [number, number, number, number]>;
+
+function cloneTokenMap(src: FourColorTupleMap): FourColorTupleMap {
+  return {
+    red: [...src.red] as [number, number, number, number],
+    green: [...src.green] as [number, number, number, number],
+    yellow: [...src.yellow] as [number, number, number, number],
+    blue: [...src.blue] as [number, number, number, number],
+  };
+}
+
+function emptyHopMap(): FourColorTupleMap {
+  return {
+    red: [0, 0, 0, 0],
+    green: [0, 0, 0, 0],
+    yellow: [0, 0, 0, 0],
+    blue: [0, 0, 0, 0],
+  };
+}
+
 export function LudoBoard({
   match,
   myColor,
@@ -466,26 +499,20 @@ export function LudoBoard({
   onSelectToken,
 }: LudoBoardProps) {
   const { copy } = useI18n();
-  const safeTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
+  const activeSeatOrder = getActiveSeatOrder(match);
+  const safeTokens: FourColorTupleMap = {
     red: normalizeTokenTuple(match?.tokens?.red),
+    green: normalizeTokenTuple(match?.tokens?.green),
     yellow: normalizeTokenTuple(match?.tokens?.yellow),
+    blue: normalizeTokenTuple(match?.tokens?.blue),
   };
   const safeLegalIndices = toSafeArray<number>(match?.legalTokenIndices);
-  const redTokensKey = safeTokens.red.join(',');
-  const yellowTokensKey = safeTokens.yellow.join(',');
+  const tokensKey = ALL_SEAT_COLORS.map((c) => safeTokens[c].join(',')).join('|');
 
-  const [displayTokens, setDisplayTokens] = useState<
-    Record<PlayerSeatColor, [number, number, number, number]>
-  >(() => ({
-    red: [...safeTokens.red] as [number, number, number, number],
-    yellow: [...safeTokens.yellow] as [number, number, number, number],
-  }));
-  const [hopCounts, setHopCounts] = useState<
-    Record<PlayerSeatColor, [number, number, number, number]>
-  >({
-    red: [0, 0, 0, 0],
-    yellow: [0, 0, 0, 0],
-  });
+  const [displayTokens, setDisplayTokens] = useState<FourColorTupleMap>(() =>
+    cloneTokenMap(safeTokens)
+  );
+  const [hopCounts, setHopCounts] = useState<FourColorTupleMap>(() => emptyHopMap());
   const [isSteppingAnim, setIsSteppingAnim] = useState(false);
 
   const matchIdRef = useRef(match.id);
@@ -501,23 +528,17 @@ export function LudoBoard({
     const targetTokens = safeTokensRef.current;
     if (matchIdRef.current !== match.id) {
       matchIdRef.current = match.id;
-      const resetTokens: Record<PlayerSeatColor, [number, number, number, number]> = {
-        red: [...targetTokens.red] as [number, number, number, number],
-        yellow: [...targetTokens.yellow] as [number, number, number, number],
-      };
+      const resetTokens = cloneTokenMap(targetTokens);
       displayTokensRef.current = resetTokens;
       setDisplayTokens(resetTokens);
-      setHopCounts({ red: [0, 0, 0, 0], yellow: [0, 0, 0, 0] });
+      setHopCounts(emptyHopMap());
       setIsSteppingAnim(false);
       onAnimatingChangeRef.current?.(false);
       return;
     }
 
-    const tokensDiffer = (
-      a: Record<PlayerSeatColor, [number, number, number, number]>,
-      b: Record<PlayerSeatColor, [number, number, number, number]>
-    ) =>
-      (['red', 'yellow'] as const).some((color) =>
+    const tokensDiffer = (a: FourColorTupleMap, b: FourColorTupleMap) =>
+      ALL_SEAT_COLORS.some((color) =>
         [0, 1, 2, 3].some((idx) => a[color][idx] !== b[color][idx])
       );
 
@@ -537,17 +558,14 @@ export function LudoBoard({
 
     const executeOneTick = (): boolean => {
       const prev = displayTokensRef.current;
-      const next: Record<PlayerSeatColor, [number, number, number, number]> = {
-        red: [...prev.red] as [number, number, number, number],
-        yellow: [...prev.yellow] as [number, number, number, number],
-      };
+      const next = cloneTokenMap(prev);
       const stepped: Array<{ color: PlayerSeatColor; idx: number }> = [];
       let anyForwardStep = false;
 
       const latestTargets = safeTokensRef.current;
 
       // Phase 1: Advance forward-moving tokens 1 square at a time
-      (['red', 'yellow'] as const).forEach((color) => {
+      ALL_SEAT_COLORS.forEach((color) => {
         for (let i = 0; i < 4; i++) {
           const cur = prev[color][i];
           const target = latestTargets[color][i];
@@ -568,7 +586,7 @@ export function LudoBoard({
       // Phase 2: Once forward hops finish, resolve captures (-1) or large resync jumps
       let triggeredCapture = false;
       if (!anyForwardStep) {
-        (['red', 'yellow'] as const).forEach((color) => {
+        ALL_SEAT_COLORS.forEach((color) => {
           for (let i = 0; i < 4; i++) {
             const cur = prev[color][i];
             const target = latestTargets[color][i];
@@ -586,10 +604,7 @@ export function LudoBoard({
         displayTokensRef.current = next;
         setDisplayTokens(next);
         setHopCounts((prevHops) => {
-          const nextHops: Record<PlayerSeatColor, [number, number, number, number]> = {
-            red: [...prevHops.red] as [number, number, number, number],
-            yellow: [...prevHops.yellow] as [number, number, number, number],
-          };
+          const nextHops = cloneTokenMap(prevHops);
           for (const s of stepped) {
             nextHops[s.color][s.idx] += 1;
           }
@@ -643,16 +658,24 @@ export function LudoBoard({
       if (stepTimerId) clearTimeout(stepTimerId);
       if (settleTimerId) clearTimeout(settleTimerId);
     };
-  }, [match.id, redTokensKey, yellowTokensKey]);
+  }, [match.id, tokensKey]);
 
   const canInteract =
     !interactionLocked &&
     !isSteppingAnim &&
     match.phase === 'MOVE' &&
     myColor !== null &&
+    !match.players?.[myColor]?.eliminated &&
     match.currentTurn === myColor;
 
-  // Build active Red & Yellow token render list with GPU cell offsets
+  const getColorLabel = (c: PlayerSeatColor): string => {
+    if (c === 'red') return copy.arena.redLabel;
+    if (c === 'green') return copy.arena.greenLabel;
+    if (c === 'yellow') return copy.arena.yellowLabel;
+    return copy.arena.blueLabel;
+  };
+
+  // Build active seat token render list with GPU cell offsets
   const tokenItems: Array<{
     color: PlayerSeatColor;
     index: number;
@@ -664,11 +687,12 @@ export function LudoBoard({
     isStacked: boolean;
     isLegal: boolean;
     isStepping: boolean;
+    isEliminated: boolean;
     hopCount: number;
   }> = [];
 
   const cellBuckets = new Map<string, Array<{ color: PlayerSeatColor; index: number }>>();
-  (['red', 'yellow'] as const).forEach((color) => {
+  activeSeatOrder.forEach((color) => {
     displayTokens[color].forEach((prog, idx) => {
       const coord = getTokenCoord(color, idx, prog);
       const key = `${coord.row.toFixed(2)},${coord.col.toFixed(2)}`;
@@ -677,7 +701,8 @@ export function LudoBoard({
     });
   });
 
-  (['red', 'yellow'] as const).forEach((color) => {
+  activeSeatOrder.forEach((color) => {
+    const isEliminated = Boolean(match.players?.[color]?.eliminated);
     displayTokens[color].forEach((prog, idx) => {
       const coord = getTokenCoord(color, idx, prog);
       const key = `${coord.row.toFixed(2)},${coord.col.toFixed(2)}`;
@@ -690,7 +715,6 @@ export function LudoBoard({
       const isStacked = count > 1 && prog >= 0;
       if (isStacked) {
         const angle = (slot / count) * Math.PI * 2;
-        // Keep stacked pawns distinct and clickable inside their 1x1 cell
         offsetXCells = Math.cos(angle) * 0.22;
         offsetYCells = Math.sin(angle) * 0.22;
       }
@@ -712,6 +736,7 @@ export function LudoBoard({
         isStacked,
         isLegal,
         isStepping,
+        isEliminated,
         hopCount: hopCounts[color][idx],
       });
     });
@@ -732,14 +757,23 @@ export function LudoBoard({
         <StaticLudoGrid
           currentTurn={match.currentTurn}
           isFinished={match.phase === 'FINISHED'}
+          activeSeatOrder={activeSeatOrder}
           redName={match.players?.red?.displayName ?? copy.arena.redLabel}
           yellowName={match.players?.yellow?.displayName ?? copy.arena.yellowLabel}
-          greenLabel={copy.arena.greenLabel}
-          blueLabel={copy.arena.blueLabel}
+          greenName={
+            activeSeatOrder.includes('green')
+              ? (match.players?.green?.displayName ?? copy.arena.greenLabel)
+              : copy.arena.greenLabel
+          }
+          blueName={
+            activeSeatOrder.includes('blue')
+              ? (match.players?.blue?.displayName ?? copy.arena.blueLabel)
+              : copy.arena.blueLabel
+          }
           homeLabel={copy.arena.homeLabel}
         />
 
-        {/* Active Interactive Red & Yellow Map-Pin Pawns Animated Step-by-Step via GPU translate3d */}
+        {/* Active Interactive Map-Pin Pawns Animated Step-by-Step via GPU translate3d */}
         <div className="pointer-events-none absolute inset-0 overflow-visible">
           {tokenItems.map((tok) => {
             const hopClass =
@@ -761,7 +795,7 @@ export function LudoBoard({
                 }}
                 className={`pointer-events-none absolute left-0 top-0 ${
                   tok.isStepping ? 'z-50' : tok.isLegal ? 'z-40' : 'z-20'
-                }`}
+                } ${tok.isEliminated ? 'opacity-45' : ''}`}
               >
                 <button
                   type="button"
@@ -772,7 +806,7 @@ export function LudoBoard({
                       onSelectToken(tok.index);
                     }
                   }}
-                  aria-label={`${tok.color === 'red' ? copy.arena.redLabel : copy.arena.yellowLabel} ${copy.arena.pawnWord} ${tok.index + 1}${tok.isLegal ? ` ${copy.arena.movableTag}` : ''}`}
+                  aria-label={`${getColorLabel(tok.color)} ${copy.arena.pawnWord} ${tok.index + 1}${tok.isLegal ? ` ${copy.arena.movableTag}` : ''}`}
                   className={`absolute flex items-center justify-center rounded-full touch-manipulation select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FACC15] ${
                     tok.isLegal
                       ? 'pointer-events-auto -inset-[20%] p-[18%] cursor-pointer'

@@ -38,6 +38,7 @@ import type {
   WithdrawalRequest,
 } from '../shared/types';
 import { normalizeFavoriteEntries } from '../shared/matchHistory';
+import { getActiveSeatOrder, getNextActiveSeatColor } from '../shared/ludoEngine';
 import {
   computeMatchStats,
   DEFAULT_SYSTEM_CONFIG,
@@ -1808,6 +1809,8 @@ export async function syncMatchSettlementRtdb(input: {
   uid: string;
   matchId: string;
   stakeETB: number;
+  playerCount?: 2 | 3 | 4;
+  poolETB?: number;
   won: boolean;
   payoutETB: number;
   commissionETB: number;
@@ -1822,8 +1825,13 @@ export async function syncMatchSettlementRtdb(input: {
   const nowMs = Date.now();
   const ledId = makeDocId('led');
   const rmId = `rm_${input.matchId}`;
+  const playerCount = input.playerCount === 3 || input.playerCount === 4 ? input.playerCount : 2;
+  const resolvedPoolETB =
+    typeof input.poolETB === 'number' && Number.isFinite(input.poolETB) && input.poolETB > 0
+      ? input.poolETB
+      : Math.round(input.stakeETB * playerCount * 100) / 100;
   const feePct = getMatchCommissionPercent({
-    poolETB: input.stakeETB * 2,
+    poolETB: resolvedPoolETB,
     commissionETB: input.commissionETB,
     commissionRate: input.commissionRate,
   });
@@ -1931,8 +1939,9 @@ export async function syncMatchSettlementRtdb(input: {
       updates[`recentMatches/${rmId}`] = {
         id: rmId,
         matchId: input.matchId,
+        playerCount,
         stakeETB: input.stakeETB,
-        poolETB: input.stakeETB * 2,
+        poolETB: resolvedPoolETB,
         commissionETB: input.commissionETB,
         winnerName: input.winnerName.slice(0, 60),
         winnerColor: input.winnerColor,
@@ -2085,7 +2094,15 @@ export function subscribeAdminDashboardCollectionsRtdb(callbacks: {
             poolETB: Number(data.poolETB ?? 0),
             commissionETB: Number(data.commissionETB ?? 0),
             winnerName: String(data.winnerName ?? 'Winner'),
-            winnerColor: (data.winnerColor === 'yellow' ? 'yellow' : 'red') as PlayerSeatColor,
+            winnerColor: (data.winnerColor === 'yellow' ||
+            data.winnerColor === 'green' ||
+            data.winnerColor === 'blue'
+              ? data.winnerColor
+              : 'red') as PlayerSeatColor,
+            playerCount:
+              data.playerCount === 3 || data.playerCount === 4
+                ? (data.playerCount as 3 | 4)
+                : (2 as const),
             endedAt: Number(data.endedAtMs ?? Date.now()),
           }))
           .sort((a, b) => b.endedAt - a.endedAt)
@@ -2804,9 +2821,11 @@ export async function saveRealtimeMatchStateRtdb(match: MatchState): Promise<voi
   const path = `matches/${normalized.id}`;
   try {
     await set(ref(rtdb, path), normalized);
-    await set(ref(rtdb, `userActiveMatches/${normalized.players.red.userId}`), normalized.id);
-    if (!normalized.players.yellow.isBot) {
-      await set(ref(rtdb, `userActiveMatches/${normalized.players.yellow.userId}`), normalized.id);
+    for (const color of getActiveSeatOrder(normalized)) {
+      const seat = normalized.players[color];
+      if (seat && !seat.isBot && seat.userId) {
+        await set(ref(rtdb, `userActiveMatches/${seat.userId}`), normalized.id);
+      }
     }
   } catch (err) {
     if (isRtdbPermissionOrTransportError(err)) {
@@ -3120,48 +3139,97 @@ export async function claimDisconnectTimeoutWinRtdb(
 ): Promise<MatchState | null> {
   if (!rtdb || !matchId) return null;
   ensureRtdbServerTimeSync();
-  const oppColor: PlayerSeatColor = winnerColor === 'red' ? 'yellow' : 'red';
   let claimed = false;
 
   try {
     const txRes = await runTransaction(ref(rtdb, `matches/${matchId}`), (current) => {
       if (!current || typeof current !== 'object') return current;
-      const d = current as Record<string, unknown>;
-      if (d.phase === 'FINISHED') return;
-
-      const players =
-        d.players && typeof d.players === 'object'
-          ? (d.players as Record<string, Record<string, unknown>>)
-          : {};
-      const oppSeat = players[oppColor];
-      const winnerSeat = players[winnerColor];
-      if (!oppSeat || !winnerSeat || Boolean(oppSeat.isBot)) return;
-      if (oppSeat.connected !== false || typeof oppSeat.disconnectedAt !== 'number') return;
+      const match = normalizeMatchState(current);
+      if (!match || match.phase === 'FINISHED') return;
 
       const serverNow = getRtdbServerNow();
-      if (serverNow - oppSeat.disconnectedAt < 29_500) return;
+      const activeSeatOrder = getActiveSeatOrder(match);
+      const timedOutOppColor = activeSeatOrder.find((c) => {
+        if (c === winnerColor) return false;
+        const seat = match.players[c];
+        return Boolean(
+          seat &&
+            !seat.eliminated &&
+            !seat.isBot &&
+            seat.connected === false &&
+            typeof seat.disconnectedAt === 'number' &&
+            serverNow - seat.disconnectedAt >= 29_500
+        );
+      });
+      if (!timedOutOppColor) return;
 
-      const winnerName = String(winnerSeat.displayName ?? 'Winner');
-      const existingLog = toSafeArray<MatchMoveLogItem>(d.moveLog);
-      const nextLog: MatchMoveLogItem[] = [
-        {
-          id: makeDocId('log'),
-          color: winnerColor,
-          playerName: winnerName,
-          text: 'Won by opponent disconnect timeout',
-          timestamp: serverNow,
+      const oppSeat = match.players[timedOutOppColor];
+      const winnerSeat = match.players[winnerColor];
+      if (!oppSeat || !winnerSeat) return;
+
+      const updatedPlayers = {
+        ...match.players,
+        [timedOutOppColor]: {
+          ...oppSeat,
+          eliminated: true,
         },
-        ...existingLog,
-      ].slice(0, 30);
+      };
 
+      const survivors = activeSeatOrder.filter((c) => !updatedPlayers[c]?.eliminated);
       claimed = true;
+
+      if (survivors.length <= 1) {
+        const finalWinnerColor = survivors[0] ?? winnerColor;
+        const finalWinnerName = updatedPlayers[finalWinnerColor]?.displayName ?? 'Winner';
+        return {
+          ...match,
+          players: updatedPlayers,
+          phase: 'FINISHED',
+          winner: finalWinnerColor,
+          finishReason: 'disconnect_timeout',
+          legalTokenIndices: [],
+          moveLog: [
+            {
+              id: makeDocId('log'),
+              color: finalWinnerColor,
+              playerName: finalWinnerName,
+              text: 'Won by opponent disconnect timeout',
+              timestamp: serverNow,
+            },
+            ...match.moveLog,
+          ].slice(0, 30),
+          updatedAt: serverNow,
+        };
+      }
+
+      const nextTurn =
+        match.currentTurn === timedOutOppColor
+          ? getNextActiveSeatColor(activeSeatOrder, timedOutOppColor, updatedPlayers)
+          : match.currentTurn;
+
       return {
-        ...d,
-        phase: 'FINISHED',
-        winner: winnerColor,
-        finishReason: 'disconnect_timeout',
-        legalTokenIndices: [],
-        moveLog: nextLog,
+        ...match,
+        players: updatedPlayers,
+        currentTurn: nextTurn,
+        ...(match.currentTurn === timedOutOppColor
+          ? {
+              diceValue: null,
+              consecutiveSixes: 0,
+              phase: 'ROLL',
+              legalTokenIndices: [],
+              turnDeadline: serverNow + 20_000,
+            }
+          : {}),
+        moveLog: [
+          {
+            id: makeDocId('log'),
+            color: timedOutOppColor,
+            playerName: oppSeat.displayName,
+            text: `${oppSeat.displayName} timed out and left the table`,
+            timestamp: serverNow,
+          },
+          ...match.moveLog,
+        ].slice(0, 30),
         updatedAt: serverNow,
       };
     });
@@ -3254,6 +3322,12 @@ export async function searchRegisteredPlayersRtdb(
 
       const displayName = String(raw.displayName ?? 'Player');
       const handle = String(raw.handle ?? '@player');
+      const telegramId =
+        typeof raw.telegramId === 'string' && raw.telegramId.trim().length > 0
+          ? raw.telegramId.trim()
+          : /^\d{4,20}$/.test(uid)
+            ? uid
+            : '';
       const telegramUsername =
         typeof raw.telegramUsername === 'string' && raw.telegramUsername.trim().length > 0
           ? raw.telegramUsername.trim().replace(/^@+/, '')
@@ -3261,7 +3335,8 @@ export async function searchRegisteredPlayersRtdb(
       const matches =
         displayName.toLowerCase().includes(normalized) ||
         handle.replace(/^@+/, '').toLowerCase().includes(normalized) ||
-        (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false);
+        (telegramUsername ? telegramUsername.toLowerCase().includes(normalized) : false) ||
+        (telegramId ? telegramId.toLowerCase().includes(normalized) : false);
       if (!matches) continue;
 
       results.push({
