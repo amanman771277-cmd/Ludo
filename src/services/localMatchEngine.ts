@@ -7,7 +7,7 @@ import { calculateMatchEconomics } from '../shared/feeCalculator';
 import type { MatchState, PlayerSeatColor, UserProfile } from '../shared/types';
 import { makeDocId, normalizeMatchState } from './dbMappers';
 
-const TURN_DURATION_MS = 60_000;
+const TURN_DURATION_MS = 20_000;
 
 function randomDie(): number {
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
@@ -175,10 +175,15 @@ export function applyClientRoll(
   };
 }
 
-export function applyClientPassTurn(rawMatch: MatchState, nowMs?: number): MatchState {
+export function applyClientPassTurn(
+  rawMatch: MatchState,
+  nowMs?: number,
+  reasonText?: string
+): MatchState {
   const match = normalizeMatchState(rawMatch) ?? rawMatch;
   const now = Math.max(nowMs ?? Date.now(), match.updatedAt + 1);
   const nextColor: PlayerSeatColor = match.currentTurn === 'red' ? 'yellow' : 'red';
+  const currentSeat = match.players[match.currentTurn];
   return {
     ...match,
     currentTurn: nextColor,
@@ -187,6 +192,20 @@ export function applyClientPassTurn(rawMatch: MatchState, nowMs?: number): Match
     phase: 'ROLL',
     legalTokenIndices: [],
     turnDeadline: now + TURN_DURATION_MS,
+    ...(reasonText && currentSeat
+      ? {
+          moveLog: [
+            {
+              id: makeDocId('log'),
+              color: match.currentTurn,
+              playerName: currentSeat.displayName,
+              text: reasonText,
+              timestamp: now,
+            },
+            ...match.moveLog,
+          ].slice(0, 30),
+        }
+      : {}),
     updatedAt: now,
   };
 }

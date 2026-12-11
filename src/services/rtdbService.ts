@@ -2977,29 +2977,7 @@ export async function advanceExpiredRealtimeMatchTurnRtdb(
       const serverNow = getRtdbServerNow();
       if (serverNow < match.turnDeadline) return;
 
-      let next: MatchState | null = null;
-      if (match.phase === 'MOVE') {
-        const firstLegal = match.legalTokenIndices[0];
-        if (typeof firstLegal === 'number') {
-          next = applyClientMove(match, match.currentTurn, firstLegal, serverNow);
-        } else {
-          next = applyClientPassTurn(match, serverNow);
-        }
-      } else if (match.phase === 'ROLL') {
-        const rolled = applyClientRoll(match, match.currentTurn, serverNow);
-        if (rolled) {
-          next =
-            rolled.legalTokenIndices.length > 0
-              ? {
-                  ...rolled,
-                  // Keep post-timeout move brisk (1.5s) if player timed out on ROLL
-                  turnDeadline: Math.min(rolled.turnDeadline, rolled.updatedAt + 1500),
-                }
-              : rolled;
-        }
-      }
-
-      if (!next) return;
+      const next = applyClientPassTurn(match, serverNow, 'Turn timed out (20s) — passing turn');
       committedMatch = next;
       return next;
     });

@@ -86,6 +86,7 @@ export function translateDynamicText(text: string, lang: AppLanguage): string {
     'Free practice match started vs Addis Club Bot (0 ETB)':
       'ነጻ ከAddis Club Bot ጋር ጨዋታ ተጀምሯል (0 ETB)',
     'Rolled three 6s in a row — passing turn': 'በተከታታይ ሶስት 6 ወጥቷል — ተራው ያልፋል',
+    'Turn timed out (20s) — passing turn': 'የ20 ሰከንድ ጊዜ አልቋል — ተራው ወደ ቀጣዩ ተጫዋች አልፏል',
     'Won by opponent disconnect timeout': 'ተቃዋሚው በ30 ሰከንድ ባለመመለሱ አሸንፏል',
     'Won by opponent forfeit': 'ተቃዋሚው ጨዋታውን በመልቀቁ አሸንፏል',
     'Your account state was updated by platform operations.': 'የመለያ ሁኔታዎ በአስተዳዳሪ ተዘምኗል።',

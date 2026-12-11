@@ -1878,20 +1878,12 @@ export default function App() {
         cleanups.push(() => clearTimeout(t));
       }
     } else {
-      // Human turn deadline fallback in local bot match
+      // Human turn deadline fallback in local bot match: pass turn after 20s timeout
       const waitMs = Math.max(250, activeMatch.turnDeadline - Date.now() + 250);
       const t = setTimeout(() => {
-        if (activeMatch.phase === 'ROLL') {
-          const next = applyClientRoll(activeMatch, activeMatch.currentTurn);
-          if (next) setActiveMatch(next);
-        } else if (activeMatch.phase === 'MOVE') {
-          const firstLegal = legalIndices[0];
-          const next =
-            typeof firstLegal === 'number'
-              ? applyClientMove(activeMatch, activeMatch.currentTurn, firstLegal)
-              : applyClientPassTurn(activeMatch);
-          if (next) setActiveMatch(next);
-        }
+        setActiveMatch(
+          applyClientPassTurn(activeMatch, Date.now(), 'Turn timed out (20s) — passing turn')
+        );
       }, waitMs);
       cleanups.push(() => clearTimeout(t));
     }

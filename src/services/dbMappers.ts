@@ -213,7 +213,7 @@ export function normalizeMatchState(raw: unknown): MatchState | null {
     consecutiveSixes: Number(d.consecutiveSixes ?? 0),
     phase,
     legalTokenIndices,
-    turnDeadline: Number(d.turnDeadline ?? Date.now() + 60_000),
+    turnDeadline: Number(d.turnDeadline ?? Date.now() + 20_000),
     winner,
     ...(finishReason ? { finishReason } : {}),
     moveLog,

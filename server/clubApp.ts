@@ -63,7 +63,7 @@ import type {
   WithdrawalRequest,
 } from '../src/shared/types.ts';
 
-const TURN_DURATION_MS = 25_000;
+const TURN_DURATION_MS = 20_000;
 const DISCONNECT_GRACE_MS = 30_000;
 
 interface ClientSocketMeta {
@@ -4500,17 +4500,20 @@ export function createClubServer(): ClubServerInstance {
         }
 
         if (now >= match.turnDeadline) {
-          if (match.phase === 'ROLL') {
-            performServerRoll(match, match.currentTurn);
-          } else if (match.phase === 'MOVE') {
-            const firstLegal = match.legalTokenIndices[0];
-            if (typeof firstLegal === 'number') {
-              performServerMove(match, match.currentTurn, firstLegal);
-            } else {
-              const nextColor: PlayerSeatColor = match.currentTurn === 'red' ? 'yellow' : 'red';
-              advanceTurn(match, nextColor);
-            }
+          const timedOutColor = match.currentTurn;
+          const nextColor: PlayerSeatColor = timedOutColor === 'red' ? 'yellow' : 'red';
+          const timedOutSeat = match.players[timedOutColor];
+          if (timedOutSeat) {
+            match.moveLog.unshift({
+              id: `log_${crypto.randomBytes(4).toString('hex')}`,
+              color: timedOutColor,
+              playerName: timedOutSeat.displayName,
+              text: 'Turn timed out (20s) — passing turn',
+              timestamp: now,
+            });
+            match.moveLog = match.moveLog.slice(0, 30);
           }
+          advanceTurn(match, nextColor);
         }
       }
     }, 1000);

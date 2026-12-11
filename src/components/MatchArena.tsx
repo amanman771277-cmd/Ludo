@@ -299,8 +299,8 @@ export function MatchArena({
 
   const isMyTurn = myColor !== null && match.currentTurn === myColor;
   const canRoll = isMyTurn && match.phase === 'ROLL' && !actionBusy && !isPawnAnimating;
-  const secondsLeft = Math.max(0, Math.ceil((match.turnDeadline - turnClockNow) / 1000));
-  const timerPct = Math.min(100, (secondsLeft / 25) * 100);
+  const secondsLeft = Math.max(0, Math.min(20, Math.ceil((match.turnDeadline - turnClockNow) / 1000)));
+  const timerPct = Math.min(100, (secondsLeft / 20) * 100);
 
   const redHomeCount = safeRedTokens.filter((p) => p === 56).length;
   const yellowHomeCount = safeYellowTokens.filter((p) => p === 56).length;

@@ -265,6 +265,19 @@ const TRACK_CELLS: Array<{ row: number; col: number }> = (() => {
   return cells;
 })();
 
+const ActiveBaseCornerMarkers = ({ seat }: { seat: PlayerSeatColor }) => (
+  <div
+    aria-hidden="true"
+    data-testid={`active-turn-corners-${seat}`}
+    className="pointer-events-none absolute inset-[3px]"
+  >
+    <span className="absolute left-0 top-0 h-2.5 w-2.5 rounded-tl-[7px] border-l-[2.5px] border-t-[2.5px] border-[#0F172A]/85" />
+    <span className="absolute right-0 top-0 h-2.5 w-2.5 rounded-tr-[7px] border-r-[2.5px] border-t-[2.5px] border-[#0F172A]/85" />
+    <span className="absolute bottom-0 left-0 h-2.5 w-2.5 rounded-bl-[7px] border-b-[2.5px] border-l-[2.5px] border-[#0F172A]/85" />
+    <span className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-br-[7px] border-b-[2.5px] border-r-[2.5px] border-[#0F172A]/85" />
+  </div>
+);
+
 const StaticLudoGrid = memo(function StaticLudoGrid({
   currentTurn,
   isFinished,
@@ -310,11 +323,12 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
         {/* Top-Right Quadrant: YELLOW (Player 2 Active) */}
         <div
           style={{ gridColumn: '10 / span 6', gridRow: '1 / span 6' }}
-          className={`relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309] ${
-            currentTurn === 'yellow' && !isFinished ? 'ring-4 ring-inset ring-white' : ''
-          }`}
+          className="relative bg-[#F5B700] p-[16.6667%] shadow-[inset_0_0_0_1px_#B45309]"
         >
           <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(146,64,14,0.28)]">
+            {currentTurn === 'yellow' && !isFinished && (
+              <ActiveBaseCornerMarkers seat="yellow" />
+            )}
             <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
             <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
             <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F5B700]/15 shadow-[inset_0_0_0_2px_#F5B700]" />
@@ -328,11 +342,12 @@ const StaticLudoGrid = memo(function StaticLudoGrid({
         {/* Bottom-Left Quadrant: RED (Player 1 Active) */}
         <div
           style={{ gridColumn: '1 / span 6', gridRow: '10 / span 6' }}
-          className={`relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B] ${
-            currentTurn === 'red' && !isFinished ? 'ring-4 ring-inset ring-white' : ''
-          }`}
+          className="relative bg-[#EF233C] p-[16.6667%] shadow-[inset_0_0_0_1px_#991B1B]"
         >
           <div className="relative h-full w-full rounded-xl bg-white shadow-[inset_0_2px_6px_rgba(0,0,0,0.12),0_0_0_2px_rgba(127,29,29,0.28)]">
+            {currentTurn === 'red' && !isFinished && (
+              <ActiveBaseCornerMarkers seat="red" />
+            )}
             <div className="absolute left-[31.25%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
             <div className="absolute left-[68.75%] top-[31.25%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
             <div className="absolute left-[31.25%] top-[68.75%] h-[26%] w-[26%] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#EF233C]/15 shadow-[inset_0_0_0_2px_#EF233C]" />
